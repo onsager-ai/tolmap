@@ -7,6 +7,24 @@
 
 Turn a source repository into a map a person can hold in their head.
 
+## Quickstart
+
+The npm package includes the Rust CLI and viewer for Linux x64 with glibc 2.35 or newer. You'll need Git and Node.js 22.14.0 or newer.
+
+Open a terminal at the root of your Git checkout. Replace `src/main.ts` below with the path to a committed source file, relative to that root. For a Go service, that might be `cmd/inventory/main.go`.
+
+```sh
+npm install -g tolmap
+tolmap add .
+tolmap where "src/main.ts" --format text
+```
+
+`tolmap add .` maps the current commit. Look for a result line like `src/main.ts [ui & prices]`. The name in brackets is the file's **district**, a group of related files on the map. To explore it in the bundled viewer, run `tolmap web`.
+
+See [npm distribution](docs/NPM.md) for platform details, licenses and the release process.
+
+## Why a map?
+
 **Tolman + map.** Edward Tolman coined *cognitive map* in 1948, and in the same paper drew the distinction this tool exists to move people across.
 
 > A **strip map** is a single route. It works until the route is blocked. A **comprehensive map** supports detours, shortcuts, and knowing where one thing sits relative to another.
@@ -17,6 +35,8 @@ A developer who knows which three files to touch for a feature is holding a stri
 
 Tolman's further observation was that **stress and frustration push an organism toward the narrower map** — which is exactly the wrong direction when you are the one accountable for code you did not write.
 
+### Python reference implementation
+
 ```
 pip install -r requirements.txt
 
@@ -25,19 +45,6 @@ python -m tolmap.cli render scrapy -o atlas.html
 ```
 
 `build` writes one self-contained `out/<name>.json`. `render` inlines any number of those into a standalone HTML page with no runtime dependencies.
-
-### Rust CLI / npm package
-
-The prepared first npm distribution is for Linux x64 with glibc 2.35 or newer. It bundles the native CLI, runtime libraries and production viewer; consumer machines do not need Rust or C++ build tools. After publication, install it with:
-
-```sh
-npm install -g tolmap
-tolmap --help
-npx tolmap add /path/to/private-repository
-npx tolmap web
-```
-
-See [docs/NPM.md](docs/NPM.md) for platform limits, personal library commands, licenses and the gated release process. CI builds and verifies a SHA-tied tarball; it never publishes automatically.
 
 ---
 
