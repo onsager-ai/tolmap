@@ -9,7 +9,7 @@ Turn a source repository into a map a person can hold in their head.
 
 ## Quickstart
 
-The npm package includes the Rust CLI and viewer for Linux x64 with glibc 2.35 or newer. You'll need Git and Node.js 22.14.0 or newer.
+The [tolmap package on npm](https://www.npmjs.com/package/tolmap) includes the Rust CLI and viewer for Linux x64 with glibc 2.35 or newer. You'll need Git and Node.js 22.14.0 or newer.
 
 Open a terminal at the root of your Git checkout. Replace `src/main.ts` below with the path to a committed source file, relative to that root. For a Go service, that might be `cmd/inventory/main.go`.
 
@@ -19,7 +19,7 @@ tolmap add .
 tolmap where "src/main.ts" --format text
 ```
 
-`tolmap add .` maps the current commit. Look for a result line like `src/main.ts [ui & prices]`. The name in brackets is the file's **district**, a group of related files on the map. To explore it in the bundled viewer, run `tolmap web`.
+`tolmap add .` maps the current commit. Look for a result line like `src/main.ts [ui & prices]`. The name in brackets is the file's **district**, a group of related files on the map. To explore it in the bundled viewer, run `tolmap web` and open `http://127.0.0.1:8787` in your browser.
 
 See [npm distribution](docs/NPM.md) for platform details, licenses and the release process.
 
