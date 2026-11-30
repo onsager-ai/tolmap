@@ -274,6 +274,9 @@ for(const [width,height] of [[320,568],[390,844],[844,390],[768,1024],[1280,900]
  await page.goto(`${browserOrigin}/`);await page.getByRole('heading',{name:'Mapped repositories'}).waitFor();await page.screenshot({path:`../reader-evidence/personal-${width}-${colorScheme}.png`,animations:'disabled'});
  const base=`http://127.0.0.1:8988/snapshot/${fixture.snapshotA}?file=${fixture.file}`;
  await page.goto(base);await page.locator('.map-svg').waitFor();await page.getByRole('button',{name:'Read selected source'}).waitFor();await settleCamera(page);
+ const repositoryButton=page.getByRole('button',{name:phoneShell?'Repository reader: switch repository or go home':'Repository reader',exact:true});
+ await repositoryButton.waitFor();
+ assert.equal(new URL(page.url()).pathname,`/snapshot/${fixture.snapshotA}`);
  const before=await cameraBoxes(page);
  const sourceAction=page.getByRole('button',{name:'Read selected source'});
  let phoneControls=[];
@@ -350,7 +353,7 @@ for(const [width,height] of [[320,568],[390,844],[844,390],[768,1024],[1280,900]
  if(phoneShell)assert.equal(await page.evaluate(()=>history.length-window.readerInitialHistoryLength),2,'selection and reader must create distinct native history entries');
  await page.reload();await page.locator('.cm-content').waitFor();await page.waitForFunction(()=>!!document.querySelector('.cm-content .cm-line span[class]'));await page.locator('.cm-selectionBackground').first().waitFor();
  await page.locator('.cm-content').focus();const deepLinkedRange=await inspectReaderContrast(page);
- assert((await page.locator('.source-provenance').first().innerText()).includes(fixture.a));
+ assert.equal(await page.locator('.source-provenance').first().innerText(),`reader · ${fixture.a} · Read only`);
  const committed=await(await page.request.get(`http://127.0.0.1:8988/api/maps/snapshot/${fixture.snapshotA}/source?commit=${fixture.a}&path=${encodeURIComponent(fixture.file)}`)).json();
  await copySelection(page,committed.text.split('\n').slice(1,4).join('\n'));
  await page.goBack();await page.waitForFunction(()=>!document.querySelector('[data-source-reader]'));assert.equal(new URL(page.url()).searchParams.get('file'),fixture.file,JSON.stringify(await page.evaluate(()=>window.readerHistory)));

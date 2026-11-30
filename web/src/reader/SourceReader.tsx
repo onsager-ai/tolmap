@@ -76,8 +76,8 @@ const messages: Record<string, string> = {
 
 /** One production CM6 reader, consumed unchanged by OSS and hosted adapters.
  * Search/highlighting state stays here, outside MapView and its renderer. */
-export function SourceReader({ owner, repo, path, commit, start = 1, end = start, modal = false, onClose }: {
-  owner: string; repo: string; path: string; commit?: string; start?: number; end?: number; modal?: boolean; onClose(): void;
+export function SourceReader({ owner, repo, repositoryLabel, path, commit, start = 1, end = start, modal = false, onClose }: {
+  owner: string; repo: string; repositoryLabel?: string; path: string; commit?: string; start?: number; end?: number; modal?: boolean; onClose(): void;
 }) {
   const region = useRef<HTMLElement>(null);
   const [searchStatus, setSearchStatus] = useState("Search this file");
@@ -171,7 +171,7 @@ export function SourceReader({ owner, repo, path, commit, start = 1, end = start
     }
   }}>
     <header><button ref={close} onClick={onClose}>Return to map</button><strong>{path}</strong><button ref={find} onClick={() => { if (editor.current) openSearchPanel(editor.current); }} disabled={source?.status !== "ready"}>Find in file</button></header>
-    <p className="source-provenance">{source ? `${source.repository} · ${source.commit}` : "Snapshot source"} · Read only</p>
+    <p className="source-provenance">{source ? `${repositoryLabel ?? source.repository} · ${source.commit}` : "Snapshot source"} · Read only</p>
     {!source && !failure && <p role="status">Loading committed source…</p>}
     {failure && <div role="alert"><p>Source unavailable. Check access or restore this snapshot. No current-branch fallback was used.</p><button onClick={() => setRetry(n => n + 1)}>Retry source</button></div>}
     {source && source.status !== "ready" && <p role="status">{messages[source.status] ?? "Source unavailable."}</p>}

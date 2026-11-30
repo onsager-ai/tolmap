@@ -860,7 +860,17 @@ async fn map(
     ApiQuery(query): ApiQuery<MapQuery>,
 ) -> Result<Response, ApiError> {
     let snapshot = resolve_snapshot(&state, &owner, &id, query.commit.as_deref())?;
-    artifact(snapshot.map_path, Some(&snapshot.commit)).await
+    let mut response = artifact(snapshot.map_path, Some(&snapshot.commit)).await?;
+    if owner == "snapshot" {
+        response.headers_mut().insert(
+            "x-tolmap-repository-id",
+            snapshot
+                .repository
+                .parse()
+                .map_err(|_| ApiError::internal("invalid stored repository ID"))?,
+        );
+    }
+    Ok(response)
 }
 async fn artifact(path: PathBuf, commit: Option<&str>) -> Result<Response, ApiError> {
     let bytes = tokio::fs::read(path)
