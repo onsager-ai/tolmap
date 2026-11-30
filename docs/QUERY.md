@@ -83,7 +83,7 @@ one trailing newline. Paths and district names replace all internal indices.
 | `map.commit` | Stored top-level `commit`, otherwise a full 40/64 hex object ID from the map filename; otherwise `null`. Ordinary `build` and legacy fixtures do not record it. Never inferred from the caller's checkout. Renaming a file is not provenance verification. |
 | `map.sha256` | SHA-256 of the exact map file bytes, including whitespace. Symbols bytes are not included. |
 | `coverage.refs` | `hand` when reference coverage is absent or all recorded languages use hand; `scip` if all recorded languages use SCIP; `mixed` when both occur. |
-| `coverage.zero_edge_files` | Map's recorded kept-edge coverage count; `null` when absent. |
+| `coverage.zero_edge_files` | Files with no incident edge in the blended graph after pruning, as recorded by the map. The viewer uses this count in Overview and Map quality. `null` when absent. |
 | `coverage.calls_total`, `calls_resolved`, `unresolved` | Counts from the full symbols sibling, only when loaded. `unresolved` is a map of reason to count. `null` means unknown/unread, never zero. Compact `S` does not measure them. |
 | `coverage.lower_bound` | Always `true`: unresolved/dynamic references can be absent. |
 | `limit` | Maximum rows per requested direction for deps; maximum result rows otherwise. An unlimited overview uses its complete district count. |

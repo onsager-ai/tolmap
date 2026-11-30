@@ -19,6 +19,7 @@ import {
   desktopControlSize,
 } from "@/map/layoutProfile";
 import { FolderBody } from "@/components/SelectionPanel";
+import { filesWithoutLinksLabel } from "@/map/referenceCoverage";
 import { useAddRepository } from "@/components/AppShell";
 import { hostProfile } from "@/host";
 import { TolmapLogo } from "@/components/TolmapLogo";
@@ -553,6 +554,7 @@ export interface DesktopPanelProps {
   lenses?: ReactNode;
   doc: MapDocument;
   repoLabel: string;
+  registeredRepository: boolean;
   packageLayout: PackageLayout;
   packageGrouping: PackageGrouping;
   touch: boolean;
@@ -641,7 +643,7 @@ export function DesktopPanel(p: DesktopPanelProps) {
   };
 
   const rowColor = (district: number) => colorForDistrict(district);
-  const count = p.packageLayout.unconnectedFiles.length;
+  const filesWithoutLinks = filesWithoutLinksLabel(p.doc.coverage);
 
   return (
     <>
@@ -668,7 +670,7 @@ export function DesktopPanel(p: DesktopPanelProps) {
           <nav aria-label="Where you are" className="flex min-w-0 flex-1 items-center gap-0.5 overflow-hidden whitespace-nowrap" data-panel-breadcrumbs>
             {crumbs.map((crumb, index) => {
               const current = index === crumbs.length - 1;
-              const compactOverview = crumbs.length >= 3 && index === 0 && crumb.type === "overview";
+              const compactOverview = !p.registeredRepository && crumbs.length >= 3 && index === 0 && crumb.type === "overview";
               const crumbLabel = compactOverview ? `Overview · ${crumb.label}` : crumb.label;
               return (
                 // The brief: the last crumb gets roughly 60% and the
@@ -734,8 +736,8 @@ export function DesktopPanel(p: DesktopPanelProps) {
                   </h2>
                   <p className="mt-1.5 flex flex-wrap items-center gap-x-1 text-meta leading-[1.45] text-[var(--dim)]">
                     modularity <span className="font-mono">{p.doc.q.toFixed(3)}</span> ·
-                    <button type="button" data-open-map-quality onClick={p.onOpenQuality} className="inline-flex items-center gap-1 rounded px-0.5 hover:text-[var(--on)]" aria-label={`${count.toLocaleString("en-US")} files without links. Open map quality`}>
-                      <span data-unconnected-count>{count.toLocaleString("en-US")} files without links</span><InfoIcon />
+                    <button type="button" data-open-map-quality onClick={p.onOpenQuality} className="inline-flex items-center gap-1 rounded px-0.5 hover:text-[var(--on)]" aria-label={`${filesWithoutLinks}. Open map quality`}>
+                      <span data-unconnected-count>{filesWithoutLinks}</span><InfoIcon />
                     </button>
                   </p>
                   <div className="mt-4 flex min-h-8 items-center justify-between gap-2">

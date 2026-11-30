@@ -18,7 +18,7 @@ import {
 import type { PackageLayout } from "@/map/packageLayout";
 import { formatDirectory, type PackageGrouping } from "@/map/packageLayout";
 import { neighbourhoodOf } from "@/map/neighbourhoods";
-import { summarizeReferenceCoverage } from "@/map/referenceCoverage";
+import { filesWithoutLinksLabel, summarizeReferenceCoverage } from "@/map/referenceCoverage";
 import type { Layer } from "@/map/constants";
 import { HeadlineText, LayerOverviewHeadline, LayerOverviewIndex, useLayerOverview } from "@/components/LayerOverview";
 import { layerOverviewHeadline } from "@/map/layerOverview";
@@ -137,16 +137,16 @@ function FileRows({ doc, files, onSelectFile, dataKey }: { doc: MapDocument; fil
 /** docs/UX.md §4.2: one row, once, in a fixed place: how references were
  * resolved and how many files are off the map. Replaces the floating
  * chips. */
-function MapQualityRow({ unconnected, onOpen }: { unconnected: number; onOpen(): void }) {
+function MapQualityRow({ label, onOpen }: { label: string; onOpen(): void }) {
   return (
     <button
       type="button"
       data-map-quality
       onClick={onOpen}
-      aria-label={`${unconnected.toLocaleString("en-US")} files without links. Open map quality`}
+      aria-label={`${label}. Open map quality`}
       className="mt-3.5 flex min-h-[48px] w-full items-center gap-2.5 rounded-[12px] border border-[var(--rule)] bg-[var(--chrome2)] px-3 text-left text-small"
     >
-      <span className="min-w-0 flex-1" data-unconnected-count>{unconnected.toLocaleString("en-US")} files without links</span>
+      <span className="min-w-0 flex-1" data-unconnected-count>{label}</span>
       <InfoIcon />
     </button>
   );
@@ -206,7 +206,7 @@ export function OverviewCard({
             </button>
           </div>
         ) : (
-          <MapQualityRow unconnected={packageLayout.unconnectedFiles.length} onOpen={onOpenQuality} />
+          <MapQualityRow label={filesWithoutLinksLabel(doc.coverage)} onOpen={onOpenQuality} />
         )}
         {layer === "d" && (
           <div className="mt-5 flex items-center justify-between">
@@ -264,7 +264,7 @@ export function OverviewCard({
 
 export function QualityCard({ doc, packageLayout, onClose, onSelectFile, desktopPanel = false, compactRows = false, touchTargets = false }: { doc: MapDocument; packageLayout: PackageLayout; onClose(): void; onSelectFile(i: number): void; desktopPanel?: boolean; compactRows?: boolean; touchTargets?: boolean }) {
   const summary = summarizeReferenceCoverage(doc.coverage);
-  const unconnected = packageLayout.unconnectedFiles.length;
+  const filesWithoutLinks = filesWithoutLinksLabel(doc.coverage);
   const qualityTitle = summary?.status === "exact"
     ? "SCIP references"
     : summary?.status === "partial"
@@ -287,7 +287,7 @@ export function QualityCard({ doc, packageLayout, onClose, onSelectFile, desktop
             : "tolmap finds links by reading import statements with its own rules, not by compiling the code. It can miss a link but never invents one, so every count on the map is a minimum."}
       </p>
       <section className="mt-4" aria-labelledby="phone-unfollowed-heading">
-        <Section title={<span id="phone-unfollowed-heading">Imports it could not follow</span>} compact={compactRows} />
+        <Section title={<span id="phone-unfollowed-heading">Files without links by language</span>} compact={compactRows} />
         {doc.coverage && Object.keys(doc.coverage.by_language).length > 0 ? (
           <div className="-mx-2 flex flex-col" data-quality-language-counts>
             {Object.entries(doc.coverage.by_language).sort(([a], [b]) => a.localeCompare(b)).map(([language, row]) => {
@@ -304,9 +304,15 @@ export function QualityCard({ doc, packageLayout, onClose, onSelectFile, desktop
         {summary?.languages.length ? <ul className="mt-1 text-small text-[var(--dim)]" data-reference-languages>{summary.languages.map((row) => <LanguageRow key={row.language} row={row} />)}</ul> : null}
       </section>
       {summary?.languages.length === 0 && doc.coverage?.references == null && <p className="mt-1 text-meta text-[var(--dim)]">References were resolved with tolmap's hand-written rules.</p>}
-      <Section title={<span data-unconnected-count>{unconnected.toLocaleString("en-US")} files without links</span>} compact={compactRows} />
-      {unconnected > 0 && <p className="text-small text-[var(--dim)]">Nothing imports them and they import nothing tolmap could follow, so they are listed here instead of placed on the map.</p>}
-      <UnconnectedList layout={packageLayout} doc={doc} onSelectFile={onSelectFile} nested={false} compactRows={compactRows} touchTargets={touchTargets} />
+      <Section title={<span data-unconnected-count>{filesWithoutLinks}</span>} compact={compactRows} />
+      {doc.coverage && <p className="text-small text-[var(--dim)]">This counts files with no links in the graph kept for the map.</p>}
+      {packageLayout.unconnectedGroups.length > 0 && (
+        <>
+          <Section title="Files in groups outside the map" compact={compactRows} />
+          <p className="text-small text-[var(--dim)]">These small groups have no detected import links.</p>
+          <UnconnectedList layout={packageLayout} doc={doc} onSelectFile={onSelectFile} nested={false} compactRows={compactRows} touchTargets={touchTargets} />
+        </>
+      )}
     </div>
   );
 }
@@ -320,6 +326,8 @@ function languageLabel(language: string): string {
 
 export function DistrictSheetCard({
   doc,
+  repositoryLabel,
+  onBreadcrumbRepo,
   d,
   packageLayout,
   onClose,
@@ -335,6 +343,8 @@ export function DistrictSheetCard({
   desktopPanel = false,
 }: {
   doc: MapDocument;
+  repositoryLabel?: string;
+  onBreadcrumbRepo?(): void;
   d: number;
   packageLayout: PackageLayout;
   onClose(): void;
@@ -366,6 +376,9 @@ export function DistrictSheetCard({
       <div data-sheet-dragzone>
         <div className="flex items-start gap-2">
           <div className="min-w-0 flex-1">
+            {!desktopPanel && repositoryLabel && onBreadcrumbRepo && (
+              <Breadcrumb doc={doc} repositoryLabel={repositoryLabel} sel={null} selSym={null} selD={d} onSelectRepo={onBreadcrumbRepo} onSelectDistrict={onSelectDistrict} onSelectFile={onSelectFile} />
+            )}
             <Eyebrow>District</Eyebrow>
             <SheetTitle>{doc.names[d] ?? `district ${d}`}</SheetTitle>
             <p className="mt-1 truncate text-small text-[var(--dim)]" data-district-summary>
@@ -454,6 +467,7 @@ const KEY_SYMBOLS_AT_HALF = 3;
 
 export function FileSheetCard({
   doc,
+  repositoryLabel,
   i,
   selSym,
   selHSym,
@@ -477,6 +491,7 @@ export function FileSheetCard({
   touchTargets = false,
 }: {
   doc: MapDocument;
+  repositoryLabel?: string;
   i: number;
   selSym: number | null;
   selHSym: number | null;
@@ -562,6 +577,7 @@ export function FileSheetCard({
           <div className="min-w-0 flex-1">
             {!desktopPanel && <Breadcrumb
               doc={doc}
+              repositoryLabel={repositoryLabel}
               sel={i}
               selSym={selSym}
               selD={null}
@@ -906,6 +922,7 @@ export function StructureSheetCard({
 
 export interface SelectionCardProps {
   doc: MapDocument;
+  repositoryLabel?: string;
   packageLayout: PackageLayout;
   sel: number | null;
   selSym: number | null;
@@ -975,6 +992,7 @@ export function SelectionCard(p: SelectionCardProps) {
       <FileSheetCard
         key={p.sel}
         doc={p.doc}
+        repositoryLabel={p.repositoryLabel}
         i={p.sel}
         selSym={p.selSym}
         selHSym={p.selHSym}
@@ -1003,6 +1021,8 @@ export function SelectionCard(p: SelectionCardProps) {
     return (
       <DistrictSheetCard
         doc={p.doc}
+        repositoryLabel={p.repositoryLabel}
+        onBreadcrumbRepo={p.onBreadcrumbRepo}
         d={p.selD}
         packageLayout={p.packageLayout}
         onClose={p.onClearSelection}
