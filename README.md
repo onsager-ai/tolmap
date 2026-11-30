@@ -5,7 +5,7 @@
 
 # tolmap
 
-Turn a source repository into a map a person can hold in their head.
+tolmap builds a local code map of a Git repository. It groups related files into districts and shows the imports that connect them. Explore the map in a browser or query it from the command line.
 
 ## Quickstart
 
