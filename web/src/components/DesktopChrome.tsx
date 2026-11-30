@@ -86,8 +86,7 @@ interface RepoRow {
   current: boolean;
 }
 
-function repoRows(catalogue: CatalogueEntry[] | undefined, doc: MapDocument, owner: string, repo: string): RepoRow[] {
-  const slug = `${owner}/${repo}`;
+function repoRows(catalogue: CatalogueEntry[] | undefined, doc: MapDocument, slug: string): RepoRow[] {
   const rows: RepoRow[] = (catalogue ?? []).map((entry) => ({
     slug: entry.slug,
     label: entry.label,
@@ -124,8 +123,8 @@ function InfoIcon() {
 export interface DesktopChromeProps {
   catalogue: CatalogueEntry[] | undefined;
   doc: MapDocument;
-  owner: string;
-  repo: string;
+  repoSlug: string;
+  repoLabel: string;
   layer: Layer;
   onLayer(layer: Layer): void;
   touch: boolean;
@@ -156,7 +155,7 @@ export function DesktopChrome(p: DesktopChromeProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const repoButtonRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const menuRows = useMemo(() => repoRows(p.catalogue, p.doc, p.owner, p.repo), [p.catalogue, p.doc, p.owner, p.repo]);
+  const menuRows = useMemo(() => repoRows(p.catalogue, p.doc, p.repoSlug), [p.catalogue, p.doc, p.repoSlug]);
   const [themeChoice, setThemeChoice] = useThemeChoice();
   const commands = useMemo<SearchCommandDefinition[]>(() => [
     // §5.1's commands, each with the §5.2 key that does the same thing shown
@@ -360,11 +359,11 @@ export function DesktopChrome(p: DesktopChromeProps) {
           data-repo-switcher
           aria-haspopup="menu"
           aria-expanded={menuOpen}
-          aria-label={`Repository ${p.owner}/${p.repo}`}
+          aria-label={`Repository ${p.repoLabel}`}
           onClick={() => setMenuOpen((open) => !open)}
           className={`flex max-w-[min(260px,calc(100vw-488px))] items-center gap-1.5 rounded-[10px] pl-2.5 pr-2 font-mono text-small hover:bg-[var(--chrome-hover)] ${p.touch ? "h-11" : "h-9"}`}
         >
-          <span className="truncate">{menuRows.find((row) => row.current)?.label ?? `${p.owner}/${p.repo}`}</span>
+          <span className="truncate">{menuRows.find((row) => row.current)?.label ?? p.repoLabel}</span>
           <ChevronDownIcon />
         </button>
         {menuOpen && (
@@ -553,7 +552,7 @@ export interface DesktopPanelProps {
   walkthrough?: ReactNode;
   lenses?: ReactNode;
   doc: MapDocument;
-  repoSlug: string;
+  repoLabel: string;
   packageLayout: PackageLayout;
   packageGrouping: PackageGrouping;
   touch: boolean;
@@ -581,7 +580,7 @@ export function DesktopPanel(p: DesktopPanelProps) {
   const panelRef = useRef<HTMLElement>(null);
   const [districtFoldersExpanded, setDistrictFoldersExpanded] = useState(false);
   const [districtFilesExpanded, setDistrictFilesExpanded] = useState(false);
-  const crumbs = desktopPanelCrumbs(p.views, p.doc, p.repoSlug);
+  const crumbs = desktopPanelCrumbs(p.views, p.doc, p.repoLabel);
   const top = p.views[p.views.length - 1] ?? { type: "overview" as const };
   const layerOverview = useLayerOverview(p.doc, p.packageGrouping);
   const onHighlightDistrictsRef = useRef(p.onHighlightDistricts);

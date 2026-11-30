@@ -72,10 +72,18 @@ export function MapView() {
   // (`?job=`) is pinned to that job's commit, and asks for symbols only once
   // the job is done.
   const early = useEarlyMapJob(search.job);
-  const { data: doc, isLoading, isError, error, source, indexedCommit, mapSha256 } = useMapDocument(owner, repo, {
+  const { data: doc, isLoading, isError, error, source, indexedCommit, mapSha256, repositoryId } = useMapDocument(owner, repo, {
     commit: search.base ?? search.commit ?? early.commit,
     wait: early.waiting,
   });
+
+  // Use the registration for display and keep the route's exact snapshot for reads.
+  const routeSlug = `${owner}/${repo}`;
+  const repoSlug = repositoryId && owner === "snapshot" ? `personal/${repositoryId}` : routeSlug;
+  const repositoryLabel = owner === "personal" || owner === "snapshot"
+    ? catalogue.find((entry) => entry.repository_id && entry.slug === repoSlug)?.label
+    : undefined;
+  const repoLabel = repositoryLabel ?? routeSlug;
 
   const lenses = useLenses(owner, repo, indexedCommit ?? search.base ?? search.commit ?? early.commit, search.lens, !!doc && !early.waiting);
   const lensComparison = useLensComparison(owner, repo, search, indexedCommit, mapSha256);
@@ -1051,7 +1059,7 @@ export function MapView() {
   const lensPanel = <LensPanel compare={compareLens} lenses={lenses} name={search.lens} select={chooseLens} pick={pickLensStop} walk={narrow || search.lens_compare ? undefined : (path) => goStep(path, 1)} focus={search.path} show={showPath} mode={narrow ? "picker" : "full"} />;
   const activeLens = search.lens ? <LensPanel compare={compareLens} lenses={lenses} name={search.lens} select={chooseLens} pick={pickLensStop} walk={search.lens_compare ? undefined : (path) => goStep(path, 1)} focus={search.path} show={showPath} mode="sheet" details={detent === "peek" ? () => changeDetent("half") : undefined} /> : undefined;
 
-  const sourceReader = search.read && search.file ? <SourceReader key={JSON.stringify([owner, repo, search.source_commit ?? indexedCommit ?? search.base ?? search.commit ?? early.commit, search.file, search.line, search.end])} modal={narrow} owner={owner} repo={repo} path={search.file} commit={search.source_commit ?? indexedCommit ?? search.base ?? search.commit ?? early.commit} start={search.line} end={search.end} onClose={closeSource} /> : null;
+  const sourceReader = search.read && search.file ? <SourceReader key={JSON.stringify([owner, repo, search.source_commit ?? indexedCommit ?? search.base ?? search.commit ?? early.commit, search.file, search.line, search.end])} modal={narrow} owner={owner} repo={repo} repositoryLabel={repositoryLabel} path={search.file} commit={search.source_commit ?? indexedCommit ?? search.base ?? search.commit ?? early.commit} start={search.line} end={search.end} onClose={closeSource} /> : null;
   const sourceAction = !search.read && sel != null && (!search.compare || search.lens_compare) ? <button ref={sourceActionRef} className={`source-action${narrow ? " source-action-sheet" : ""}`} onClick={openSource}>Read selected source</button> : null;
 
   const mapInsets = search.compare
@@ -1127,8 +1135,8 @@ export function MapView() {
           sideOpen={sideOpen}
           onToggleSide={() => setSideOpen((v) => !v)}
           catalogue={catalogue}
-          owner={owner}
-          repo={repo}
+          repoSlug={repoSlug}
+          repoLabel={repoLabel}
           layer={search.layer}
           depthAuto={search.depth == null}
           maxCh={maxCh}
@@ -1262,7 +1270,7 @@ export function MapView() {
   const activeDesktopView = desktopViews[desktopViews.length - 1];
   const panelTabLabel = activeDesktopView?.type === "overview"
     ? `Districts ${Object.values(doc.districts).filter((district) => districtClass(district) === "mainland").length.toLocaleString("en-US")}`
-    : desktopPanelCrumbs(desktopViews, doc, `${owner}/${repo}`)[desktopViews.length - 1]?.label ?? "Map details";
+    : desktopPanelCrumbs(desktopViews, doc, repoLabel)[desktopViews.length - 1]?.label ?? "Map details";
   const desktopNotesLeft = DESKTOP_PANEL_LEFT_PX + DESKTOP_PANEL_WIDTH_PX + DESKTOP_PANEL_SAFE_GAP_PX;
   const desktopNotesRight = DESKTOP_GUTTER_PX + desktopControlSize(profile) + DESKTOP_GAP_PX;
   return (
@@ -1293,8 +1301,8 @@ export function MapView() {
       <DesktopChrome
         catalogue={catalogue}
         doc={doc}
-        owner={owner}
-        repo={repo}
+        repoSlug={repoSlug}
+        repoLabel={repoLabel}
         layer={search.layer}
         onLayer={(layer) => updateSearch({ layer })}
         touch={touch}
@@ -1320,7 +1328,7 @@ export function MapView() {
         walkthrough={walkthrough}
         lenses={lensPanel}
         doc={doc}
-        repoSlug={`${owner}/${repo}`}
+        repoLabel={repoLabel}
         packageLayout={packageLayout}
         packageGrouping={packageGrouping}
         touch={touch}

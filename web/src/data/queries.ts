@@ -200,6 +200,7 @@ export function useMapDocument(owner: string, repo: string, pin: MapDocumentPin 
     data: doc,
     indexedCommit: serviceQuery.data?.indexedCommit,
     mapSha256: serviceQuery.data?.mapSha256,
+    repositoryId: serviceQuery.data?.repositoryId,
     isLoading,
     isError,
     error: staticQuery.error ?? serviceQuery.error,
