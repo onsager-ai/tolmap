@@ -11,7 +11,7 @@
 // is a standalone script, the same pattern as check-pinch-math.ts and
 // check-district-colours.ts)
 
-import { summarizeReferenceCoverage } from "../src/map/referenceCoverage";
+import { filesWithoutLinksLabel, summarizeReferenceCoverage } from "../src/map/referenceCoverage";
 import type { CoverageReport, ReferenceCoverage } from "../src/types";
 
 let failures = 0;
@@ -25,6 +25,20 @@ function report(ok: boolean, label: string, detail?: string) {
     console.log(`  FAIL  ${label}${detail ? " -- " + detail : ""}`);
   }
 }
+
+// Reproduce the saved Ky v2.2.0 map's disagreement: its only zero-edge
+// file (test-d/response-promise.ts) belongs to a mainland district.
+const kyCoverage: CoverageReport = {
+  zero_edge_files: 1,
+  total_files: 52,
+  by_language: { ts: { zero_edge_files: 1, total_files: 52 } },
+};
+report(filesWithoutLinksLabel(kyCoverage) === "1 file without links",
+  "Ky's saved kept-edge count is shown even though no district is unconnected");
+report(filesWithoutLinksLabel({ ...kyCoverage, zero_edge_files: 0 }) === "0 files without links",
+  "measured zero stays distinct from missing metadata");
+report(filesWithoutLinksLabel(undefined) === "Link coverage unavailable",
+  "legacy maps without coverage do not report a count");
 
 function refRow(overrides: Partial<ReferenceCoverage>): ReferenceCoverage {
   return {

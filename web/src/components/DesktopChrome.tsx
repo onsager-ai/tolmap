@@ -19,6 +19,7 @@ import {
   desktopControlSize,
 } from "@/map/layoutProfile";
 import { FolderBody } from "@/components/SelectionPanel";
+import { filesWithoutLinksLabel } from "@/map/referenceCoverage";
 import { useAddRepository } from "@/components/AppShell";
 import { hostProfile } from "@/host";
 import { TolmapLogo } from "@/components/TolmapLogo";
@@ -86,8 +87,7 @@ interface RepoRow {
   current: boolean;
 }
 
-function repoRows(catalogue: CatalogueEntry[] | undefined, doc: MapDocument, owner: string, repo: string): RepoRow[] {
-  const slug = `${owner}/${repo}`;
+function repoRows(catalogue: CatalogueEntry[] | undefined, doc: MapDocument, slug: string): RepoRow[] {
   const rows: RepoRow[] = (catalogue ?? []).map((entry) => ({
     slug: entry.slug,
     label: entry.label,
@@ -124,8 +124,8 @@ function InfoIcon() {
 export interface DesktopChromeProps {
   catalogue: CatalogueEntry[] | undefined;
   doc: MapDocument;
-  owner: string;
-  repo: string;
+  repoSlug: string;
+  repoLabel: string;
   layer: Layer;
   onLayer(layer: Layer): void;
   touch: boolean;
@@ -156,7 +156,7 @@ export function DesktopChrome(p: DesktopChromeProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const repoButtonRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const menuRows = useMemo(() => repoRows(p.catalogue, p.doc, p.owner, p.repo), [p.catalogue, p.doc, p.owner, p.repo]);
+  const menuRows = useMemo(() => repoRows(p.catalogue, p.doc, p.repoSlug), [p.catalogue, p.doc, p.repoSlug]);
   const [themeChoice, setThemeChoice] = useThemeChoice();
   const commands = useMemo<SearchCommandDefinition[]>(() => [
     // §5.1's commands, each with the §5.2 key that does the same thing shown
@@ -360,11 +360,11 @@ export function DesktopChrome(p: DesktopChromeProps) {
           data-repo-switcher
           aria-haspopup="menu"
           aria-expanded={menuOpen}
-          aria-label={`Repository ${p.owner}/${p.repo}`}
+          aria-label={`Repository ${p.repoLabel}`}
           onClick={() => setMenuOpen((open) => !open)}
           className={`flex max-w-[min(260px,calc(100vw-488px))] items-center gap-1.5 rounded-[10px] pl-2.5 pr-2 font-mono text-small hover:bg-[var(--chrome-hover)] ${p.touch ? "h-11" : "h-9"}`}
         >
-          <span className="truncate">{menuRows.find((row) => row.current)?.label ?? `${p.owner}/${p.repo}`}</span>
+          <span className="truncate">{menuRows.find((row) => row.current)?.label ?? p.repoLabel}</span>
           <ChevronDownIcon />
         </button>
         {menuOpen && (
@@ -553,7 +553,8 @@ export interface DesktopPanelProps {
   walkthrough?: ReactNode;
   lenses?: ReactNode;
   doc: MapDocument;
-  repoSlug: string;
+  repoLabel: string;
+  registeredRepository: boolean;
   packageLayout: PackageLayout;
   packageGrouping: PackageGrouping;
   touch: boolean;
@@ -581,7 +582,7 @@ export function DesktopPanel(p: DesktopPanelProps) {
   const panelRef = useRef<HTMLElement>(null);
   const [districtFoldersExpanded, setDistrictFoldersExpanded] = useState(false);
   const [districtFilesExpanded, setDistrictFilesExpanded] = useState(false);
-  const crumbs = desktopPanelCrumbs(p.views, p.doc, p.repoSlug);
+  const crumbs = desktopPanelCrumbs(p.views, p.doc, p.repoLabel);
   const top = p.views[p.views.length - 1] ?? { type: "overview" as const };
   const layerOverview = useLayerOverview(p.doc, p.packageGrouping);
   const onHighlightDistrictsRef = useRef(p.onHighlightDistricts);
@@ -642,7 +643,7 @@ export function DesktopPanel(p: DesktopPanelProps) {
   };
 
   const rowColor = (district: number) => colorForDistrict(district);
-  const count = p.packageLayout.unconnectedFiles.length;
+  const filesWithoutLinks = filesWithoutLinksLabel(p.doc.coverage);
 
   return (
     <>
@@ -669,7 +670,7 @@ export function DesktopPanel(p: DesktopPanelProps) {
           <nav aria-label="Where you are" className="flex min-w-0 flex-1 items-center gap-0.5 overflow-hidden whitespace-nowrap" data-panel-breadcrumbs>
             {crumbs.map((crumb, index) => {
               const current = index === crumbs.length - 1;
-              const compactOverview = crumbs.length >= 3 && index === 0 && crumb.type === "overview";
+              const compactOverview = !p.registeredRepository && crumbs.length >= 3 && index === 0 && crumb.type === "overview";
               const crumbLabel = compactOverview ? `Overview · ${crumb.label}` : crumb.label;
               return (
                 // The brief: the last crumb gets roughly 60% and the
@@ -735,8 +736,8 @@ export function DesktopPanel(p: DesktopPanelProps) {
                   </h2>
                   <p className="mt-1.5 flex flex-wrap items-center gap-x-1 text-meta leading-[1.45] text-[var(--dim)]">
                     modularity <span className="font-mono">{p.doc.q.toFixed(3)}</span> ·
-                    <button type="button" data-open-map-quality onClick={p.onOpenQuality} className="inline-flex items-center gap-1 rounded px-0.5 hover:text-[var(--on)]" aria-label={`${count.toLocaleString("en-US")} files without links. Open map quality`}>
-                      <span data-unconnected-count>{count.toLocaleString("en-US")} files without links</span><InfoIcon />
+                    <button type="button" data-open-map-quality onClick={p.onOpenQuality} className="inline-flex items-center gap-1 rounded px-0.5 hover:text-[var(--on)]" aria-label={`${filesWithoutLinks}. Open map quality`}>
+                      <span data-unconnected-count>{filesWithoutLinks}</span><InfoIcon />
                     </button>
                   </p>
                   <div className="mt-4 flex min-h-8 items-center justify-between gap-2">
