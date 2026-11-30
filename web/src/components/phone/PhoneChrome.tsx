@@ -31,6 +31,7 @@ export interface PhoneChromeProps {
   catalogue: CatalogueEntry[] | undefined;
   repoSlug: string;
   repoLabel: string;
+  registeredRepository: boolean;
   layer: Layer;
   depthAuto: boolean;
   maxCh: number;
@@ -139,6 +140,7 @@ export function PhoneChrome(p: PhoneChromeProps) {
   const content = (
     <SelectionCard
       doc={p.doc}
+      repositoryLabel={p.registeredRepository ? p.repoLabel : undefined}
       packageLayout={p.packageLayout}
       sel={p.sel}
       selSym={p.selSym}

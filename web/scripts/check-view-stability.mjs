@@ -2099,6 +2099,9 @@ async function checkFolderLabelsAndUnconnected(browser, base, beforeBase, profil
   const workflowFile = doc.F.findIndex((path) => path === "web/app/components/workflow/types.ts");
   const workflowDistrict = doc.N[workflowFile][0];
   const unconnected = doc.N.flatMap((row, i) => doc.districts[String(row[0])].class === "unconnected" ? [i] : []);
+  const keptEdgeCount = doc.coverage?.zero_edge_files;
+  const coverageLabel = keptEdgeCount == null ? "Link coverage unavailable"
+    : `${keptEdgeCount.toLocaleString("en-US")} ${keptEdgeCount === 1 ? "file" : "files"} without links`;
   const referenceRows = Object.entries(doc.coverage?.references ?? {});
   const scipLanguages = referenceRows.filter(([, row]) => row.path === "scip");
   const qualityTitle = scipLanguages.length === 0
@@ -2112,7 +2115,7 @@ async function checkFolderLabelsAndUnconnected(browser, base, beforeBase, profil
   const trigger = page.locator(profile.isMobile
     ? "[data-map-quality] [data-unconnected-count]"
     : "[data-open-map-quality] [data-unconnected-count]");
-  report((await trigger.textContent())?.trim() === `${unconnected.length} files without links`, `${label}: quality entry counts files, not districts`);
+  report((await trigger.textContent())?.trim() === coverageLabel, `${label}: quality entry uses saved kept-edge coverage`);
   if (!profile.isMobile) report((await page.locator("[data-desktop-quality], [data-quality-strip]").count()) === 0,
     `${label}: desktop overview has no quality strip or open quality card`);
   const noRing = async () => page.locator('svg.map-svg [data-k^="f:"]').evaluateAll((els, indices) =>
@@ -2135,9 +2138,9 @@ async function checkFolderLabelsAndUnconnected(browser, base, beforeBase, profil
   }
   const qualityCard = page.locator(profile.isMobile ? '[data-sheet-card="quality"]' : "[data-desktop-quality]");
   const qualityText = await qualityCard.innerText();
-  report(qualityText.includes(qualityTitle) && qualityText.includes("Imports it could not follow") &&
-    qualityText.includes(`${unconnected.length} files without links`),
-  `${label}: quality card uses the approved title and file count`);
+  report(qualityText.includes(qualityTitle) && qualityText.includes("Files without links by language") &&
+    qualityText.includes(coverageLabel) && qualityText.includes("Files in groups outside the map"),
+  `${label}: quality card shows coverage and labels off-map groups separately`);
   if (scipLanguages.length > 0) {
     report(qualityText.includes("SCIP"), `${label}: quality copy describes the map's SCIP references`);
   } else {

@@ -272,7 +272,42 @@ for(const [width,height] of [[320,568],[390,844],[844,390],[768,1024],[1280,900]
   assert(await page.locator('.cm-content').innerText().then(text=>text.includes('def ')),'personal library → refresh → map → read journey did not display committed source');
  }
  await page.goto(`${browserOrigin}/`);await page.getByRole('heading',{name:'Mapped repositories'}).waitFor();await page.screenshot({path:`../reader-evidence/personal-${width}-${colorScheme}.png`,animations:'disabled'});
- const base=`http://127.0.0.1:8988/snapshot/${fixture.snapshotA}?file=${fixture.file}`;
+ const snapshotUrl=`${browserOrigin}/snapshot/${fixture.snapshotA}`;
+ const base=`${snapshotUrl}?file=${fixture.file}`;
+ if((width===390||width===1280)&&colorScheme==='light'){
+  const breadcrumbPage=await context.newPage();
+  const exactMap=await breadcrumbPage.request.get(`${browserOrigin}/api/maps/snapshot/${fixture.snapshotA}`);
+  assert.equal(exactMap.headers()['x-tolmap-commit'],fixture.a);
+  const pinnedMap=await exactMap.json();
+  const fileIndex=pinnedMap.F.indexOf(fixture.file);
+  assert(fileIndex>=0 && pinnedMap.E.some(([source])=>source===fileIndex));
+  const district=pinnedMap.N[fileIndex][0];
+  const root=phoneShell
+   ? breadcrumbPage.locator('[data-breadcrumb]').getByRole('button',{name:'reader',exact:true})
+   : breadcrumbPage.locator('[data-panel-crumb="0"]').filter({hasText:/^reader$/});
+  const overview=phoneShell
+   ? breadcrumbPage.locator('[data-sheet-card="overview"]').getByText('reader',{exact:true})
+   : root;
+
+  await breadcrumbPage.goto(snapshotUrl);
+  await overview.waitFor();
+
+  await breadcrumbPage.goto(`${snapshotUrl}?d=${district}`);
+  await breadcrumbPage.locator('[data-sheet-card="district"]').waitFor();
+  await root.waitFor();
+
+  await breadcrumbPage.goto(base);
+  await breadcrumbPage.locator('[data-sheet-card="file"]').waitFor();
+  if(phoneShell){
+   await breadcrumbPage.locator('[data-sheet-grabber]').click();
+   await breadcrumbPage.locator('[data-phone-sheet][data-detent="half"]').waitFor();
+  }
+  await breadcrumbPage.locator('[data-link-count="out"]').click();
+  await breadcrumbPage.locator('[data-list="out"]').first().waitFor();
+  await root.waitFor();
+  assert.equal(new URL(breadcrumbPage.url()).pathname,`/snapshot/${fixture.snapshotA}`);
+  await breadcrumbPage.close();
+ }
  await page.goto(base);await page.locator('.map-svg').waitFor();await page.getByRole('button',{name:'Read selected source'}).waitFor();await settleCamera(page);
  const repositoryButton=page.getByRole('button',{name:phoneShell?'Repository reader: switch repository or go home':'Repository reader',exact:true});
  await repositoryButton.waitFor();

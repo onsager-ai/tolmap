@@ -1137,6 +1137,7 @@ export function MapView() {
           catalogue={catalogue}
           repoSlug={repoSlug}
           repoLabel={repoLabel}
+          registeredRepository={repositoryLabel != null}
           layer={search.layer}
           depthAuto={search.depth == null}
           maxCh={maxCh}
@@ -1329,6 +1330,7 @@ export function MapView() {
         lenses={lensPanel}
         doc={doc}
         repoLabel={repoLabel}
+        registeredRepository={repositoryLabel != null}
         packageLayout={packageLayout}
         packageGrouping={packageGrouping}
         touch={touch}
