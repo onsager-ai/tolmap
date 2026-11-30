@@ -144,6 +144,7 @@ async fn catalogue_and_history_reread_cli_publications_and_repeated_commits() {
         )
         .await
         .unwrap();
+    assert_eq!(response.headers()["x-tolmap-repository-id"], "repo-id");
     {
         use sha2::Digest;
         assert_eq!(

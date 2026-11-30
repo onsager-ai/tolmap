@@ -104,7 +104,7 @@ access includes private source and credential-backed management.
 | `GET /api/jobs/{id}` | Re-read durable `JobSnapshot`, including worker phase/progress and terminal errors. |
 | `POST /api/jobs/{id}/cancel` | Cancel queued work or stop its isolated indexer; completed maps remain available. |
 | `POST /api/jobs/{id}/retry` | Start a fresh attempt for that job's registered repository, returning a one-job batch. |
-| `GET /api/maps/snapshot/{snapshot_id}` | Exact saved map bytes and `x-tolmap-commit`. Browser URL is `/snapshot/{snapshot_id}`. |
+| `GET /api/maps/snapshot/{snapshot_id}` | Exact saved map bytes, `x-tolmap-commit`, and `x-tolmap-repository-id` for looking up the registered name in the catalogue. Browser URL is `/snapshot/{snapshot_id}`. |
 | `GET /api/maps/personal/{repository_id}` | Latest complete map, optionally selecting a retained `commit`. History always links exact snapshot IDs. |
 
 Both map paths support `/symbols?district=N`, `/provenance`, `/source?commit=SHA&path=...`,

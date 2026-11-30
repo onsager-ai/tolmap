@@ -190,6 +190,7 @@ export function jobEventsUrl(jobId: string): string {
 
 export async function getServiceMapSnapshot(owner: string, repo: string, commit?: string) {
   let indexedCommit = commit;
+  let repositoryId: string | undefined;
   let mapSha256: string | undefined;
   const qs = commit ? `?commit=${encodeURIComponent(commit)}` : "";
   const document = await requestTracked<MapDocument>(
@@ -197,6 +198,7 @@ export async function getServiceMapSnapshot(owner: string, repo: string, commit?
     async (response) => {
       indexedCommit = response.headers.get("x-tolmap-commit") ?? commit;
       if (response.ok) {
+        repositoryId = response.headers.get("x-tolmap-repository-id") ?? undefined;
         // crypto.subtle exists only in secure contexts (HTTPS or localhost);
         // `tolmap web` reached over plain HTTP supplies the digest itself.
         mapSha256 = response.headers.get("x-tolmap-map-sha256") ?? undefined;
@@ -207,7 +209,7 @@ export async function getServiceMapSnapshot(owner: string, repo: string, commit?
       }
     },
   );
-  return { document, indexedCommit, mapSha256 };
+  return { document, indexedCommit, mapSha256, repositoryId };
 }
 
 export function getSnapshotFreshness(owner: string, repo: string, commit: string) {

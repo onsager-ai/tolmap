@@ -29,8 +29,9 @@ export interface PhoneChromeProps {
   packageLayout: PackageLayout;
   packageGrouping: PackageGrouping;
   catalogue: CatalogueEntry[] | undefined;
-  owner: string;
-  repo: string;
+  repoSlug: string;
+  repoLabel: string;
+  registeredRepository: boolean;
   layer: Layer;
   depthAuto: boolean;
   maxCh: number;
@@ -125,7 +126,7 @@ const LAYERS: { id: Layer; name: string; meaning: string }[] = [
  * cards (SheetCards.tsx's SelectionCard). State lives in MapView, which
  * also owns the back stack (map/backStack.ts). */
 export function PhoneChrome(p: PhoneChromeProps) {
-  const slug = `${p.owner}/${p.repo}`;
+  const repositoryTitle = p.catalogue?.find((entry) => entry.slug === p.repoSlug)?.label ?? p.repoLabel;
   const searchBox = useVisualViewportBox(p.searchOpen);
   // §7.2: closing search returns focus to what opened it, the pill's search
   // button (a person on a keyboard or a screen reader lands where they were).
@@ -139,6 +140,7 @@ export function PhoneChrome(p: PhoneChromeProps) {
   const content = (
     <SelectionCard
       doc={p.doc}
+      repositoryLabel={p.registeredRepository ? p.repoLabel : undefined}
       packageLayout={p.packageLayout}
       sel={p.sel}
       selSym={p.selSym}
@@ -176,7 +178,7 @@ export function PhoneChrome(p: PhoneChromeProps) {
   const overview = (
     <OverviewCard
       doc={p.doc}
-      slug={slug}
+      slug={p.repoLabel}
       layer={p.layer}
       packageLayout={p.packageLayout}
       packageGrouping={p.packageGrouping}
@@ -218,7 +220,7 @@ export function PhoneChrome(p: PhoneChromeProps) {
       >
         <button
           type="button"
-          aria-label={`Search ${slug}`}
+          aria-label={`Search ${p.repoLabel}`}
           data-open-search
           onClick={p.onOpenSearch}
           className="flex h-11 min-w-[96px] flex-1 items-center gap-2.5 px-2 text-left"
@@ -231,13 +233,13 @@ export function PhoneChrome(p: PhoneChromeProps) {
         <button
           type="button"
           data-switch-repo
-          aria-label={`Repository ${slug}: switch repository or go home`}
+          aria-label={`Repository ${p.repoLabel}: switch repository or go home`}
           aria-haspopup="dialog"
           aria-expanded={p.reposOpen}
           onClick={p.onOpenRepos}
           className="flex h-11 min-w-0 max-w-[68%] shrink items-center gap-1.5 rounded-[22px] border border-[var(--rule)] bg-[var(--chrome)] pl-3.5 pr-2.5 text-[var(--on)]"
         >
-          <span className="min-w-0 truncate font-mono text-[15px]">{p.catalogue?.find((m) => m.slug === slug)?.label ?? slug}</span>
+          <span className="min-w-0 truncate font-mono text-[15px]">{repositoryTitle}</span>
           <span className="shrink-0 text-[var(--dim)]">
             <ChevronDownIcon size={16} />
           </span>
@@ -361,7 +363,7 @@ export function PhoneChrome(p: PhoneChromeProps) {
           this map as it was, never to a dead sheet entry. */}
       {p.reposOpen && (
         <ModalSheet kind="repo" label="Repositories" title="Repository" closeLabel="Close repositories" landscape={p.landscape} onClose={p.onCloseRepos}>
-          <RepoSheetBody doc={p.doc} slug={slug} catalogue={p.catalogue} onLeave={p.onCloseRepos} />
+          <RepoSheetBody doc={p.doc} slug={p.repoSlug} label={repositoryTitle} catalogue={p.catalogue} onLeave={p.onCloseRepos} />
         </ModalSheet>
       )}
 
@@ -450,7 +452,7 @@ function ModalSheet({
  * home never sits below a long list; then the other mapped repositories as
  * 56 px rows (the same catalogue query Home lists). Every row is a real
  * link that replaces the sheet's history entry (see PhoneChrome). */
-function RepoSheetBody({ doc, slug, catalogue, onLeave }: { doc: MapDocument; slug: string; catalogue: CatalogueEntry[] | undefined; onLeave(): void }) {
+function RepoSheetBody({ doc, slug, label, catalogue, onLeave }: { doc: MapDocument; slug: string; label: string; catalogue: CatalogueEntry[] | undefined; onLeave(): void }) {
   const openAddRepository = useAddRepository();
   let mainland = 0;
   for (const d of Object.values(doc.districts)) if (districtClass(d) === "mainland") mainland++;
@@ -460,7 +462,7 @@ function RepoSheetBody({ doc, slug, catalogue, onLeave }: { doc: MapDocument; sl
     <>
       <div data-repo-current className="mt-1.5 rounded-[14px] border border-[var(--rule)] bg-[var(--chrome2)] px-3.5 py-2.5">
         <div className="text-meta text-[var(--dim)]">On screen</div>
-        <div className="truncate font-mono text-row">{catalogue?.find((m) => m.slug === slug)?.label ?? slug}</div>
+        <div className="truncate font-mono text-row">{label}</div>
         <div className="text-meta text-[var(--dim)]">
           <span className="font-mono">{doc.F.length.toLocaleString("en-US")}</span> files · <span className="font-mono">{mainland}</span> districts
         </div>

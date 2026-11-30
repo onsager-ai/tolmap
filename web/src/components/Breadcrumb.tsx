@@ -5,6 +5,7 @@ import { ancestorsOf, decodeDistrictSymbols, rowName } from "@/map/symbolCards";
 
 interface Props {
   doc: MapDocument;
+  repositoryLabel?: string;
   sel: number | null;
   selSym: number | null;
   selD: number | null;
@@ -47,7 +48,7 @@ interface Props {
  * common breadcrumb convention. Shared between the desktop card and the
  * phone sheet: both render SelectionPanel's header, which is where this
  * mounts, so there is only one implementation to keep the two in sync. */
-export function Breadcrumb({ doc, sel, selSym, selD, selHSym, symbolsDoc, onSelectRepo, onSelectDistrict, onSelectFile, onSelectHierSymbol }: Props) {
+export function Breadcrumb({ doc, repositoryLabel = doc.repo, sel, selSym, selD, selHSym, symbolsDoc, onSelectRepo, onSelectDistrict, onSelectFile, onSelectHierSymbol }: Props) {
   const decoded = useMemo(() => (symbolsDoc ? decodeDistrictSymbols(symbolsDoc) : null), [symbolsDoc]);
   const hierChain = useMemo(() => {
     if (!decoded || selHSym == null) return null;
@@ -84,7 +85,7 @@ export function Breadcrumb({ doc, sel, selSym, selD, selHSym, symbolsDoc, onSele
       className="mb-0.5 flex flex-wrap items-center gap-x-1 gap-y-0.5 text-meta text-[var(--dim)] touch:flex-nowrap touch:overflow-hidden touch:[&_*]:min-w-0 touch:[&_*]:truncate touch:[&_button]:min-h-[44px]"
     >
       <button type="button" className="font-mono hover:text-[var(--on)]" onClick={onSelectRepo}>
-        {doc.repo}
+        {repositoryLabel}
       </button>
       <span aria-hidden="true">›</span>
       {districtIsCurrent ? (
