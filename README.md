@@ -7,7 +7,7 @@
 
 tolmap builds a local code map of a Git repository. It groups related files into districts and shows the imports that connect them. Explore the map in a browser or query it from the command line.
 
-![Tolmap demo showing how to navigate from a district on the map to a file’s source code](docs/media/tolmap-navigate-to-code.gif)
+![Tolmap zooms from the Vite repository overview into the module-runner district, revealing its file parcels](docs/media/tolmap-district-zoom.gif)
 
 ## Quickstart
 
