@@ -7,6 +7,8 @@
 
 tolmap builds a local code map of a Git repository. It groups related files into districts and shows the imports that connect them. Explore the map in a browser or query it from the command line.
 
+![Tolmap demo showing how to navigate from a district on the map to a file’s source code](docs/media/tolmap-navigate-to-code.gif)
+
 ## Quickstart
 
 The [tolmap package on npm](https://www.npmjs.com/package/tolmap) includes the Rust CLI and viewer for Linux x64 with glibc 2.35 or newer. You'll need Git and Node.js 22.14.0 or newer.
