@@ -1388,7 +1388,8 @@ fn toplevel(repo: &Path) -> Result<PathBuf, CheckError> {
             repo.display()
         )));
     }
-    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let path = String::from_utf8_lossy(&output.stdout);
+    let path = path.strip_suffix('\n').unwrap_or(&path);
     Ok(PathBuf::from(path))
 }
 
@@ -1846,6 +1847,22 @@ fn build_base_map_bytes(graph: GraphData, out: &Path) -> Result<(PathBuf, Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repository_root_preserves_trailing_spaces_in_checkout_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo ");
+        std::fs::create_dir(&repo).unwrap();
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "--quiet"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        assert_eq!(repository_root(&repo, false).unwrap(), repo);
+    }
 
     fn close(left: f64, right: f64) -> bool {
         (left - right).abs() < 1e-12
