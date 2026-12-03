@@ -2,7 +2,7 @@ name: Public map measurement
 
 on:
   push:
-    branches: [t3/orca-scratch-measurement]
+    branches: [t3/orca-layout-measurement]
     paths:
       - .github/workflows/public-map-measurement.yml
       - .github/measurement/**
@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   measure:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && github.run_attempt == 1 }}
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
@@ -92,7 +92,7 @@ jobs:
         env:
           MEASUREMENT_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: exec /usr/bin/python3 -I -B .github/measurement/measure.py --eligibility "$RUNNER_TEMP"
-      - name: Diagnose Orca at 32 MiB and retry only on verified scratch exhaustion
+      - name: Measure pinned Orca once at 64 MiB scratch
         run: bash .github/measurement/run.sh
       - name: Verify atomic publication and both viewer generations on loopback
         if: ${{ !cancelled() && steps.browser-build.outcome == 'success' }}

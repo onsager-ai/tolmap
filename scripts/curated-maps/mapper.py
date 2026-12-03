@@ -132,7 +132,7 @@ def mapping_limits():
 
 
 def map_offline(binary, libraries, source, languages, *, launch=subprocess.Popen,
-                scratch_bytes=MAX_SCRATCH):
+                scratch_bytes=MAX_SCRATCH, receiver_timeout=60):
     """Run the trusted mapper and return its bounded artifact stream."""
     require(sys.platform == "linux" and os.geteuid() != 0, "a non-root Linux sandbox is required")
     require(binary.is_file() and libraries.is_dir(), "trusted mapper and library directory required")
@@ -155,7 +155,7 @@ def map_offline(binary, libraries, source, languages, *, launch=subprocess.Popen
     # frames, each smaller than RLIMIT_FSIZE, with independent receiver bounds.
     with launch(command, preexec_fn=mapping_limits, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, env={"PATH": "/usr/bin:/bin"}) as process:
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + receiver_timeout
         eof = False
 
         def read(size):
@@ -164,7 +164,7 @@ def map_offline(binary, libraries, source, languages, *, launch=subprocess.Popen
             while len(data) < size:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
-                    raise subprocess.TimeoutExpired(command, 60)
+                    raise subprocess.TimeoutExpired(command, receiver_timeout)
                 part = os.read(process.stdout.fileno(), size - len(data))
                 if not part:
                     eof = True

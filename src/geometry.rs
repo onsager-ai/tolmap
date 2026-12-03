@@ -501,6 +501,12 @@ pub fn build_curated(
         .map(|language| (".".to_owned(), *language))
         .collect::<Vec<_>>();
     let progress = crate::progress::Progress::silent();
+    #[cfg(target_os = "linux")]
+    let progress = if std::env::var_os("TOLMAP_MEASURE_CURATED").is_some() {
+        crate::progress::Progress::new(curated_measurement_event)
+    } else {
+        progress
+    };
     let (graph, symbols) = extract::build_curated_with_symbols(repo, &sources, &progress)?;
     #[cfg(target_os = "linux")]
     {
@@ -514,6 +520,7 @@ pub fn build_curated(
     }
     let excluded_tests = extract::excluded_tests_with_hidden(repo, &sources, true)?;
     let nodes = graph.nodes.clone();
+    progress.log("curated_prepare_start");
     let map = prepare_map(
         graph,
         Some(excluded_tests),
@@ -531,6 +538,7 @@ pub fn build_curated(
         None,
         &progress,
     )?;
+    progress.log("curated_prepare_end");
     #[cfg(target_os = "linux")]
     {
         let stats = rustix::fs::statvfs("/tmp")?;
@@ -541,7 +549,53 @@ pub fn build_curated(
         );
     }
     let symbols = crate::symbols::mapped_symbols(repo, &nodes, &map, symbols, &progress)?;
+    progress.log("curated_export_start");
     Ok((map, symbols))
+}
+
+#[cfg(target_os = "linux")]
+fn curated_measurement_event(event: crate::worker::WorkerEvent) {
+    use crate::worker::WorkerEvent;
+
+    let (stage, boundary) = match event {
+        WorkerEvent::StageStarted { stage, .. } => (format!("{stage:?}"), "start"),
+        WorkerEvent::StageFinished { stage, success, .. } => {
+            (format!("{stage:?}"), if success { "end" } else { "failed" })
+        }
+        WorkerEvent::Log { message, .. } => match message.as_ref() {
+            "curated_prepare_start" => ("PrepareMap".to_owned(), "start"),
+            "curated_prepare_end" => ("PrepareMap".to_owned(), "end"),
+            "curated_export_start" => ("Export".to_owned(), "start"),
+            // The pipeline emits merge_tiny immediately before district layout.
+            message if message.starts_with("merge_tiny ") => ("DistrictLayout".to_owned(), "start"),
+            message
+                if message.starts_with("index_timing ")
+                    && message.contains("\"stage\":\"district_layout\"") =>
+            {
+                ("DistrictLayout".to_owned(), "end")
+            }
+            _ => return,
+        },
+        _ => return,
+    };
+    let mut clock = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // The calls initialize their respective output structs on success.
+    let (clock, usage) = unsafe {
+        if libc::clock_gettime(libc::CLOCK_MONOTONIC, clock.as_mut_ptr()) != 0
+            || libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) != 0
+        {
+            return;
+        }
+        (clock.assume_init(), usage.assume_init())
+    };
+    let mono_ns = clock.tv_sec * 1_000_000_000 + clock.tv_nsec;
+    let cpu_us = |time: libc::timeval| time.tv_sec * 1_000_000 + time.tv_usec;
+    eprintln!(
+        "TOLMAP_MEASUREMENT stage={stage} boundary={boundary} mono_ns={mono_ns} cpu_us={} peak_rss_kib={}",
+        cpu_us(usage.ru_utime) + cpu_us(usage.ru_stime),
+        usage.ru_maxrss,
+    );
 }
 
 /// Runs the pipeline (partition, naming, geometry, parcels) against an
