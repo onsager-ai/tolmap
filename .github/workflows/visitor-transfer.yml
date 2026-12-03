@@ -15,12 +15,11 @@ jobs:
     timeout-minutes: 45
     env:
       CANDIDATE: e05c01a92a62d056558b546d6b6bf617a6819b3d
-      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/measurement-chromium
     steps:
       - name: Verify the candidate and isolate the measurement sources
         run: |
           git init --quiet --template=
-          git -c http.followRedirects=false fetch --no-tags --depth=2 \
+          git -c http.followRedirects=false fetch --no-tags --depth=8 \
             https://github.com/onsager-ai/tolmap.git "$GITHUB_SHA" "$CANDIDATE"
           git merge-base --is-ancestor "$CANDIDATE" "$GITHUB_SHA"
           git diff --name-only "$CANDIDATE" "$GITHUB_SHA" | awk '
@@ -28,6 +27,7 @@ jobs:
             END {exit bad}'
           git checkout --detach "$GITHUB_SHA"
           printf 'Measurement %s\nCandidate %s\n' "$GITHUB_SHA" "$CANDIDATE"
+          printf 'PLAYWRIGHT_BROWSERS_PATH=%s/measurement-chromium\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
