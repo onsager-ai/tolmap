@@ -1,0 +1,100 @@
+--- a/src/geometry.rs
++++ b/src/geometry.rs
+@@ -498,5 +498,7 @@
+         .collect::<Vec<_>>();
+     let progress = crate::progress::Progress::silent();
++    eprintln!("TOLMAP_DIAG phase=extract");
+     let (graph, symbols) = extract::build_curated_with_symbols(repo, &sources, &progress)?;
++    eprintln!("TOLMAP_DIAG phase=map");
+     let excluded_tests = extract::excluded_tests(repo, &sources)?;
+     let nodes = graph.nodes.clone();
+@@ -518,4 +520,5 @@
+         &progress,
+     )?;
++    eprintln!("TOLMAP_DIAG phase=symbol-output");
+     crate::symbols::write_sibling_with_progress(repo, &nodes, &output, symbols, &progress)?;
+     Ok(output)
+@@ -712,4 +715,7 @@
+     let temporary = output.with_extension("json.tmp");
+     let byte_count = bytes.len() as u64;
++    if byte_count > 20 * 1024 * 1024 {
++        eprintln!("TOLMAP_DIAG phase=map file=/tmp/out/map.json.tmp offset=0 requested={byte_count}");
++    }
+     fs::write(&temporary, bytes)?;
+     fs::rename(&temporary, &output)?;
+--- a/src/naming.rs
++++ b/src/naming.rs
+@@ -102,4 +102,7 @@
+ pub fn save_cache(path: &Path, cache: &NameCache) -> std::io::Result<()> {
+     let json = serde_json::to_string_pretty(cache)?;
++    if json.len() > 20 * 1024 * 1024 {
++        eprintln!("TOLMAP_DIAG phase=naming file=/tmp/out/map.names.json offset=0 requested={}", json.len());
++    }
+     fs::write(path, json)
+ }
+--- a/src/symbols.rs
++++ b/src/symbols.rs
+@@ -232,4 +232,10 @@
+         let started = Instant::now();
+         let start = self.file.stream_position()?;
++        if start + bytes.len() as u64 > 20 * 1024 * 1024 {
++            eprintln!(
++                "TOLMAP_DIAG phase=extract-symbols file={} offset={start} requested={}",
++                self.path.display(), bytes.len()
++            );
++        }
+         self.file.write_all(&bytes)?;
+         self.index
+@@ -2311,4 +2317,7 @@
+         let bytes = serde_json::to_vec(&response)?;
+         let byte_count = bytes.len() as u64;
++        if byte_count > 20 * 1024 * 1024 {
++            eprintln!("TOLMAP_DIAG phase=district-symbols file=/tmp/out/map.symbols.tmp/{id}.json offset=0 requested={byte_count}");
++        }
+         fs::write(temporary_dir.join(format!("{id}.json")), bytes)?;
+         write_stage.advance(byte_count);
+@@ -2316,4 +2325,7 @@
+     let bytes = serde_json::to_vec(&document)?;
+     let byte_count = bytes.len() as u64;
++    if byte_count > 20 * 1024 * 1024 {
++        eprintln!("TOLMAP_DIAG phase=combined-symbols file=/tmp/out/map.symbols.json.tmp offset=0 requested={byte_count}");
++    }
+     fs::write(&temporary, bytes)?;
+     write_stage.advance(byte_count);
+--- a/src/curated.rs
++++ b/src/curated.rs
+@@ -28,4 +28,5 @@
+     tolmap::geometry::build_curated(source, languages, out)?;
+
++    eprintln!("TOLMAP_DIAG phase=validate-output");
+     let mut remaining = MAX_PAGE;
+     let map = read_regular(&root, "map.json", &mut remaining)?;
+@@ -57,4 +58,6 @@
+     ensure!(count == expected.len(), "missing district symbols");
+
++    eprintln!("TOLMAP_DIAG phase=export-stdout");
++    let mut wire_bytes = 7 + map.len() + 12;
+     let mut stream = io::stdout().lock();
+     stream.write_all(b"{\"map\":")?;
+@@ -63,4 +66,7 @@
+     for (index, id) in districts.keys().enumerate() {
+         let data = read_regular(&symbols, &format!("{id}.json"), &mut remaining)?;
++        let requested = usize::from(index > 0) + id.len() + 3 + data.len();
++        report_stdout_write(wire_bytes, requested);
++        wire_bytes += requested;
+         if index > 0 {
+             stream.write_all(b",")?;
+@@ -69,6 +75,13 @@
+         stream.write_all(&data)?;
+     }
++    report_stdout_write(wire_bytes, 2);
+     stream.write_all(b"}}")?;
+     stream.flush()?;
+     Ok(())
++}
++
++fn report_stdout_write(offset: usize, requested: usize) {
++    if (offset + requested) as u64 > MAX_PAGE {
++        eprintln!("TOLMAP_DIAG phase=export-stdout file=stdout-memfd offset={offset} requested={requested}");
++    }
+ }

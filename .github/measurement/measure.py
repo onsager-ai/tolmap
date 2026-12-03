@@ -5,6 +5,7 @@ import gzip
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import subprocess
 import sys
@@ -144,6 +145,63 @@ def coverage(entries):
     return totals
 
 
+def report_exclusions(files, wanted):
+    source = {path for path in files if Path(path).suffix in mapper.EXTENSIONS}
+    staged = source.intersection(wanted)
+    excluded = source - staged
+    joint = {"source": Counter(), "resolver_metadata": Counter()}
+    subtrees = Counter()
+    samples = {}
+    path_markers = Counter()
+    marker_samples = {}
+    for path in sorted(set(files) - wanted.keys()):
+        parts = path.split("/")
+        basename = parts[-1]
+        rules = "+".join(rule for rule, matched in (
+            ("dot", any(part.startswith(".") for part in parts)),
+            ("setup", basename == "setup.py"),
+            ("config", ".config." in basename),
+        ) if matched)
+        mapper.require(bool(rules), "excluded path has no staging predicate")
+        prefix = parts[0] if len(parts) > 1 else "<root>"
+        kind = "source" if path in source else "resolver_metadata"
+        joint[kind][prefix, rules] += 1
+        if kind == "source":
+            key = ("/".join(parts[:min(4, len(parts) - 1)]) or "<root>", rules)
+            subtrees[key] += 1
+            samples.setdefault(key, path)
+            directories = set(parts[:-1])
+            for marker, present in (
+                ("vendor_directory", bool(directories & {"node_modules", "third_party", "vendor"})),
+                ("fixture_directory", bool(directories & {"fixtures", "__fixtures__", "testdata"})),
+                ("output_directory", bool(directories & {"dist", "build", "generated", ".next", ".output"})),
+                ("app_src", len(parts) >= 4 and parts[0] == "apps" and parts[2] == "src"),
+                ("package_src", len(parts) >= 4 and parts[0] == "packages" and parts[2] == "src"),
+            ):
+                if present:
+                    key = (prefix, rules, marker)
+                    path_markers[key] += 1
+                    marker_samples.setdefault(key, path)
+
+    for kind, counts in joint.items():
+        report(staging_exclusions=kind,
+               joint=[[prefix, rules, count] for (prefix, rules), count in sorted(counts.items())],
+               total=sum(counts.values()))
+    report(excluded_source_path_evidence=[
+        [prefix, rules, count, samples[prefix, rules]]
+        for (prefix, rules), count in subtrees.most_common(50)
+    ], source_subtree_groups=len(subtrees))
+    report(excluded_source_path_markers=[
+        [prefix, rules, marker, count, marker_samples[prefix, rules, marker]]
+        for (prefix, rules, marker), count in sorted(path_markers.items())
+    ])
+    report(source_candidates=len(source), staged_source=len(staged),
+           excluded_source=len(excluded))
+    mapper.require((len(source), len(staged), len(excluded)) == (28_557, 8_134, 20_423)
+                   and sum(joint["source"].values()) == len(excluded),
+                   "T3 Code source exclusion totals differ from the pinned baseline")
+
+
 def stage(repo, source, wanted):
     source.mkdir(mode=0o700)
     batch = source.parent / "objects"
@@ -174,6 +232,26 @@ def measure_mapper(work, binary, libraries, source, languages):
                  "mapper wall_s=%e user_s=%U sys_s=%S largest_rss_KiB=%M exit=%x", *command],
                 stderr=stderr, **kwargs,
             )
+        report(mapper_stdout_bytes=os.fstat(kwargs["stdout"].fileno()).st_size,
+               mapper_file_limit_bytes=mapper.MAX_PAGE)
+        with error_path.open("rb") as stderr:
+            stderr.seek(max(0, error_path.stat().st_size - 64 * 1024))
+            for line in stderr.read(64 * 1024).splitlines():
+                match = re.fullmatch(
+                    rb"TOLMAP_DIAG phase=(extract|map|symbol-output|validate-output|export-stdout"
+                    rb"|extract-symbols|naming|district-symbols|combined-symbols)"
+                    rb"(?: file=(/tmp/tolmap-symbols-[0-9]+-[a-f0-9-]{36}\.spool"
+                    rb"|/tmp/out/map\.(?:json\.tmp|names\.json|symbols\.json\.tmp"
+                    rb"|symbols\.tmp/[0-9]+\.json)|stdout-memfd)"
+                    rb" offset=([0-9]+) requested=([0-9]+))?", line,
+                )
+                if match:
+                    phase_name, file, offset, requested = match.groups()
+                    fields = {"mapper_phase": phase_name.decode("ascii")}
+                    if file:
+                        fields.update(write_file=file.decode("ascii"), offset_bytes=int(offset),
+                                      requested_bytes=int(requested), intended_end_bytes=int(offset) + int(requested))
+                    report(**fields)
         if measured.returncode:
             with error_path.open("rb") as stderr:
                 detail = stderr.read(4096).lower()
@@ -232,6 +310,8 @@ def main():
     languages = sorted(set(mapper.EXTENSIONS.values()))
     wanted = mapper.approved_sources(files, languages)
     report(eligible_before_path_filters=coverage(files), staged_candidate=coverage(wanted))
+    if name == "t3code":
+        report_exclusions(files, wanted)
     languages = sorted({entry[2] for entry in wanted.values()})
     source = work / "source"
     phase(work, "verified source and metadata staging")

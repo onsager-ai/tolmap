@@ -2,7 +2,7 @@ name: Public map measurement
 
 on:
   push:
-    branches: [t3/public-ci-map-measurement]
+    branches: [t3/diagnose-ci-file-size]
     paths: [.github/workflows/public-map-measurement.yml, .github/measurement/**]
 
 permissions:
@@ -37,9 +37,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24.21.0"
-      - name: Build the reviewed Tolmap mapper
+      - name: Build the reviewed Tolmap mapper with byte-only diagnostics
         working-directory: reviewed-mapper
         run: |
+          git apply --check ../.github/measurement/mapper-diagnostics.patch
+          git apply ../.github/measurement/mapper-diagnostics.patch
           export LEIDEN_PREFIX="$RUNNER_TEMP/leiden"
           bash scripts/install-leiden.sh "$LEIDEN_PREFIX" >"$RUNNER_TEMP/leiden-build.log" 2>&1 || {
             tail -60 "$RUNNER_TEMP/leiden-build.log"
@@ -67,5 +69,5 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm exec vite build --config curated/vite.config.ts --outDir "$RUNNER_TEMP/curated-assets"
           pnpm exec playwright install --with-deps --only-shell chromium
-      - name: Measure Magpie, then T3 Code, then conditional Orca
+      - name: Diagnose Magpie, then T3 Code
         run: bash .github/measurement/run.sh
