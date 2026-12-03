@@ -1,0 +1,240 @@
+"""Exercise curator refresh and static staging using a synthetic Git remote."""
+
+import argparse
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from unittest.mock import patch
+
+import curate
+from check import interrupted, refuses
+from check_mapper import source_tree, synthetic_sources
+from mapper import MARKER
+
+
+SLUG = "test/map"
+APPROVAL = {"id": 7, "languages": ["py", "go", "ts"]}
+COMMIT_DATE = "2026-01-01T00:00:00Z"
+
+
+class SyntheticRemote:
+    def __init__(self, path):
+        self.path = path
+        self.git("init", "--quiet", "--template=", "--initial-branch=main", str(path))
+        self.git("-C", str(path), "config", "uploadpack.allowReachableSHA1InWant", "true")
+        self.blobs = synthetic_sources()
+        self.pins = {}
+        self.requests = []
+        self.commit()
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["/usr/bin/git", "-C", str(self.path.parent), "-c", "core.hooksPath=/dev/null", *args],
+            text=True, env={**os.environ, "GIT_COMMITTER_DATE": COMMIT_DATE},
+        ).strip()
+
+    def commit(self):
+        for name, data in self.blobs.items():
+            path = self.path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        self.git("-C", str(self.path), "add", "--all")
+        self.git("-C", str(self.path), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "--quiet", "--no-gpg-sign", "--date", COMMIT_DATE, "-m", "Synthetic code")
+        self.head = self.git("-C", str(self.path), "rev-parse", "HEAD")
+        tree = self.git("-C", str(self.path), "rev-parse", "HEAD^{tree}")
+        self.pins[self.head] = (tree, {"sha": tree, **source_tree(self.blobs)})
+
+    def api(self, query):
+        if query == SLUG:
+            return {"id": APPROVAL["id"], "private": False, "visibility": "public",
+                    "full_name": SLUG, "default_branch": "main"}
+        if query == f"{SLUG}/git/ref/heads/main":
+            return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": self.head}}
+        for commit, (tree, document) in self.pins.items():
+            if query == f"{SLUG}/git/commits/{commit}":
+                return {"sha": commit, "tree": {"sha": tree}, "committer": {"date": COMMIT_DATE}}
+            if query == f"{SLUG}/git/trees/{tree}?recursive=1":
+                return document
+        raise AssertionError(f"unexpected GitHub API request: {query}")
+
+    def transport(self, run, command, **kwargs):
+        if "fetch" in command:
+            assert command[-1] == f"https://github.com/{SLUG}.git"
+            self.requests.append(set(kwargs["input"].decode().splitlines()))
+            command = [
+                *command[:4], "-c", "protocol.file.allow=always",
+                *command[4:-1], self.path.as_uri(),
+            ]
+        return run(command, **kwargs)
+
+
+def check_refresh(root, binary, libraries):
+    remote = SyntheticRemote(root / "remote")
+    workspace = root / "workspace"
+    allowlist = root / "approvals.json"
+    curate.write_json(allowlist, {SLUG: APPROVAL})
+    assets = root / "assets"
+    assets.mkdir()
+    for name in ("curated.js", "curated.css"):
+        (assets / name).touch()
+
+    def command(*args):
+        with patch.object(sys, "argv", ["curate.py", *args, "--workspace", str(workspace)]):
+            return curate.main()
+
+    def refresh(mapper=binary):
+        return command("refresh", SLUG, "--mapper", str(mapper), "--libraries", str(libraries))
+
+    def stage():
+        return command("stage", "--assets", str(assets))
+
+    real_run = subprocess.run
+    with (patch.object(curate, "ALLOWLIST", allowlist),
+          patch.object(curate, "api", side_effect=remote.api),
+          patch.object(subprocess, "run", side_effect=lambda *args, **kw: remote.transport(real_run, *args, **kw))):
+        assert refresh() == 0
+        cache = curate.snapshot_path(workspace, SLUG)
+        first = cache.read_bytes()
+        snapshot = json.loads(first)
+        assert (snapshot["repository_id"], snapshot["languages"]) == (7, APPROVAL["languages"])
+        assert (snapshot["commit"], snapshot["tree"], snapshot["date"]) == (
+            remote.head, remote.pins[remote.head][0], "2026-01-01",
+        )
+        approved_files = curate.eligible(SLUG, APPROVAL).files
+        assert remote.requests == [{blob for blob, _, _ in approved_files.values()}]
+        assert {"services/core/go.mod", "frontend/tsconfig.app.json"} <= approved_files.keys()
+        assert "frontend/package.json" not in approved_files
+        files = snapshot["map"]["F"]
+        imports = {(files[a], files[b]) for a, b in snapshot["map"]["E"]}
+        assert len(files) == 16 and snapshot["symbols"]
+        assert ("services/core/cmd/main.go", "services/core/lib/measure.go") in imports
+        assert ("frontend/src/main.ts", "frontend/src/target.ts") in imports
+        assert stage() == 0
+        page = workspace / "site" / SLUG / "index.html"
+        original_page = page.read_bytes()
+        assert snapshot["commit"].encode() in original_page and b"curated-data" in original_page
+        assert refresh() == 0 and len(remote.requests) == 1  # Same pin costs no job.
+
+        remote.blobs["unit0.py"] += b"\nextra = 1\n"
+        remote.commit()
+        refuses(refresh)
+        assert len(remote.requests) == 1  # A new commit does not bypass the daily quota.
+        ledger = workspace / "runs.json"
+        curate.write_json(ledger, {"2000-01-01": [7]})
+        try:
+            refresh(Path("/usr/bin/false"))
+        except subprocess.CalledProcessError:
+            pass
+        else:
+            raise AssertionError("expected a failed sandbox run")
+        assert len(remote.requests) == 2 and cache.read_bytes() == first
+        assert page.read_bytes() == original_page
+        refuses(refresh)
+        assert len(remote.requests) == 2  # The failed build consumed its reservation.
+        assert stage() == 0 and cache.read_bytes() == first
+
+        curate.write_json(ledger, {"2000-01-01": [7]})
+        assert refresh() == 0 and len(remote.requests) == 3
+        assert curate.read_json(cache)["commit"] == remote.head
+        assert page.read_bytes() == original_page
+        assert stage() == 0 and remote.head.encode() in page.read_bytes()
+
+        remote.blobs["unit1.py"] += b"\nextra = 2\n"
+        remote.commit()
+        curate.write_json(ledger, {"2000-01-01": [7]})
+        real_map = curate.map_offline
+
+        def opt_out_during_map(*args):
+            payload = real_map(*args)
+            remote.blobs[MARKER] = b""
+            remote.commit()
+            return payload
+
+        with patch.object(curate, "map_offline", side_effect=opt_out_during_map):
+            refuses(refresh)
+        assert len(remote.requests) == 4 and not cache.exists() and not page.exists()
+        assert curate.read_json(workspace / "withdrawn-repository-ids.json") == {SLUG: 7}
+        refuses(refresh)
+        assert len(remote.requests) == 4  # Opt-out is checked before acquisition, too.
+
+        # Recover the immutable ID from the withdrawal even if the approval
+        # has already been removed, then reject an approval at a new slug.
+        curate.write_json(allowlist, {})
+        blocked_revoke(workspace, allowlist)
+        denied = curate.read_json(workspace / "opt-outs.json")
+        assert denied == {SLUG: 7}
+        new_slug = "test/renamed"
+        curate.write_json(allowlist, {new_slug: APPROVAL})
+        with patch.object(curate, "api") as api:
+            refuses(lambda: command("refresh", new_slug, "--mapper", str(binary),
+                                    "--libraries", str(libraries)))
+            api.assert_not_called()
+
+    check_revocation_recovery(root, assets, binary, libraries, allowlist, snapshot)
+
+
+def check_revocation_recovery(root, assets, binary, libraries, allowlist, snapshot):
+    renamed = "test/renamed"
+    for resolved in (True, False):
+        workspace = root / f"interrupted-revoke-{resolved}"
+        with curate.locked_workspace(workspace):
+            cache = curate.snapshot_path(workspace, SLUG)
+            cache.parent.mkdir(parents=True)
+            curate.write_json(cache, snapshot if resolved else {**snapshot, "slug": renamed})
+            curate.write_site(workspace / "site", assets, [snapshot])
+            with patch.object(curate, "write_json", side_effect=KeyboardInterrupt):
+                interrupted(lambda: curate.revoke(workspace, SLUG, {}))
+            detached = workspace / "detached-sites" / SLUG / ("7" if resolved else "0")
+            exclusions = workspace / "opt-outs.json"
+            assert detached.exists() and not exclusions.exists()
+            assert not (workspace / "site").exists()
+            with patch.object(curate, "ALLOWLIST", allowlist), patch.object(curate, "api") as api:
+                refuses(lambda: curate.refresh(workspace, renamed, binary, libraries))
+                api.assert_not_called()
+            assert cache.exists()
+            if resolved:
+                assert curate.read_json(exclusions) == {SLUG: 7} and not detached.exists()
+            else:
+                assert not exclusions.exists() and detached.exists()
+
+
+def blocked_revoke(workspace, allowlist):
+    # Exec so the revoker opens its own lock instead of inheriting the holder's.
+    probe = """
+from pathlib import Path
+import sys
+import curate
+curate.ALLOWLIST = Path(sys.argv.pop(1))
+try:
+    with curate.locked_workspace(Path(sys.argv[-1])):
+        raise AssertionError("workspace was not locked")
+except BlockingIOError:
+    print("busy", flush=True)
+sys.exit(curate.main())
+"""
+    with ExitStack() as processes:
+        with curate.locked_workspace(workspace):
+            child = processes.enter_context(subprocess.Popen(
+                [sys.executable, "-B", "-c", probe, str(allowlist), "revoke", SLUG,
+                 "--workspace", str(workspace)],
+                cwd=Path(__file__).resolve().parent, stdout=subprocess.PIPE, text=True,
+            ))
+            assert child.stdout.readline().strip() == "busy"
+            assert not (workspace / "opt-outs.json").exists()
+        assert child.wait(timeout=10) == 0
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mapper", required=True, type=Path)
+    parser.add_argument("--libraries", required=True, type=Path)
+    args = parser.parse_args()
+    assert curate.load_allowlist() == {}
+    with tempfile.TemporaryDirectory() as directory:
+        check_refresh(Path(directory), args.mapper, args.libraries)
+    print("Synthetic Git acquisition, strict offline refresh, staging and withdrawal passed")
