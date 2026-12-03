@@ -30,7 +30,9 @@ python3 -B scripts/curated-maps/curate.py stage --workspace /path/to/private-wor
 
 Staging rechecks approval, GitHub repository identity, public visibility, the default branch and its complete source tree using anonymous, bounded requests. A root `.tolmap-opt-out` marker, more than 1,000 tracked source blobs, or more than 25 MiB of supported source causes withdrawal. The count includes tests, declarations and hidden files before language selection. If the default branch has advanced, staging also confirms that the snapshot's pinned commit is still available.
 
-A refusal or failed eligibility check withdraws the snapshot and its staged page. Exit status 2 means a fresh site was staged with at least one withdrawal. A hard staging failure leaves no publishable staging tree. The output contains only prebuilt pages and their assets. Source acquisition and offline mapping are separate work.
+A refusal or failed eligibility check withdraws the snapshot and its staged page. Staging retains the repository ID from a trusted snapshot before withdrawing it so later revocation can still exclude that repository after a rename. Exit status 2 means a fresh site was staged with at least one withdrawal. A hard staging failure leaves no publishable staging tree.
+
+The static stage consumes only trusted curator output from the private workspace. The separate A+B integration command will bind curator approval and the pinned source to the resulting map in one atomic refresh.
 
 ## Revocation and launch gate
 
@@ -38,7 +40,9 @@ A refusal or failed eligibility check withdraws the snapshot and its staged page
 python3 scripts/curated-maps/curate.py revoke owner/repo --workspace /path/to/private-workspace
 ```
 
-Revocation persists the local opt-out, removes the cached snapshot and deletes the staged site. Restage and replace the live deployment with the current site. Remove every retained deployment containing the withdrawn data, including old production deployments, deployment URLs and aliases. Purge cached responses and verify that the stable route, its slash and HTML variants, and each old deployment URL return 404 or 410. Record deployment IDs and URLs at publication so the operator can verify the full set on withdrawal. Use the same procedure for eligibility failures found during staging, including a GitHub outage or a changed default-branch size.
+Revocation records both the slug and immutable GitHub repository ID before deleting the staged site and cached snapshot. It can recover the ID from the trusted snapshot or the retained withdrawal record after approval has been removed. If it cannot establish the ID, it clears the staged site, preserves the snapshot for recovery and blocks staging. Restore the trusted snapshot, or recover the approval with the verified ID if the snapshot is absent, then rerun revocation.
+
+Restage and replace the live deployment with the current site. Remove every retained deployment containing the withdrawn data, including old production deployments, deployment URLs and aliases. Purge cached responses and verify that the stable route, its slash and HTML variants, and each old deployment URL return 404 or 410. Record deployment IDs and URLs at publication so the operator can verify the full set on withdrawal. Use the same procedure for eligibility failures found during staging, including a GitHub outage or a changed default-branch size.
 
 Pages is a static file host. It serves the last deployed bytes between curator checks, and the cache headers cannot expire a deployment URL or revoke copies already downloaded. Before launch, verify history deletion and cache invalidation on the intended host, agree on an eligibility recheck and withdrawal cadence, and establish one persistent curator workspace with an enforceable free-runner quota and zero overages. A daily check gives a detection window of up to a day before the operator acts. Launch requires acceptance of that window or a shorter enforceable one. CI builds the static reader and stages the pinned fixture pages. Production refresh, Pages provisioning, credentials and deployment are operator work.
 
