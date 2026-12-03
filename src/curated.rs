@@ -8,6 +8,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use tolmap::extract::LanguageKind;
+use tolmap::progress::Progress;
 use tolmap::schema::{DistrictSymbols, MapDocument};
 
 const MAGIC: &[u8] = b"TOLMAP3\n";
@@ -39,13 +40,27 @@ pub fn build_and_export(
     out: &Path,
     include_tests: bool,
 ) -> Result<()> {
-    let (mut map, symbols, test_files) =
-        tolmap::geometry::build_curated(source, languages, out, include_tests)?;
+    let progress = Progress::silent();
+    #[cfg(target_os = "linux")]
+    let progress = if std::env::var_os("TOLMAP_MEASURE_CURATED").is_some() {
+        Progress::new(measurement_event)
+    } else {
+        progress
+    };
+    let (mut map, symbols, test_files) = tolmap::geometry::build_curated_with_progress(
+        source,
+        languages,
+        out,
+        include_tests,
+        &progress,
+    )?;
+    progress.log("curated_export_start");
     // The curated renderer uses the hierarchical district documents.
     // Legacy rooms and their references would duplicate symbols at startup.
     map.symbols.clear();
     map.uses.clear();
     let mut stream = io::BufWriter::new(io::stdout().lock());
+    progress.log("curated_overview_start");
     stream.write_all(MAGIC)?;
     write_document(
         &mut stream,
@@ -57,6 +72,8 @@ pub fn build_and_export(
             map: &map,
         },
     )?;
+    progress.log("curated_overview_end");
+    progress.log("curated_index_start");
     let mut incoming = BTreeMap::<usize, BTreeMap<usize, BTreeSet<usize>>>::new();
     for &[source, target, ..] in &symbols.edges {
         let from = map.nodes[symbols.symbols[source].0 .0].district();
@@ -70,6 +87,8 @@ pub fn build_and_export(
                 .insert(from);
         }
     }
+    progress.log("curated_index_end");
+    progress.log("curated_districts_start");
     let mut districts = map
         .districts
         .keys()
@@ -96,7 +115,71 @@ pub fn build_and_export(
     }
     write_frame(&mut stream, END, &[])?;
     stream.flush()?;
+    progress.log("curated_districts_end");
+    progress.log("curated_export_end");
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn measurement_event(event: tolmap::worker::WorkerEvent) {
+    use tolmap::worker::WorkerEvent;
+
+    let (stage, boundary) = match event {
+        WorkerEvent::StageStarted { stage, .. } => (format!("{stage:?}"), "start"),
+        WorkerEvent::StageFinished { stage, success, .. } => {
+            (format!("{stage:?}"), if success { "end" } else { "failed" })
+        }
+        WorkerEvent::Log { message, .. } => {
+            let (stage, boundary) = match message.as_ref() {
+                "curated_extract_start" => ("Extraction", "start"),
+                "curated_extract_end" => ("Extraction", "end"),
+                "curated_prepare_start" => ("PrepareMap", "start"),
+                "curated_prepare_end" => ("PrepareMap", "end"),
+                "curated_symbols_start" => ("MappedSymbols", "start"),
+                "curated_symbols_end" => ("MappedSymbols", "end"),
+                "curated_export_start" => ("Export", "start"),
+                "curated_export_end" => ("Export", "end"),
+                "curated_overview_start" => ("OverviewSerialization", "start"),
+                "curated_overview_end" => ("OverviewSerialization", "end"),
+                "curated_index_start" => ("IncomingIndex", "start"),
+                "curated_index_end" => ("IncomingIndex", "end"),
+                "curated_districts_start" => ("DistrictExport", "start"),
+                "curated_districts_end" => ("DistrictExport", "end"),
+                // The pipeline emits merge_tiny immediately before district layout.
+                message if message.starts_with("merge_tiny ") => ("DistrictLayout", "start"),
+                message
+                    if message.starts_with("index_timing ")
+                        && message.contains("\"stage\":\"district_layout\"") =>
+                {
+                    ("DistrictLayout", "end")
+                }
+                _ => return,
+            };
+            (stage.to_owned(), boundary)
+        }
+        _ => return,
+    };
+    let mut clock = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // Both calls initialize their output structs on success.
+    let (clock, usage) = unsafe {
+        if libc::clock_gettime(libc::CLOCK_MONOTONIC, clock.as_mut_ptr()) != 0
+            || libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) != 0
+        {
+            return;
+        }
+        (clock.assume_init(), usage.assume_init())
+    };
+    let mono_ns = clock.tv_sec * 1_000_000_000 + clock.tv_nsec;
+    let cpu_us = |time: libc::timeval| time.tv_sec * 1_000_000 + time.tv_usec;
+    let scratch_used = rustix::fs::statvfs("/tmp")
+        .map(|stats| ((stats.f_blocks - stats.f_bfree) * stats.f_frsize).to_string())
+        .unwrap_or_else(|_| "unavailable".to_owned());
+    eprintln!(
+        "TOLMAP_MEASUREMENT stage={stage} boundary={boundary} mono_ns={mono_ns} cpu_us={} peak_rss_kib={} scratch_used={scratch_used}",
+        cpu_us(usage.ru_utime) + cpu_us(usage.ru_stime),
+        usage.ru_maxrss,
+    );
 }
 
 fn write_frame(stream: &mut impl Write, component: u32, data: &[u8]) -> io::Result<()> {

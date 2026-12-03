@@ -2,7 +2,7 @@ name: Public map measurement
 
 on:
   push:
-    branches: [t3/measure-pinned-tests]
+    branches: [t3/pipeline-instrumentation-measurement]
     paths:
       - .github/workflows/public-map-measurement.yml
       - .github/measurement/**
@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   measure:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && github.event.created && github.run_attempt == 1 }}
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
@@ -92,7 +92,7 @@ jobs:
         env:
           MEASUREMENT_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: exec /usr/bin/python3 -I -B .github/measurement/measure.py --eligibility "$RUNNER_TEMP"
-      - name: Measure tests in Magpie and T3 Code at 32 MiB with a diagnostic scratch retry
+      - name: Measure tests in Magpie and T3 Code once with 300 s receivers and 32 MiB scratch
         run: bash .github/measurement/run.sh
       - name: Verify atomic publication and both viewer generations on loopback
         if: ${{ !cancelled() && steps.browser-build.outcome == 'success' }}

@@ -1,7 +1,6 @@
 """Measure the reviewed mapper without modifying its production inputs or output rules."""
 
 from collections import Counter
-import errno
 from functools import partial
 import hashlib
 import gzip
@@ -9,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import re
-import resource
 import subprocess
 import sys
 import time
@@ -19,9 +17,11 @@ from urllib.parse import quote
 ROOT = Path.cwd()
 sys.path[:0] = [
     str(ROOT / "scripts/curated-maps"),
+    str(ROOT / ".github/measurement"),
 ]
 import curate
 import mapper
+import resources
 
 
 # Independent upper bounds for one-shot admission. The inventory reports exact
@@ -216,19 +216,27 @@ def stage(repo, source, wanted):
         mapper.require(proc.wait() == 0, "Git blob stream failed")
 
 
-def mapper_diagnostics(error_path):
-    phases, reports, failures = [], [], []
+def mapper_diagnostics(error_path, *, emit=False):
+    reports, markers = [], []
     with error_path.open("rb") as log:
         log.seek(max(0, error_path.stat().st_size - 32 * 1024))
         for line in log.read(32 * 1024).splitlines():
-            if re.fullmatch(
+            if match := re.fullmatch(
+                rb"TOLMAP_MEASUREMENT stage=([A-Za-z]{1,32}) boundary=(start|end|failed) "
+                rb"mono_ns=([0-9]{1,20}) cpu_us=([0-9]{1,20}) peak_rss_kib=([0-9]{1,12}) "
+                rb"scratch_used=([0-9]{1,12}|unavailable)",
+                line,
+            ):
+                stage, boundary, nano, cpu, rss, scratch = match.groups()
+                markers.append(dict(stage=stage.decode(), boundary=boundary.decode(),
+                                    mono_ns=int(nano), cpu_us=int(cpu), peak_rss_kib=int(rss),
+                                    scratch_used_bytes=int(scratch) if scratch.isdigit() else None))
+            if emit and re.fullmatch(
                 rb"TOLMAP_PHASE language=(go|py|rs|ts) step=(enumerate|parse|resolve) "
                 rb"status=(started|storage_full|file_too_large|out_of_memory|invalid_data|"
                 rb"permission_denied|not_found|io_error|mapper_error)", line
             ):
-                marker = line.removeprefix(b"TOLMAP_PHASE ").decode("ascii")
-                phases.append(marker)
-                report(mapper_phase=marker)
+                report(mapper_phase=line.removeprefix(b"TOLMAP_PHASE ").decode("ascii"))
             if re.fullmatch(
                 rb"TOLMAP_COVERAGE language=(go|py|rs|ts) enumerated=[0-9]{1,10} "
                 rb"parsed=[0-9]{1,10} resolved=[0-9]{1,10}|"
@@ -240,8 +248,9 @@ def mapper_diagnostics(error_path):
             ):
                 fields = dict(item.decode().split("=", 1) for item in line.split()[1:])
                 reports.append(fields)
-                report(mapper_diagnostic=fields)
-            if re.fullmatch(
+                if emit:
+                    report(mapper_diagnostic=fields)
+            if emit and re.fullmatch(
                 rb"TOLMAP_SPOOL_FAILURE operation=(write|create) errno=[0-9]{1,5} "
                 rb"requested=[0-9]{1,12} offset=[0-9]{1,12} file_size=[0-9]{1,12} "
                 rb"capacity=[0-9]{1,12} available=[0-9]{1,12} inodes_available=[0-9]{1,20}",
@@ -250,70 +259,102 @@ def mapper_diagnostics(error_path):
                 fields = dict(item.decode().split("=", 1) for item in line.split()[1:])
                 fields = {key: value if key == "operation" else int(value)
                           for key, value in fields.items()}
-                failures.append(fields)
                 report(spool_failure=fields)
-    return phases, reports, failures
+    return reports, markers
 
 
-def aggregate_scratch_exhausted(status, phases, failures):
-    if status != 1 or len(phases) < 2 or len(failures) != 1:
-        return False
-    failed = re.fullmatch(r"(language=(?:go|py|rs|ts) step=parse) status=storage_full", phases[-1])
-    if not failed or phases[-2] != failed[1] + " status=started":
-        return False
-    row = failures[0]
-    return (row["operation"] == "write" and row["errno"] == errno.ENOSPC
-            and row["capacity"] == mapper.MAX_SCRATCH == 32 * mapper.MIB
-            and row["available"] == 0 and row["inodes_available"] > 0
-            and row["offset"] == row["file_size"] and row["requested"] > 0
-            and row["offset"] + row["requested"] < mapper.MAX_PAGE)
+def mark(work, stage, boundary):
+    with (work / "boundaries.jsonl").open("a") as stream:
+        stream.write(json.dumps(dict(stage=stage, boundary=boundary, mono_ns=time.monotonic_ns())) + "\n")
 
 
 def measure_mapper(work, binary, libraries, source, languages):
-    def limits():
-        # Keep the reviewed measurement launcher limits and cgroup envelope.
-        # Production uses mapper.mapping_limits through the default launcher.
-        resource.setrlimit(resource.RLIMIT_FSIZE, (mapper.MAX_PAGE, mapper.MAX_PAGE))
-        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-
     error_path = work / "mapper.stderr"
+    receiver = None
+    accepted_bytes = accepted_parts = 0
 
-    def attempt(scratch_bytes, time_file):
-        report(mapper_scratch_bytes=scratch_bytes)
-        with error_path.open("wb") as stderr:
-            def timed(command, **kwargs):
-                kwargs["preexec_fn"] = limits
-                return subprocess.Popen(
-                    ["/usr/bin/time", "-o", str(work / time_file), "-f",
-                     "launcher wall_s=%e user_s=%U sys_s=%S largest_rss_KiB=%M exit=%x", *command],
-                    stderr=stderr, **kwargs,
-                )
+    def observe(event, size):
+        nonlocal accepted_bytes, accepted_parts, receiver
+        if event == "part":
+            accepted_bytes += size
+            accepted_parts += 1
+            return
+        if receiver is not None:
+            mark(work, receiver, "end")
+        receiver = {"start": "AwaitExportHeader", "header": "ReceiveFrames",
+                    "validate": "ReceiverValidation"}[event]
+        mark(work, receiver, "start")
 
-            return mapper.map_offline(binary, libraries, source, languages, launch=timed,
-                                      scratch_bytes=scratch_bytes, include_tests=True)
+    with error_path.open("wb") as stderr:
+        def launch(command, **kwargs):
+            env_position = command.index("--clearenv") + 1
+            command[env_position:env_position] = ["--setenv", "TOLMAP_MEASURE_CURATED", "1"]
+            del kwargs["preexec_fn"]
+            # prlimit execs Bubblewrap so its parent-death signal goes to
+            # the receiver's direct child. Avoid preexec_fn with the sampler thread.
+            return subprocess.Popen(
+                ["/usr/bin/prlimit", f"--fsize={mapper.MAX_PAGE}:{mapper.MAX_PAGE}",
+                 "--core=0:0", "--", *command], stderr=stderr, **kwargs,
+            )
 
-    try:
-        bundle = attempt(mapper.MAX_SCRATCH, "mapper.time")
-    except subprocess.CalledProcessError as error:
-        phases, _, failures = mapper_diagnostics(error_path)
-        if not aggregate_scratch_exhausted(error.returncode, phases, failures):
-            raise
-        phase(work, "retry after verified aggregate tmpfs exhaustion")
+        report(mapper_scratch_bytes=mapper.MAX_SCRATCH, receiver_deadline_s=300)
+        mark(work, "Mapper", "start")
+        outcome = "partial"
         try:
-            bundle = attempt(64 * mapper.MIB, "mapper-retry.time")
+            bundle = mapper.map_offline(binary, libraries, source, languages, launch=launch,
+                                        include_tests=True, receiver_timeout=300, observe=observe)
+            outcome = "end"
         except mapper.ExportLimit as error:
+            report(mapper_stop="export cap")
             bundle = error
+        except subprocess.TimeoutExpired:
+            report(mapper_stop="receiver deadline", receiver_deadline_s=300)
+            raise
         finally:
-            _, reports, _ = mapper_diagnostics(error_path)
-    except mapper.ExportLimit as error:
-        bundle = error
-        _, reports, _ = mapper_diagnostics(error_path)
-    except Exception:
-        mapper_diagnostics(error_path)
-        raise
-    else:
-        _, reports, _ = mapper_diagnostics(error_path)
-    return bundle, reports
+            if receiver is not None:
+                mark(work, receiver, outcome)
+            mark(work, "Mapper", outcome)
+            report(receiver_accepted_bytes=accepted_bytes, receiver_accepted_parts=accepted_parts)
+    diagnostics, _ = mapper_diagnostics(error_path)
+    return bundle, diagnostics
+
+
+def diagnostics(work, group, aborted):
+    markers = []
+    path = work / "boundaries.jsonl"
+    if path.is_file():
+        with path.open() as stream:
+            markers = [json.loads(line) for line in stream if line.endswith("\n")]
+    error_path = work / "mapper.stderr"
+    if error_path.is_file():
+        _, mapper_markers = mapper_diagnostics(error_path, emit=True)
+        markers.extend(mapper_markers)
+    resources.summarize(work, group, markers, report, aborted=aborted)
+
+
+def probe(work, runner, group):
+    from check_mapper import synthetic_sources
+
+    source = work / "source"
+    for path, blob in synthetic_sources().items():
+        target = source / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(blob)
+    binary = ROOT / "target/measurement/tolmap"
+    with resources.record(work / "resources.jsonl", group):
+        bundle, _ = measure_mapper(work, binary, runner / "leiden/lib", source, ["go", "py", "ts"])
+    _, markers = mapper_diagnostics(work / "mapper.stderr")
+    boundaries = {(event["stage"], event["boundary"]) for event in markers}
+    required = {"Extraction", "PrepareMap", "Partition", "DistrictLayout", "SymbolCards",
+                "Export", "OverviewSerialization", "DistrictExport"}
+    mapper.require(all((stage, boundary) in boundaries for stage in required
+                       for boundary in ("start", "end")), "measurement probe is missing mapper boundaries")
+    doc = json.loads(b"".join(bundle[0]))
+    mapper.require("frontend/src/fixture.test.ts" in {doc["F"][i] for i in doc["test_files"]},
+                   "measurement probe lost a test label")
+    diagnostics(work, group, aborted=False)
+    report(measurement_probe="passed")
+    return 0
 
 
 PY_SKIP = set("vendor third_party testdata node_modules templates migrations __pycache__ .git".split())
@@ -427,11 +468,7 @@ def sizes(paths):
 STARTED = time.monotonic()
 
 
-def main():
-    if sys.argv[1] == "--eligibility":
-        return preflight(Path(sys.argv[2]))
-    name, work, runner = sys.argv[1:]
-    work, runner = Path(work), Path(runner)
+def measure_case(name, work, runner):
     slug, repo_id, commit, max_files, max_mib = CASES[name]
     report(repo=slug, commit=commit, input_max_files=max_files, input_max_mib=max_mib)
     phase(work, "use verified public pin")
@@ -440,6 +477,7 @@ def main():
     tree, date = mapper.sha(pin["tree"]), pin["date"]
 
     phase(work, "anonymous pinned Git acquisition")
+    mark(work, "Acquisition", "start")
     repo = work / "objects.git"
     repo.mkdir(mode=0o700)
     subprocess.run(git(repo, "init", "--bare", "--template="), env=GIT_ENV, check=True,
@@ -452,7 +490,9 @@ def main():
                                        stderr=subprocess.DEVNULL)
     mapper.require(verified.decode().strip() == tree, "downloaded tree does not match pinned commit")
 
+    mark(work, "Acquisition", "end")
     phase(work, "complete subtree inventory and source validation")
+    mark(work, "Inventory", "start")
     files = inventory(repo, tree, max_files, max_mib * mapper.MIB)
     languages = sorted(set(mapper.EXTENSIONS.values()))
     wanted = mapper.approved_sources(files, languages)
@@ -465,7 +505,9 @@ def main():
         mapper.require(route in wanted, "pinned .well-known source was omitted during staging")
     languages = sorted({entry[2] for entry in wanted.values()})
     source = work / "source"
+    mark(work, "Inventory", "end")
     phase(work, "verified source and metadata staging")
+    mark(work, "Staging", "start")
     stage(repo, source, wanted)
     report(staged_verified=coverage(wanted), mapper_languages=languages)
     report(staged_collectable_tests_by_language=dict(Counter(
@@ -473,6 +515,7 @@ def main():
         if Path(path).suffix in mapper.EXTENSIONS and collection_reason(path, language) == "tests"
     )))
 
+    mark(work, "Staging", "end")
     phase(work, "reviewed offline mapper")
     binary = ROOT / "target/measurement/tolmap"
     libraries = runner / "leiden/lib"
@@ -486,7 +529,8 @@ def main():
         if limit.component == 0:
             raise limit
         mapper.validate_bundle({0: bundle[0]}, overview_only=True)
-    phase(work, "map export validation")
+    phase(work, "map coverage audit")
+    mark(work, "CoverageAudit", "start")
     doc = json.loads(b"".join(bundle[0]))
     mapped = doc["F"]
     mapper.require(len(set(mapped)) == len(mapped)
@@ -499,13 +543,17 @@ def main():
            extracted_by_language=(doc.get("coverage") or {}).get("by_language"),
            landmarks=len(doc["L"]), modularity=doc["q"])
     omissions, mapped_tests = verify_coverage(source, wanted, doc, diagnostics)
+    mark(work, "CoverageAudit", "end")
     if limit:
         raise limit
     report_bundle(bundle)
     phase(work, "private static preview generation")
+    mark(work, "PreviewBuild", "start")
     entry = {"slug": slug, "commit": commit, "date": date, "bundle": bundle,
              "staged_source_count": curate.staged_source_count(wanted)}
     curate.write_site(work / "site", runner / "curated-assets", [entry], preview=True)
+    mark(work, "PreviewBuild", "end")
+    report(cold_refresh_to_preview_s=round(time.monotonic() - STARTED, 3))
     site = work / "site"
     report(static_html=sizes([site / slug / "index.html"]),
            static_assets=sizes(sorted(path for path in (site / "assets").rglob("*") if path.is_file())),
@@ -535,6 +583,28 @@ def main():
     (work / "slug").write_text(slug + "\n")
     phase(work, "static preview built")
     return 0
+
+
+def main():
+    if sys.argv[1] == "--eligibility":
+        return preflight(Path(sys.argv[2]))
+    if sys.argv[1] == "--diagnostics":
+        _, work, group, status = sys.argv[1:]
+        diagnostics(Path(work), Path(group), status in ("124", "137"))
+        return 0
+    if sys.argv[1] == "--probe":
+        return probe(*(Path(arg) for arg in sys.argv[2:]))
+    name, work, runner, group = sys.argv[1:]
+    work = Path(work)
+    with resources.record(work / "resources.jsonl", Path(group)):
+        mark(work, "ArchiveToPreview", "start")
+        outcome = "partial"
+        try:
+            result = measure_case(name, work, Path(runner))
+            outcome = "end"
+            return result
+        finally:
+            mark(work, "ArchiveToPreview", outcome)
 
 
 if __name__ == "__main__":

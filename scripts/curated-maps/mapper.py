@@ -141,7 +141,8 @@ def mapping_limits():
 
 
 def map_offline(binary, libraries, source, languages, *, launch=subprocess.Popen,
-                scratch_bytes=MAX_SCRATCH, include_tests=False):
+                scratch_bytes=MAX_SCRATCH, include_tests=False, receiver_timeout=60,
+                observe=None):
     """Run the trusted mapper and return its bounded artifact stream."""
     require(sys.platform == "linux" and os.geteuid() != 0, "a non-root Linux sandbox is required")
     require(binary.is_file() and libraries.is_dir(), "trusted mapper and library directory required")
@@ -166,7 +167,7 @@ def map_offline(binary, libraries, source, languages, *, launch=subprocess.Popen
     # frames, each smaller than RLIMIT_FSIZE, with independent receiver bounds.
     with launch(command, preexec_fn=mapping_limits, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, env={"PATH": "/usr/bin:/bin"}) as process:
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + receiver_timeout
         eof = False
 
         def read(size):
@@ -175,7 +176,7 @@ def map_offline(binary, libraries, source, languages, *, launch=subprocess.Popen
             while len(data) < size:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
-                    raise subprocess.TimeoutExpired(command, 60)
+                    raise subprocess.TimeoutExpired(command, receiver_timeout)
                 part = os.read(process.stdout.fileno(), size - len(data))
                 if not part:
                     eof = True
@@ -184,7 +185,9 @@ def map_offline(binary, libraries, source, languages, *, launch=subprocess.Popen
             return bytes(data)
 
         try:
-            bundle = receive_bundle(read)
+            if observe is not None:
+                observe("start", 0)
+            bundle = receive_bundle(read, observe=observe)
             status = process.wait(timeout=max(0, deadline - time.monotonic()))
         except BaseException:
             # A mapper that exits before producing a stream should retain its
@@ -204,8 +207,10 @@ def map_offline(binary, libraries, source, languages, *, launch=subprocess.Popen
     return bundle
 
 
-def receive_bundle(read):
+def receive_bundle(read, *, observe=None):
     require(read(len(MAGIC)) == MAGIC, "missing mapper export header")
+    if observe is not None:
+        observe("header", 0)
     parts = {}
     previous = -1
     total = 0
@@ -228,7 +233,11 @@ def receive_bundle(read):
         chunk = read(size)
         require(len(chunk) == size, "incomplete mapper frame")
         parts.setdefault(component, []).append(chunk)
+        if observe is not None:
+            observe("part", size)
         previous = component
+    if observe is not None:
+        observe("validate", 0)
     return validate_bundle(parts)
 
 

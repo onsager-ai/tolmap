@@ -21,9 +21,9 @@ measure() {
   load "$name before"
   in_cgroup "$cg/$name" /usr/bin/time -o "$work/total.time" \
     -f 'archive-to-preview wall_s=%e user_s=%U sys_s=%S largest_rss_KiB=%M exit=%x' \
-    /usr/bin/python3 -I -B .github/measurement/measure.py "$name" "$work" "$runner" || result=$?
+    /usr/bin/python3 -I -B .github/measurement/measure.py "$name" "$work" "$runner" "$cg/$name" || result=$?
   sudo tee "$cg/$name/cgroup.kill" <<<1 >/dev/null || return 1
-  rm -rf -- "$work/objects.git" "$work/source" "$work/objects" "$work/mapper.stderr" || return 1
+  rm -rf -- "$work/objects.git" "$work/source" "$work/objects" || return 1
   if [[ $result == 0 ]]; then
     echo 'loopback browser at 390 and 1280 px' >"$work/phase"
     /usr/bin/python3 -m http.server 8876 --bind 127.0.0.1 --directory "$work/site" >/dev/null 2>&1 &
@@ -56,6 +56,8 @@ if [[ ${1:-} == --bounded ]]; then
   root=$2 cg=$3 runner=$4 node=$5
   export PLAYWRIGHT_BROWSERS_PATH="$runner/measurement-chromium"
   [[ $(cut -d: -f3 /proc/self/cgroup) == "/${cg##*/}/driver" ]]
+  mkdir -m 700 "$root/probe"
+  /usr/bin/python3 -I -B .github/measurement/measure.py --probe "$root/probe" "$runner" "$cg/driver"
   magpie=0 t3code=0
   measure magpie || magpie=$?
   measure t3code || t3code=$?
@@ -66,6 +68,7 @@ fi
 
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
 [[ ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF_TYPE:-} == branch ]]
+[[ ${GITHUB_REF:-} == refs/heads/t3/pipeline-instrumentation-measurement && ${GITHUB_RUN_ATTEMPT:-} == 1 ]]
 # The workflow's push filter is the branch allowlist. Require that exact
 # workflow on the event ref, so this driver cannot be reused by other jobs.
 [[ ${GITHUB_REPOSITORY:-} == onsager-ai/tolmap &&
@@ -124,7 +127,8 @@ for name in magpie t3code; do
   sed -n '1,3p' "$cg/$name/cpu.stat"
   printf 'charged memory peak bytes='; cat "$cg/$name/memory.peak"
   cat "$cg/$name/memory.events"
-  for file in total.time mapper.time mapper-retry.time browser.time phase; do
+  /usr/bin/python3 -I -B .github/measurement/measure.py --diagnostics "$root/$name" "$cg/$name" "$result"
+  for file in total.time browser.time phase; do
     if [[ -s "$root/$name/$file" ]]; then
       printf '%s %s: ' "$name" "$file"
       cat "$root/$name/$file"
