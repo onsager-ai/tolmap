@@ -26,7 +26,9 @@
 
 For Orca, all three need a validated export and an owner decision on admission. Judge visitor fit by first-view, search and district bytes plus browser CPU and memory. Judge corpus fit separately by storage, index size, retention and successful bounded refresh. [Orca by design][evidence]
 
-**Visitor targets.** Use p75 at 390 px on slow 4G for cold navigation to a usable map **<1.5 s**, last keystroke to a selectable file result **<200 ms**, and district tap to readable details **<300 ms**. Record 1280 px broadband, warm browser and edge hit/miss cohorts separately. A 150 ms RTT plus 10 KB on 1.6 Mb/s already takes ~200 ms. The calibrated loopback run yielded **0/8 visitor rows** because Chromium aborted Magpie’s overview requests during target discovery. The trigger is unknown. Visitor bytes, timings and target comparisons are unavailable. [Visitor CI][visitor] · [Raw sizes and latency assumptions][evidence]
+**Visitor targets.** Use p75 at 390 px on slow 4G for cold navigation to a usable map **<1.5 s**, last keystroke to a selectable file result **<200 ms**, and district tap to readable details **<300 ms**. Record 1280 px broadband, warm browser and edge hit/miss cohorts separately. A 150 ms RTT plus 10 KB on 1.6 Mb/s already takes ~200 ms. The calibrated loopback run yielded **0/8 visitor rows**. Wire bytes, visitor timings and measured target comparisons are unavailable. [Measured static sizes and estimated backend timings][evidence]
+
+**Open item.** Chromium aborted six Magpie overview parts before visitor sampling. Cause unknown. Recheck once a backend serves the map. [Visitor CI][visitor]
 
 **Hosting and withdrawal.** Workers and Pages offer free direct static requests, 25 MiB per asset and 20,000 files on Free. Workers Paid allows 100,000 per version. Cache locality can change latency. Payload shape, compression and browser reuse determine transfer. Disable alternate Worker URLs, remove the active map and versioned data, purge caches, and verify affected paths and a control map in Fleet's live drill. [Hosting limits][cf-workers] · [Pages limits][cf-pages] · [Withdrawal steps and open checks][evidence]
 
