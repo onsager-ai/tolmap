@@ -142,6 +142,36 @@ try {
       const symbol = await hit(page, width, "svg.map-svg [data-k^='hs:']");
       await tap(symbol);
       await page.getByRole("article", { name: "Symbol details" }).waitFor();
+
+      // On the pinned map the schema.rs landmark sits by the parcels.rs
+      // footprint. Its nearest label-sized symbol contour is solve (hs:582).
+      // Isolate that pair because the first visible district differs by width.
+      await open(path);
+      await page.getByRole("button", { name: "bin & partition", exact: true }).click();
+      await page.getByRole("button", { name: "Zoom to district" }).click();
+      const mapSvg = page.locator("svg.map-svg");
+      await mapSvg.scrollIntoViewIfNeeded();
+      const schemaPin = "svg.map-svg [data-landmark-pin='19']";
+      const solveCard = "svg.map-svg [data-k='hs:582']";
+      const anchor = await hit(page, width, schemaPin);
+      await mapSvg.dispatchEvent("wheel", {
+        clientX: anchor.x, clientY: anchor.y, deltaY: -450, ctrlKey: true,
+      });
+      await page.locator("svg.map-svg.previewing").waitFor({ state: "detached" });
+      const solve = await hit(page, width, solveCard);
+      const schema = await hit(page, width, schemaPin);
+      await tap(solve);
+      const symbolDetails = page.getByRole("article", { name: "Symbol details" });
+      await symbolDetails.getByRole("heading", { name: "solve", exact: true }).waitFor();
+      await symbolDetails.getByText("src/parcels.rs", { exact: false }).waitFor();
+      await page.screenshot({ path: `${output}/tolmap-${width}-parcels-solve.png`, fullPage: true });
+      await mapSvg.scrollIntoViewIfNeeded();
+      await tap(await hit(page, width, schemaPin));
+      await page.getByRole("article", { name: "File details" })
+        .getByRole("heading", { name: "src/schema.rs", exact: true }).waitFor();
+      await page.screenshot({ path: `${output}/tolmap-${width}-schema-landmark.png`, fullPage: true });
+      console.log(`${width}px neighboring targets verified: ${schema.key} src/schema.rs, ${solve.key} src/parcels.rs::solve`);
+
       assert.deepEqual(errors, []);
       assert.equal((await open("/unknown/repo/")).status(), 404);
       assert.equal((await open("/maps/onsager-ai/tolmap.json")).status(), 404);

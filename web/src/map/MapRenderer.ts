@@ -63,7 +63,7 @@ import { HoverCard, cardLines, hoverContent, type HoverCardContent } from "./hov
 import { GestureRecognizer, PAN_DISMISS_PX, QUIET_AFTER_GESTURE_MS, type GestureEvent, type GestureEventType, type GestureIntent } from "./gestures";
 import { pinchTransform, type PinchAnchor } from "./pinch";
 import { RenderGate } from "./renderGate";
-import { PIN_CAPITAL_HIDE_ZF, selectPins } from "./pins";
+import { PIN_CAPITAL_HIDE_ZF, pinBox, selectPins } from "./pins";
 import { aggregateDistrictFlows, buildRoadGeom, buildRoadPlan, districtRadius, planRoad, type DistrictFlow, type RoadPlan } from "./roads";
 import { aggregateCrossDistrictFlows, aggregateIntraDistrictFlows, selectCrossDistrictPairs, selectStreetPairs, type CrossFlow, type StreetFlow } from "./streets";
 import { compactMap, hasDesktopMapLabels, layoutProfile } from "./layoutProfile";
@@ -82,6 +82,7 @@ import {
   referenceLineWidth,
   ringBounds,
   ringCentroid,
+  ringOverlapsRect,
   rollInheritanceReferences,
   rollReferences,
   rowKind,
@@ -90,7 +91,13 @@ import {
   type DecodedDistrictSymbols,
   type RolledInheritanceLink,
   type WorldContours,
+  type WorldRing,
 } from "./symbolCards";
+
+interface SymbolHitRegion {
+  ring: WorldRing;
+  bounds: ReturnType<typeof ringBounds>;
+}
 
 declare global {
   interface Window {
@@ -2090,17 +2097,13 @@ export class MapRenderer {
       return [cx, cy];
     };
     const reservedHubCandidates = reserveMarkers ? this.hubCandidates() : null;
-    // A file reaching the symbol gate can have empty space in its bounds.
-    // Place pins first so that space does not hide a landmark. The card
-    // pass keeps file tabs and symbol names clear of these markers (#203).
-    const pins = reserveMarkers ? selectPins(doc, this.districtArea, pinScreenOf, this.k, zf0, sel, reservedChromeBoxes) : [];
     // Pins and hub rings are fixed markers. Reserving hub rings before
     // selecting pins dropped pins 3 and 4 at fit on dify because each tip
     // sat on its own ring.
     const reservedMarkerBoxes: Array<[number, number, number, number]> = [
-      ...pins.map(({ cx, cy }): [number, number, number, number] => [cx - 10, cy - 32, 20, 32]),
       ...(reservedHubCandidates ?? []).map(({ cx, cy, r }): [number, number, number, number] => [cx - r - 1, cy - r - 1, 2 * (r + 1), 2 * (r + 1)]),
     ];
+    let symbolHits: SymbolHitRegion[] = [];
 
     // B4 (nested footprints, issue #82 scope item 2; perf follow-up): flush
     // the batched footprint fills, THEN draw neighbourhood gutters -- both
@@ -2124,7 +2127,7 @@ export class MapRenderer {
       // the reference-line pass at the very end of paint() (below) and for a
       // later hover-only redraw (renderSymbolRefs, called without a full
       // repaint -- see setHover's "hs:" branch).
-      this.drawSymbolCardsPass(
+      symbolHits = this.drawSymbolCardsPass(
         g,
         filesNeedingCards,
         state.selHSym,
@@ -2139,6 +2142,30 @@ export class MapRenderer {
       this.symDecodedByDistrict = new Map();
       this.symLocalByGlobal = new Map();
     }
+
+    const overlapsSymbol = (cx: number, cy: number, rank: number): boolean => {
+      const [x, y, w, h] = pinBox(cx, cy);
+      // Keep file tabs and symbol names clear of the resulting pins (#203).
+      if (this.cardLabelBoxes.some(([left, top, width, height]) =>
+        x + w >= left && x <= left + width && y + h >= top && y <= top + height)) return true;
+      // The teardrop reaches 27 px above its tip. Bound the painted pin and
+      // allow for the strokes and tenths-of-a-pixel rounding on both paths.
+      // Use the actual card contour so empty space can still hold a pin.
+      const halfWidth = Math.max(13, String(rank).length * 3 + 3);
+      const bounds: [number, number, number, number] = [
+        (cx - halfWidth - this.tx) / this.k,
+        (cy - 31 - this.ty) / this.k,
+        (cx + halfWidth - this.tx) / this.k,
+        (cy + 4 - this.ty) / this.k,
+      ];
+      const [left, top, right, bottom] = bounds;
+      return symbolHits.some(({ ring, bounds: [x0, y0, x1, y1] }) =>
+        x1 >= left && x0 <= right && y1 >= top && y0 <= bottom && ringOverlapsRect(ring, bounds));
+    };
+    const pins = reserveMarkers
+      ? selectPins(doc, this.districtArea, pinScreenOf, this.k, zf0, sel, reservedChromeBoxes, overlapsSymbol)
+      : [];
+    reservedMarkerBoxes.push(...pins.map(({ cx, cy }) => pinBox(cx, cy)));
 
     // blast radius: a thread from every file that names this symbol
     if (blast && sel != null) {
@@ -3684,7 +3711,7 @@ export class MapRenderer {
    * `reservedChrome` and `reservedMarkers` supply the shared placement
    * boxes; when `reserveMarkers` is true, a tab or name under chrome, on a
    * marker or past the map's edge is dropped (docs/UX.md §5, #195/#201/#203). */
-  private drawSymbolCardsPass(g: SVGGElement, filesNeedingCards: readonly number[], selHSym: number | null, reservedChrome: ReadonlyArray<[number, number, number, number]> | null, reservedMarkers: ReadonlyArray<[number, number, number, number]>, reserveMarkers: boolean): void {
+  private drawSymbolCardsPass(g: SVGGElement, filesNeedingCards: readonly number[], selHSym: number | null, reservedChrome: ReadonlyArray<[number, number, number, number]> | null, reservedMarkers: ReadonlyArray<[number, number, number, number]>, reserveMarkers: boolean): SymbolHitRegion[] {
     const { doc } = this.state!;
     const needed = new Set(filesNeedingCards.map((i) => D_(doc, i)));
     this.refreshDecodedSymbols(this.state!.districtSymbols, needed);
@@ -3692,7 +3719,8 @@ export class MapRenderer {
     this.symScreenAnchor = new Map();
     this.cardedFileBBox = new Map();
     this.cardLabelBoxes = [];
-    if (filesNeedingCards.length === 0) return;
+    const hitRegions: SymbolHitRegion[] = [];
+    if (filesNeedingCards.length === 0) return hitRegions;
 
     const selAncestryGlobal = new Set<number>();
     if (selHSym != null) {
@@ -3726,7 +3754,7 @@ export class MapRenderer {
     // passes too, each with its own budget.
     const placed: Array<[number, number, number, number]> = [];
     const hits = (b: [number, number, number, number]) => placed.some((r) => !(b[0] + b[2] < r[0] || b[0] > r[0] + r[2] || b[1] + b[3] < r[1] || b[1] > r[1] + r[3]));
-    // Chrome, the map edge, landmark pins and hub rings outrank a tab or
+    // Chrome, the map edge and hub rings outrank a tab or
     // in-card name on every profile.
     const placementBlocked = (b: [number, number, number, number]) => {
       if (!reserveMarkers) return false;
@@ -3761,6 +3789,7 @@ export class MapRenderer {
       depth: number;
       kind: number;
       rings: WorldContours;
+      bounds: ReturnType<typeof ringBounds>;
       area: number;
       centroid: [number, number];
       expanded: boolean;
@@ -3850,7 +3879,8 @@ export class MapRenderer {
         const row = decoded.raw.symbols[local];
         const kind = rowKind(row);
         const exterior = rings[0];
-        const [bx0, by0, bx1, by1] = ringBounds(exterior);
+        const bounds = ringBounds(exterior);
+        const [bx0, by0, bx1, by1] = bounds;
         const sx0 = this.X(bx0), sx1 = this.X(bx1), sy0 = this.Y(by0), sy1 = this.Y(by1);
         const widthPx = Math.abs(sx1 - sx0);
         const heightPx = Math.abs(sy1 - sy0);
@@ -3876,6 +3906,7 @@ export class MapRenderer {
           depth,
           kind,
           rings,
+          bounds,
           area: widthPx * heightPx,
           centroid,
           expanded,
@@ -4030,6 +4061,7 @@ export class MapRenderer {
       this.symScreenAnchor.set(node.global, [this.X(node.centroid[0]), this.Y(node.centroid[1])]);
       const ratio = cardFillRatio(node.depth);
       const exterior: WorldContours = [node.rings[0]];
+      hitRegions.push({ ring: exterior[0], bounds: node.bounds });
       gCards.appendChild(
         drawContourFill(exterior, {
           fill: `color-mix(in srgb, var(--canvas) ${Math.round((1 - ratio) * 100)}%, ${node.fileColor} ${Math.round(ratio * 100)}%)`,
@@ -4072,6 +4104,7 @@ export class MapRenderer {
       }
     }
     g.appendChild(gLabels);
+    return hitRegions;
   }
 
   /** Reference lines for the active symbol (hover, if any, else the current

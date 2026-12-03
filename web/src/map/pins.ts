@@ -38,6 +38,10 @@ export const PIN_CAPITAL_HIDE_ZF = 3.4;
 const PIN_W = 20;
 const PIN_H = 32;
 
+export function pinBox(cx: number, cy: number): [number, number, number, number] {
+  return [cx - PIN_W / 2, cy - PIN_H, PIN_W, PIN_H];
+}
+
 export interface PinPlacement {
   row: LandmarkRow;
   cx: number;
@@ -50,8 +54,8 @@ export interface PinPlacement {
  * or the equivalent world->screen transform for a Node-computed fit view, so
  * this function never duplicates that geometry itself.
  *
- * `sel` is the one file (if any) whose pin must draw regardless of
- * establishment or collision -- "the selected file's pin ... always draws."
+ * `sel` is the one file (if any) whose pin has priority over chrome and
+ * other pins. Symbol geometry still takes priority over the selected pin.
  * Picking a key file from a district row always sets `sel` to that file
  * (MapView.tsx's onPickKeyFile -> selectFile, issue #82 "district index" --
  * formerly onPickLandmark/onPickHub before the sidebar's Landmarks/Hubs
@@ -71,16 +75,11 @@ export function selectPins(
   _k: number,
   _zf: number,
   sel: number | null,
-  // Chrome outranks pins on every profile. MapRenderer.paint() places
-  // symbol, district and hub labels against the resulting pins. A pin candidate
-  // landing on a preplaced box is skipped, same as if another pin had
-  // already taken the spot. Optional and defaulted so pin-counts.ts's
-  // reporting call (which doesn't model chrome) keeps
-  // working unchanged.
+  // pin-counts.ts models neither chrome nor symbol cards at fit.
   preplaced: ReadonlyArray<[number, number, number, number]> = [],
+  overlapsSymbol?: (cx: number, cy: number, rank: number) => boolean,
 ): PinPlacement[] {
   const placed: [number, number, number, number][] = [...preplaced];
-  const box = (cx: number, cy: number): [number, number, number, number] => [cx - PIN_W / 2, cy - PIN_H, PIN_W, PIN_H];
   const hits = (b: [number, number, number, number]) =>
     placed.some((r) => !(b[0] + b[2] < r[0] || b[0] > r[0] + r[2] || b[1] + b[3] < r[1] || b[1] > r[1] + r[3]));
 
@@ -103,8 +102,8 @@ export function selectPins(
     const selRow = doc.L.find(([i, why]) => i === sel && !isRetiredPinKind(why));
     if (selRow) {
       const p = screenOf(sel);
-      if (p) {
-        placed.push(box(p[0], p[1]));
+      if (p && !overlapsSymbol?.(...p, selRow[3])) {
+        placed.push(pinBox(...p));
         out.push({ row: selRow, cx: p[0], cy: p[1] });
       }
     }
@@ -114,7 +113,7 @@ export function selectPins(
   const candidates: Cand[] = [];
   for (const row of doc.L) {
     const [i, why, , rank] = row;
-    if (i === sel) continue; // already placed above, unconditionally
+    if (i === sel) continue; // considered above at higher priority
     if (isRetiredPinKind(why)) continue;
     const p = screenOf(i);
     if (!p) continue;
@@ -129,8 +128,8 @@ export function selectPins(
   // the Rust side today and never actually ties.
   candidates.sort((a, b) => a.rank - b.rank || a.row[0] - b.row[0]);
   for (const c of candidates) {
-    const b = box(c.cx, c.cy);
-    if (hits(b)) continue;
+    const b = pinBox(c.cx, c.cy);
+    if (hits(b) || overlapsSymbol?.(c.cx, c.cy, c.rank)) continue;
     placed.push(b);
     out.push({ row: c.row, cx: c.cx, cy: c.cy });
   }
