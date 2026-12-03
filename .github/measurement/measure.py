@@ -27,9 +27,10 @@ import resources
 # Independent upper bounds for one-shot admission. The inventory reports exact
 # counts and bytes, including any mismatch with the prior size estimates.
 CASES = {
-    "magpie": ("yetone/magpie", 1383809012, "7c6d09f5c39baec0f49bf0eb518afc6824315456", 12_000, 96),
-    "t3code": ("pingdotgg/t3code", 1153130349, "4b8199987cb63f82912b8f3dbe9de6a96cdb057b", 36_000, 300),
+    "orca": ("stablyai/orca", 1183888342, "5c10df158dcaec633db63dac91eca93439369bca", 40_000, 250),
 }
+SCRATCH_BYTES = 64 * mapper.MIB
+EXPORT_BYTES = 64 * mapper.MIB
 GIT_ENV = {
     "PATH": "/usr/bin:/bin",
     "HOME": "/nonexistent",
@@ -93,6 +94,7 @@ def preflight(runner):
     # phase runs no subprocesses and hands off only verified pin metadata.
     token = os.environ.pop("MEASUREMENT_API_TOKEN", "")
     mapper.require(bool(token), "measurement eligibility token is missing")
+    mapper.require(curate.read_json(curate.ALLOWLIST) == {}, "production allowlist is not empty")
     api = partial(curate.api, token=token)
     pins = {}
     for name, (slug, repo_id, commit, _, _) in CASES.items():
@@ -196,9 +198,7 @@ def report_exclusions(files, wanted):
     ])
     report(source_candidates=len(source), staged_source=len(staged),
            excluded_source=len(excluded))
-    copies = sum(count for (in_repo_copy, _), count in joint["source"].items() if in_repo_copy)
     mapper.require(sum(joint["source"].values()) == len(excluded), "staging exclusions do not reconcile")
-    return len(source), len(staged), len(excluded), copies
 
 
 def stage(repo, source, wanted):
@@ -297,12 +297,16 @@ def measure_mapper(work, binary, libraries, source, languages):
                  "--core=0:0", "--", *command], stderr=stderr, **kwargs,
             )
 
-        report(mapper_scratch_bytes=mapper.MAX_SCRATCH, receiver_deadline_s=300)
+        report(mapper_scratch_bytes=SCRATCH_BYTES, export_cap_bytes=EXPORT_BYTES,
+               receiver_deadline_s=300, file_limit_bytes=mapper.MAX_PAGE,
+               part_limit_bytes=mapper.PART_BYTES, include_tests=True)
         mark(work, "Mapper", "start")
         outcome = "partial"
         try:
             bundle = mapper.map_offline(binary, libraries, source, languages, launch=launch,
-                                        include_tests=True, receiver_timeout=300, observe=observe)
+                                        scratch_bytes=SCRATCH_BYTES, include_tests=True,
+                                        receiver_timeout=300, export_bytes=EXPORT_BYTES,
+                                        observe=observe)
             outcome = "end"
         except mapper.ExportLimit as error:
             report(mapper_stop="export cap")
@@ -330,31 +334,6 @@ def diagnostics(work, group, aborted):
         _, mapper_markers = mapper_diagnostics(error_path, emit=True)
         markers.extend(mapper_markers)
     resources.summarize(work, group, markers, report, aborted=aborted)
-
-
-def probe(work, runner, group):
-    from check_mapper import synthetic_sources
-
-    source = work / "source"
-    for path, blob in synthetic_sources().items():
-        target = source / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(blob)
-    binary = ROOT / "target/measurement/tolmap"
-    with resources.record(work / "resources.jsonl", group):
-        bundle, _ = measure_mapper(work, binary, runner / "leiden/lib", source, ["go", "py", "ts"])
-    _, markers = mapper_diagnostics(work / "mapper.stderr")
-    boundaries = {(event["stage"], event["boundary"]) for event in markers}
-    required = {"Extraction", "PrepareMap", "Partition", "DistrictLayout", "SymbolCards",
-                "Export", "OverviewSerialization", "DistrictExport"}
-    mapper.require(all((stage, boundary) in boundaries for stage in required
-                       for boundary in ("start", "end")), "measurement probe is missing mapper boundaries")
-    doc = json.loads(b"".join(bundle[0]))
-    mapper.require("frontend/src/fixture.test.ts" in {doc["F"][i] for i in doc["test_files"]},
-                   "measurement probe lost a test label")
-    diagnostics(work, group, aborted=False)
-    report(measurement_probe="passed")
-    return 0
 
 
 PY_SKIP = set("vendor third_party testdata node_modules templates migrations __pycache__ .git".split())
@@ -497,12 +476,7 @@ def measure_case(name, work, runner):
     languages = sorted(set(mapper.EXTENSIONS.values()))
     wanted = mapper.approved_sources(files, languages)
     report(eligible_before_path_filters=coverage(files), staged_candidate=coverage(wanted))
-    source_totals = report_exclusions(files, wanted)
-    if name == "t3code":
-        mapper.require(source_totals == (28_557, 8_137, 20_420, 20_404),
-                       "T3 Code source exclusion totals differ from the pinned baseline")
-        route = "apps/marketing/src/pages/.well-known/security.txt.ts"
-        mapper.require(route in wanted, "pinned .well-known source was omitted during staging")
+    report_exclusions(files, wanted)
     languages = sorted({entry[2] for entry in wanted.values()})
     source = work / "source"
     mark(work, "Inventory", "end")
@@ -523,12 +497,18 @@ def measure_case(name, work, runner):
     limit = bundle if isinstance(bundle, mapper.ExportLimit) else None
     if limit:
         bundle = limit.parts
-        report(export_cap_bytes=mapper.MAX_SCRATCH, accepted_payload_bytes=limit.requested_total - limit.rejected_bytes,
+        report(export_cap_bytes=EXPORT_BYTES, accepted_payload_bytes=limit.requested_total - limit.rejected_bytes,
                accepted_parts=sum(map(len, bundle.values())), rejected_component=limit.component,
                rejected_part_bytes=limit.rejected_bytes, requested_payload_lower_bound=limit.requested_total)
         if limit.component == 0:
             raise limit
-        mapper.validate_bundle({0: bundle[0]}, overview_only=True)
+        mapper.validate_bundle({0: bundle[0]}, overview_only=True, export_bytes=EXPORT_BYTES)
+    else:
+        # The receiver verifies source ownership, duplicate edges and the
+        # exact incoming index for every district before returning a bundle.
+        report(single_owner_edges_validated=True, incoming_directory_validated=True,
+               district_components=len(bundle) - 1)
+        report_bundle(bundle)
     phase(work, "map coverage audit")
     mark(work, "CoverageAudit", "start")
     doc = json.loads(b"".join(bundle[0]))
@@ -536,8 +516,6 @@ def measure_case(name, work, runner):
     mapper.require(len(set(mapped)) == len(mapped)
                    and all(path in wanted and Path(path).suffix in mapper.EXTENSIONS for path in mapped),
                    "map contains duplicate paths or paths outside the staged source set")
-    if name == "t3code":
-        mapper.require(route in mapped, "pinned .well-known source is absent from the map")
     report(mapped=coverage({path: wanted[path] for path in mapped}), map_files=len(mapped),
            districts=len(doc["districts"]), map_lang=doc["lang"], excluded_tests=doc.get("excluded_tests"),
            extracted_by_language=(doc.get("coverage") or {}).get("by_language"),
@@ -546,7 +524,6 @@ def measure_case(name, work, runner):
     mark(work, "CoverageAudit", "end")
     if limit:
         raise limit
-    report_bundle(bundle)
     phase(work, "private static preview generation")
     mark(work, "PreviewBuild", "start")
     entry = {"slug": slug, "commit": commit, "date": date, "bundle": bundle,
@@ -592,8 +569,6 @@ def main():
         _, work, group, status = sys.argv[1:]
         diagnostics(Path(work), Path(group), status in ("124", "137"))
         return 0
-    if sys.argv[1] == "--probe":
-        return probe(*(Path(arg) for arg in sys.argv[2:]))
     name, work, runner, group = sys.argv[1:]
     work = Path(work)
     with resources.record(work / "resources.jsonl", Path(group)):

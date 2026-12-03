@@ -142,7 +142,7 @@ def mapping_limits():
 
 def map_offline(binary, libraries, source, languages, *, launch=subprocess.Popen,
                 scratch_bytes=MAX_SCRATCH, include_tests=False, receiver_timeout=60,
-                observe=None):
+                export_bytes=MAX_SCRATCH, observe=None):
     """Run the trusted mapper and return its bounded artifact stream."""
     require(sys.platform == "linux" and os.geteuid() != 0, "a non-root Linux sandbox is required")
     require(binary.is_file() and libraries.is_dir(), "trusted mapper and library directory required")
@@ -187,7 +187,7 @@ def map_offline(binary, libraries, source, languages, *, launch=subprocess.Popen
         try:
             if observe is not None:
                 observe("start", 0)
-            bundle = receive_bundle(read, observe=observe)
+            bundle = receive_bundle(read, export_bytes=export_bytes, observe=observe)
             status = process.wait(timeout=max(0, deadline - time.monotonic()))
         except BaseException:
             # A mapper that exits before producing a stream should retain its
@@ -207,7 +207,7 @@ def map_offline(binary, libraries, source, languages, *, launch=subprocess.Popen
     return bundle
 
 
-def receive_bundle(read, *, observe=None):
+def receive_bundle(read, *, export_bytes=MAX_SCRATCH, observe=None):
     require(read(len(MAGIC)) == MAGIC, "missing mapper export header")
     if observe is not None:
         observe("header", 0)
@@ -228,7 +228,7 @@ def receive_bundle(read, *, observe=None):
         else:
             require(len(parts) <= MAX_FILES, "too many map components")
         total += size
-        if total > MAX_SCRATCH:
+        if total > export_bytes:
             raise ExportLimit(parts, component, size, total)
         chunk = read(size)
         require(len(chunk) == size, "incomplete mapper frame")
@@ -238,7 +238,7 @@ def receive_bundle(read, *, observe=None):
         previous = component
     if observe is not None:
         observe("validate", 0)
-    return validate_bundle(parts)
+    return validate_bundle(parts, export_bytes=export_bytes)
 
 
 def split_document(doc):
@@ -340,7 +340,7 @@ def validate_district(doc, component, file_ids, file_districts, global_rows,
     return local, incoming, sum(edge[2] for edge in edges)
 
 
-def validate_bundle(parts, *, overview_only=False):
+def validate_bundle(parts, *, overview_only=False, export_bytes=MAX_SCRATCH):
     """Validate one JSON component at a time and retain its bounded parts."""
     require(0 in parts and len(parts) <= MAX_FILES + 1, "invalid map component count")
     total = 0
@@ -348,7 +348,7 @@ def validate_bundle(parts, *, overview_only=False):
         require(shards and all(len(part) == PART_BYTES for part in shards[:-1])
                 and 0 < len(shards[-1]) <= PART_BYTES, "invalid map component sizes")
         total += sum(map(len, shards))
-        require(total <= MAX_SCRATCH, "map export exceeds total byte limit")
+        require(total <= export_bytes, "map export exceeds total byte limit")
     doc = json.loads(b"".join(parts[0]))
     require(type(doc) is dict and type(doc.get("F")) is list and type(doc.get("N")) is list
             and 0 < len(doc["F"]) == len(doc["N"]) <= MAX_FILES

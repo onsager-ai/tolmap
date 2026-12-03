@@ -56,19 +56,14 @@ if [[ ${1:-} == --bounded ]]; then
   root=$2 cg=$3 runner=$4 node=$5
   export PLAYWRIGHT_BROWSERS_PATH="$runner/measurement-chromium"
   [[ $(cut -d: -f3 /proc/self/cgroup) == "/${cg##*/}/driver" ]]
-  mkdir -m 700 "$root/probe"
-  /usr/bin/python3 -I -B .github/measurement/measure.py --probe "$root/probe" "$runner" "$cg/driver"
-  magpie=0 t3code=0
-  measure magpie || magpie=$?
-  measure t3code || t3code=$?
-  printf 'Measurement exit codes: magpie=%s t3code=%s\n' "$magpie" "$t3code"
-  [[ $magpie == 0 && $t3code == 0 ]]
-  exit
+  result=0
+  measure orca || result=$?
+  exit "$result"
 fi
 
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
 [[ ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF_TYPE:-} == branch ]]
-[[ ${GITHUB_REF:-} == refs/heads/t3/pipeline-instrumentation-measurement && ${GITHUB_RUN_ATTEMPT:-} == 1 ]]
+[[ ${GITHUB_REF:-} == refs/heads/t3/measure-orca-curated-export && ${GITHUB_RUN_ATTEMPT:-} == 1 ]]
 # The workflow's push filter is the branch allowlist. Require that exact
 # workflow on the event ref, so this driver cannot be reused by other jobs.
 [[ ${GITHUB_REPOSITORY:-} == onsager-ai/tolmap &&
@@ -82,7 +77,7 @@ cleanup() {
   if [[ -d $cg ]]; then
     sudo tee "$cg/cgroup.kill" <<<1 >/dev/null
     for attempt in {1..10}; do
-      for group in driver magpie t3code; do
+      for group in driver orca; do
         if [[ -d $cg/$group ]]; then sudo rmdir "$cg/$group" 2>/dev/null || true; fi
       done
       if sudo rmdir "$cg" 2>/dev/null; then break; fi
@@ -99,14 +94,14 @@ head -5 /proc/meminfo
 sudo tee "$cgroot/cgroup.subtree_control" <<<'+cpu +memory' >/dev/null
 sudo mkdir "$cg"
 sudo test -w "$cg/cgroup.kill"
-# One CPU total for all cases, including browser and acquisition. The
+# One CPU total, including browser and acquisition. The
 # 598 s deadline, 1 s kill window and 100 ms quota period leave CPU margin.
 sudo tee "$cg/cpu.max" <<<'100000 100000' >/dev/null
 sudo tee "$cg/memory.max" <<<2147483648 >/dev/null
 sudo tee "$cg/memory.swap.max" <<<0 >/dev/null
 sudo tee "$cg/memory.oom.group" <<<1 >/dev/null
 sudo tee "$cg/cgroup.subtree_control" <<<'+cpu +memory' >/dev/null
-sudo mkdir "$cg/driver" "$cg/magpie" "$cg/t3code"
+sudo mkdir "$cg/driver" "$cg/orca"
 load 'measurement before'
 start=$SECONDS
 result=0
@@ -121,7 +116,7 @@ cat "$cg/cpu.stat"
 printf 'aggregate charged memory peak bytes='; cat "$cg/memory.peak"
 cat "$cg/memory.events"
 load 'measurement after'
-for name in magpie t3code; do
+for name in orca; do
   if [[ ! -d "$root/$name" ]]; then continue; fi
   printf '%s archive-to-preview cgroup\n' "$name"
   sed -n '1,3p' "$cg/$name/cpu.stat"

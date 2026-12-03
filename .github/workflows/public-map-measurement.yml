@@ -2,7 +2,7 @@ name: Public map measurement
 
 on:
   push:
-    branches: [t3/pipeline-instrumentation-measurement]
+    branches: [t3/measure-orca-curated-export]
     paths:
       - .github/workflows/public-map-measurement.yml
       - .github/measurement/**
@@ -77,7 +77,6 @@ jobs:
       - name: Check same-pin migration and withdrawal
         run: python3 -B scripts/curated-maps/check_refresh.py --mapper target/measurement/tolmap --libraries "$RUNNER_TEMP/leiden/lib"
       - name: Build the integrated static viewer and install Chromium
-        id: browser-build
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/measurement-chromium
         working-directory: web
@@ -88,14 +87,13 @@ jobs:
           pnpm exec tsc --project tsconfig.app.json --noEmit
           pnpm exec vite build --config curated/vite.config.ts --outDir "$RUNNER_TEMP/curated-assets"
           pnpm exec playwright install --with-deps --only-shell chromium
-      - name: Confirm pinned public repository identities and opt-out status
+      - name: Confirm pinned Orca identity and opt-out status
         env:
           MEASUREMENT_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: exec /usr/bin/python3 -I -B .github/measurement/measure.py --eligibility "$RUNNER_TEMP"
-      - name: Measure tests in Magpie and T3 Code once with 300 s receivers and 32 MiB scratch
+      - name: Measure pinned Orca with tests, 300 s receiver, and 64 MiB scratch and export caps
         run: bash .github/measurement/run.sh
       - name: Verify atomic publication and both viewer generations on loopback
-        if: ${{ !cancelled() && steps.browser-build.outcome == 'success' }}
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/measurement-chromium
         run: |
