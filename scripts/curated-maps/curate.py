@@ -325,37 +325,64 @@ def approved(slug, allowlist, denied):
     return entry if entry and slug not in denied and entry["id"] not in denied.values() else None
 
 
-def withdrawn_ids(path):
+def read_ids(path):
     return read_json(path, MIB) if path.exists() else {}
 
 
-def revoke(workspace, slug, allowlist, denied):
+def detached_site_id(path):
+    # The name survives partial deletion of the contents. Zero marks an unresolved ID.
+    return int(path.name) or None
+
+
+def revoke(workspace, slug, allowlist):
     path = snapshot_path(workspace, slug)
+    exclusions = workspace / "opt-outs.json"
+    denied = read_ids(exclusions)
+    detached_dir = workspace / "detached-sites" / slug_path(slug)
+    detached = next(detached_dir.iterdir(), None) if detached_dir.exists() else None
     repository_id = denied.get(slug)
+    if not valid_repository_id(repository_id) and detached is not None:
+        repository_id = detached_site_id(detached)
     if not valid_repository_id(repository_id):
         try:
             if path.exists():
                 repository_id = snapshot_repository_id(read_json(path), slug)
             else:
-                prior_ids = withdrawn_ids(workspace / "withdrawn-repository-ids.json")
+                prior_ids = read_ids(workspace / "withdrawn-repository-ids.json")
                 repository_id = prior_ids.get(slug, allowlist.get(slug, {}).get("id"))
         except (OSError, KeyError, TypeError, ValueError):
             repository_id = None
     resolved = valid_repository_id(repository_id)
     denied[slug] = repository_id if resolved else None
-    write_json(workspace / "opt-outs.json", denied)
+    site = workspace / "site"
+    if site.exists():
+        detached_dir.mkdir(parents=True, exist_ok=True)
+        detached = site.rename(detached_dir / str(denied[slug] or 0))
+    write_json(exclusions, denied)
     if not resolved:
-        invalidate_site(workspace)
         raise Refused(f"{slug}: cannot resolve the repository ID for revocation")
-    remove_snapshot(workspace, slug)
+    path.unlink(missing_ok=True)
+    if detached is not None:
+        shutil.rmtree(detached)
 
 
-def stage(workspace, assets, allowlist, denied):
+def stage(workspace, assets, allowlist):
     invalidate_site(workspace)
+    exclusions = workspace / "opt-outs.json"
+    denied = read_ids(exclusions)
+    detached_sites = sorted((workspace / "detached-sites").glob("*/*/*"))
+    for detached in detached_sites:
+        slug = f"{detached.parent.parent.name}/{detached.parent.name}"
+        if not valid_repository_id(denied.get(slug)):
+            denied[slug] = detached_site_id(detached)
     require(all(valid_repository_id(value) for value in denied.values()),
             "resolve repository IDs for pending opt-outs before staging")
+    if detached_sites:
+        write_json(exclusions, denied)
+        for detached in detached_sites:
+            shutil.rmtree(detached)
     records = workspace / "withdrawn-repository-ids.json"
-    prior_ids = withdrawn_ids(records)
+    prior_ids = read_ids(records)
     snapshots = []
     withdrawn = False
     for path in sorted((workspace / "snapshots").glob("*/*.json")):
@@ -412,13 +439,11 @@ def main():
         if args.command == "stage":
             invalidate_site(workspace)
         allowlist = load_allowlist()
-        path = workspace / "opt-outs.json"
-        denied = read_json(path, MIB) if path.exists() else {}
         if args.command == "stage":
-            return stage(workspace, args.assets, allowlist, denied)
+            return stage(workspace, args.assets, allowlist)
         slug = args.slug
         slug_path(slug)
-        revoke(workspace, slug, allowlist, denied)
+        revoke(workspace, slug, allowlist)
         print(f"{slug} revoked locally. Replace the live site, delete historical deployments and purge caches.")
     return 0
 
