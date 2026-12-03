@@ -1492,6 +1492,7 @@ dependencies = [
  "rand_mt",
  "rmcp",
  "rusqlite",
+ "rustix",
  "scip",
  "serde",
  "serde_json",

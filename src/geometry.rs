@@ -489,6 +489,38 @@ pub fn build_multi_warm_with_progress(
     Ok(output)
 }
 
+/// Build a cold map from a curator-staged, source-only tree. Acquisition,
+/// repository eligibility and process limits are owned by the curator script.
+pub fn build_curated(repo: &Path, languages: &[LanguageKind], out: &Path) -> Result<PathBuf> {
+    let sources = languages
+        .iter()
+        .map(|language| (".".to_owned(), *language))
+        .collect::<Vec<_>>();
+    let progress = crate::progress::Progress::silent();
+    let (graph, symbols) = extract::build_curated_with_symbols(repo, &sources, &progress)?;
+    let excluded_tests = extract::excluded_tests(repo, &sources)?;
+    let nodes = graph.nodes.clone();
+    let output = build_from_graph_with_exclusions(
+        graph,
+        Some(excluded_tests),
+        "map".to_owned(),
+        out,
+        1.1,
+        BuildFeatures {
+            parcels: true,
+            prune_variant: pipeline::PruneVariant::default(),
+            namer: naming::NamerKind::Idf,
+            namer_model: String::new(),
+            refs: extract::RefsMode::Hand,
+            install: extract::InstallMode::Off,
+        },
+        None,
+        &progress,
+    )?;
+    crate::symbols::write_sibling_with_progress(repo, &nodes, &output, symbols, &progress)?;
+    Ok(output)
+}
+
 /// Runs the pipeline (partition, naming, geometry, parcels) against an
 /// already-extracted graph, skipping the repository-parsing step `build`
 /// does first. This is what lets CI exercise blend -> prune -> partition ->
