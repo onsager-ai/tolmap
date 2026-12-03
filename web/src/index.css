@@ -351,7 +351,6 @@
  * tokens per the theme-alignment audit's own rule ("anything hard-coded to a
  * dark or light value becomes a token"), but not variants, because the thing
  * they draw is theme-independent by design:
- *   --pin-fill/--pin-ink: a landmark pin's dark badge + white rank number
  *     (MapRenderer's pin pass). A pin always carries its own white ring, the
  *     same way a paper map's pins stay one colour on day and night editions
  *     -- it needs to read against EITHER canvas colour at once (a pin near a
@@ -366,8 +365,6 @@
  *     itself is never mixed past LAYER_SURFACE_MIX (40%, geometry.ts).
  * ------------------------------------------------------------------------- */
 :root {
-  --pin-fill: #111a1e;
-  --pin-ink: #fff;
   --room-fallback: #5e626a;
   --room-label-ink: #fff;
   /* Landmark badges (SelectionPanel's WHY_COLOR, file card "landmark" row).

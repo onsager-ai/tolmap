@@ -63,7 +63,6 @@ import { HoverCard, cardLines, hoverContent, type HoverCardContent } from "./hov
 import { GestureRecognizer, PAN_DISMISS_PX, QUIET_AFTER_GESTURE_MS, type GestureEvent, type GestureEventType, type GestureIntent } from "./gestures";
 import { pinchTransform, type PinchAnchor } from "./pinch";
 import { RenderGate } from "./renderGate";
-import { PIN_CAPITAL_HIDE_ZF, selectPins } from "./pins";
 import { aggregateDistrictFlows, buildRoadGeom, buildRoadPlan, districtRadius, planRoad, type DistrictFlow, type RoadPlan } from "./roads";
 import { aggregateCrossDistrictFlows, aggregateIntraDistrictFlows, selectCrossDistrictPairs, selectStreetPairs, type CrossFlow, type StreetFlow } from "./streets";
 import { compactMap, hasDesktopMapLabels, layoutProfile } from "./layoutProfile";
@@ -352,7 +351,7 @@ export class MapRenderer {
   private symVisible = new Set<number>();
   private symScreenAnchor = new Map<number, [number, number]>();
   // CI review finding (issue #82 C2): a carded file's own basename label
-  // (placeContentLabels), a landmark pin, a hub label or a folder label
+  // (placeContentLabels), a hub label or a folder label
   // could all still land ON TOP of that file's cards -- each of those is
   // drawn in a LATER pass than drawSymbolCardsPass, and none of them knew
   // the card region existed. A tap on a card then hit the overlay instead
@@ -495,11 +494,9 @@ export class MapRenderer {
   // Issue #63: island districts fade in with zoom instead of being visible
   // (or nearly so) at the opening fit view. zf0 (= k/fitScale(), computed
   // once per paint below) is 1 exactly at fit; ISLAND_FADE_START_ZF is where
-  // the zoom-IN reveal begins, PIN_CAPITAL_HIDE_ZF (imported from pins.ts)
-  // is where it finishes -- see islandFadeOpacity's own comment for why
-  // zoom-relative rather than area-relative, why reusing PIN_CAPITAL_HIDE_ZF
-  // rather than a second new "now it's legible" cutoff, and (after review)
-  // for the symmetric zoom-OUT half of the curve.
+  // the zoom-IN reveal begins and ISLAND_FADE_END_ZF is where it finishes.
+  // See islandFadeOpacity for the measured zoom cutoff and the symmetric
+  // zoom-OUT half of the curve.
   //
   // ISLAND_FADE_VISIBLE_EPS is the "visible" opacity threshold the PR's own
   // measurements use (an island's fill/stroke-opacity has to clear this to
@@ -515,6 +512,7 @@ export class MapRenderer {
   // drawn" gate actually calls, so "interactive" and "its outline is
   // perceptible" can't come apart in the other direction either.
   private static readonly ISLAND_FADE_START_ZF = 1;
+  private static readonly ISLAND_FADE_END_ZF = 3.4;
   private static readonly ISLAND_FADE_VISIBLE_EPS = 0.05;
   private static readonly ISLAND_STROKE_MIN_BASE = 0.22;
 
@@ -822,9 +820,8 @@ export class MapRenderer {
    *   ticks below 1, which the initial version of this fix got wrong (a
    *   tiny pinch-out from fit used to snap the WHOLE ring in at once).
    * - `zf0 >= START` (zooming IN from fit): unchanged from the original fix
-   *   -- ramps from 0 at fit to 1 by PIN_CAPITAL_HIDE_ZF (imported from
-   *   pins.ts, the same "dots read fine on their own" cutoff, reused rather
-   *   than a second new constant). Zoom-relative rather than area-relative
+   *   -- ramps from 0 at fit to 1 by ISLAND_FADE_END_ZF, the zoom where
+   *   dots read on their own. Zoom-relative rather than area-relative
    *   (the other option the issue offered: fade once a typical island's
    *   on-screen area clears DOT_DENSITY_FLOOR) because, measured on dify
    *   (PR description has the full table), a MEDIAN island's on-screen area
@@ -854,7 +851,7 @@ export class MapRenderer {
       if (span <= 1e-6) return 1;
       return (MapRenderer.ISLAND_FADE_START_ZF - zf0) / span;
     }
-    return Math.min(1, (zf0 - MapRenderer.ISLAND_FADE_START_ZF) / (PIN_CAPITAL_HIDE_ZF - MapRenderer.ISLAND_FADE_START_ZF));
+    return Math.min(1, (zf0 - MapRenderer.ISLAND_FADE_START_ZF) / (MapRenderer.ISLAND_FADE_END_ZF - MapRenderer.ISLAND_FADE_START_ZF));
   }
 
   /** `d`'s fade multiplier for THIS paint: 1 for every non-island district
@@ -881,13 +878,12 @@ export class MapRenderer {
    * island-affected thing" gate calls this instead of comparing `fade` to
    * ISLAND_FADE_VISIBLE_EPS directly -- see that constant's own comment for
    * why a raw comparison is wrong (fade is a multiplier, not an opacity).
-   * Gates the district polygon, its file dots, its labels/badges and its
-   * landmark pin identically, using the SAME (conservative, worst-case)
-   * bound for all four: the polygon's own thinnest realistic stroke base
+   * The district polygon, its files and its labels/badges share the same
+   * bound: the polygon's own thinnest realistic stroke base
    * (ISLAND_STROKE_MIN_BASE, the `districtFaded` branch) is lower than any
-   * base a dot/label/pin uses, so gating everything on it means the
+   * base a dot or label uses, so gating everything on it means the
    * polygon's outline is guaranteed perceptible by the time anything in the
-   * district becomes tappable -- dots/labels/pins simply clear their own,
+   * district becomes tappable -- dots and labels clear their own,
    * higher bar with room to spare, rather than needing a second threshold
    * each. */
   private islandFadeVisible(fade: number): boolean {
@@ -1354,7 +1350,7 @@ export class MapRenderer {
   }
   /** B4 scope item 3: the one accessor every DRAWING anchor uses --
    * file import lines, hover previews, selection links, blast-radius lines,
-   * route lines, hub rings, file labels, pins and panTo all call this
+   * route lines, hub rings, file labels and panTo all call this
    * instead of `px()` directly, so none of them can quietly keep reading
    * `N`'s layout site once a document carries `footprint_centroids`. See
    * geometry.ts's `fileXY` for the actual fallback rule. */
@@ -1767,7 +1763,7 @@ export class MapRenderer {
     // Issue #63's fade exceptions: an island touched by a selection, route,
     // blast radius or search result is drawn at full strength. A folder is
     // different: it can span mainland and offshore districts, and treating
-    // its whole dim set as a selection exception made hidden island pins
+    // its whole dim set as a selection exception made hidden island geometry
     // suddenly appear at opening zoom. Preserve the fade unless EVERY file
     // in the folder is on an island, where suppressing those islands would
     // leave a valid folder highlight with nothing visible at all. Reuses the
@@ -2079,34 +2075,10 @@ export class MapRenderer {
       g.appendChild(node);
     }
 
-    const pinScreenOf = (i: number): [number, number] | null => {
-      if (this.unconnectedFile[i]) return null;
-      const dIsland = this.islandFadeForDistrict(D_(doc, i), zf0, islandFadeFloorZf, islandExceptionDistricts);
-      if (!this.islandFadeVisible(dIsland)) return null;
-      const p = this.anchor(i);
-      const cx = this.X(p[0]);
-      const cy = this.Y(p[1]);
-      if (cx < -30 || cx > this.VW + 30 || cy < -30 || cy > this.VH + 30) return null;
-      return [cx, cy];
-    };
     const reservedHubCandidates = reserveMarkers ? this.hubCandidates() : null;
-    // Every profile selects pins before the label passes so the symbol-card
-    // pass can keep tabs and names off markers (#203). selectPins skips
-    // carded files, whose boxes exist only after its file loop, so the pass
-    // calls this lazily and paint() reuses the same selection for drawing.
-    let reservedPins: ReturnType<typeof selectPins> | null = null;
-    const selectReservedPins = () => {
-      if (!reservedPins) {
-        const carded: Array<[number, number, number, number]> = [];
-        for (const [x0, y0, x1, y1] of this.cardedFileBBox.values()) carded.push([x0, y0, x1 - x0, y1 - y0]);
-        reservedPins = selectPins(doc, this.districtArea, pinScreenOf, this.k, zf0, sel, [...reservedChromeBoxes, ...carded]);
-      }
-      return reservedPins;
-    };
-    const selectReservedMarkers = (): Array<[number, number, number, number]> => [
-      ...selectReservedPins().map(({ cx, cy }): [number, number, number, number] => [cx - 10, cy - 32, 20, 32]),
-      ...(reservedHubCandidates ?? []).map(({ cx, cy, r }): [number, number, number, number] => [cx - r - 1, cy - r - 1, 2 * (r + 1), 2 * (r + 1)]),
-    ];
+    const reservedMarkerBoxes = (reservedHubCandidates ?? []).map(
+      ({ cx, cy, r }): [number, number, number, number] => [cx - r - 1, cy - r - 1, 2 * (r + 1), 2 * (r + 1)],
+    );
 
     // B4 (nested footprints, issue #82 scope item 2; perf follow-up): flush
     // the batched footprint fills, THEN draw neighbourhood gutters -- both
@@ -2135,7 +2107,7 @@ export class MapRenderer {
         filesNeedingCards,
         state.selHSym,
         reserveMarkers ? reservedChromeBoxes : null,
-        reserveMarkers ? selectReservedMarkers : null,
+        reservedMarkerBoxes,
         reserveMarkers,
       );
     } else {
@@ -2260,31 +2232,20 @@ export class MapRenderer {
       for (const { j, dir } of shown) this.ring(g, j, dir === "out" ? "var(--link-out)" : "var(--link-in)", fs);
     }
 
-    // Every profile reserves live chrome, landmark pins, hub rings and
+    // Every profile reserves live chrome, hub rings and
     // symbol-card labels before district labels. Phone keeps A5's compact
     // district ordering and label position. Hub, folder, neighbourhood and
     // file labels continue to share the same list.
     const placed: Array<[number, number, number, number]> = [];
-    let pins: ReturnType<typeof selectPins> = [];
     if (reserveMarkers) {
-      placed.push(...reservedChromeBoxes);
-      // Pins and hub rings are both fixed markers, so neither evicts the
-      // other. Review follow-up 2: hub rings used to be reserved BEFORE pin
-      // selection, and a landmark is often a hub itself -- its pin tip sits
-      // on its own ring -- so every such pin was dropped (dify at fit lost
-      // pins 3 and 4). Pins still skip chrome and carded files.
-      pins = selectReservedPins();
-      for (const { cx, cy } of pins) placed.push([cx - 10, cy - 32, 20, 32]);
-      for (const { cx, cy, r } of reservedHubCandidates ?? []) placed.push([cx - r - 1, cy - r - 1, 2 * (r + 1), 2 * (r + 1)]);
-      placed.push(...this.cardLabelBoxes);
+      placed.push(...reservedChromeBoxes, ...reservedMarkerBoxes, ...this.cardLabelBoxes);
     }
     const districtLabelLayer = el("g", {});
     this.placeDistrictLabels(districtLabelLayer, alwaysDrawn, islandFadeFloorZf, islandExceptionDistricts, placed, desktopLabels, reserveMarkers);
     // CI review finding (issue #82 C2): seed the SAME shared list with every
     // carded file's own screen bbox (recorded by drawSymbolCardsPass, which
-    // already ran above, before pins/hub labels/folder labels/file labels
-    // are placed) -- a tap meant for a card must never land on an overlay
-    // drawn on top of it. See cardedFileBBox's own doc comment.
+    // already ran above) so that hub, folder and file labels stay clear of
+    // symbol hit targets. See cardedFileBBox's own doc comment.
     for (const [x0, y0, x1, y1] of this.cardedFileBBox.values()) placed.push([x0, y0, x1 - x0, y1 - y0]);
     // B4 scope item 5: neighbourhood labels share the SAME collision list
     // ("below district names", spec) but are placed later, inside
@@ -2298,44 +2259,10 @@ export class MapRenderer {
     // before the folder-label pass ever ran, so "workflow folder label
     // appears after zooming in" started failing.
 
-    pins.forEach(({ row: [i, why, detail, rank], cx, cy }) => {
-      const pFade = this.islandFadeForDistrict(D_(doc, i), zf0, islandFadeFloorZf, islandExceptionDistricts);
-      // opacity attribute only when < 1 (islands only): keeps every fixture
-      // without islands byte-identical to before #63 (pFade is always
-      // exactly 1 there -- islandFadeForDistrict's own early return), rather
-      // than adding a never-before-present attribute unconditionally.
-      const pinAttrs: Record<string, string | number> = { class: "hit", "data-k": "f:" + i, "data-landmark-pin": i };
-      if (pFade !== 1) pinAttrs.opacity = pFade.toFixed(3);
-      const gg = el("g", pinAttrs);
-      gg.appendChild(
-        el("path", {
-          d: `M ${cx.toFixed(1)} ${cy.toFixed(1)} l -8 -12 a 9.5 9.5 0 1 1 16 0 z`,
-          fill: "var(--pin-fill)",
-          stroke: "var(--pin-ink)",
-          "stroke-width": 1.25,
-        }),
-      );
-      const t = el("text", {
-        x: cx.toFixed(1),
-        y: (cy - 12.5).toFixed(1),
-        "font-size": 9.5,
-        fill: "var(--pin-ink)",
-        "text-anchor": "middle",
-        "font-family": "IBM Plex Mono, monospace",
-        "font-weight": 600,
-      });
-      t.textContent = String(rank);
-      gg.appendChild(t);
-      const tt = el("title", {});
-      tt.textContent = `${why} — ${doc.F[i]}\n${detail}`;
-      gg.appendChild(tt);
-      g.appendChild(gg);
-    });
-
     if (sel != null && !this.unconnectedFile[sel]) this.ring(g, sel, "var(--hot)", fs);
 
     // A4 (hubs, issue #82): rings drawn after roads and the file-dot loop
-    // (both earlier in this method) and after pins -- so a hub ring's hit
+    // (both earlier in this method), so a hub ring's hit
     // target sits above a road passing under it (spec) and above its own
     // file dot. Hub LABEL text is placed later (see placeContentLabels),
     // after folder labels -- folder labels existed before this PR and hubs
@@ -2353,7 +2280,7 @@ export class MapRenderer {
     this.placeContentLabels(g, placed, alwaysDrawn, zf0, hubCandidates, desktopLabels, reserveMarkers, desktopRoomDistricts, desktopRoomExceptions);
 
     // Issue #82 C2 scope item 4: reference lines for the selected symbol (if
-    // any), topmost so they read over labels/pins/hub rings -- a fresh,
+    // any), topmost so they read over labels and hub rings -- a fresh,
     // persistent group every paint(), repopulated here for the initial
     // draw and later in place (no full repaint) by setHover/hoverSymbol.
     this.gSymRefs = el("g", {});
@@ -2440,7 +2367,7 @@ export class MapRenderer {
    * Review follow-up 2: the first version only looked inside the top 42% of
    * the district's bounding box and required the whole name to fit inside
    * that box's width, so a long name on a mid-sized district had nowhere to
-   * go once a hub ring or pin sat in its upper band -- dify's "header &
+   * go once a marker sat in its upper band -- dify's "header &
    * account-setting" (204 files) lost its name at fit while the smaller
    * "e2e" (100) next to it kept its own. Candidates now come in tiers, each
    * a fixed, deterministic list, and the first tier with any room wins:
@@ -2575,7 +2502,7 @@ export class MapRenderer {
   }
 
   /** Phone labels keep their mainland-first order and center anchors. Every
-   * profile reserves live chrome, pins, hub rings and symbol-card labels
+   * profile reserves live chrome, hub rings and symbol-card labels
    * first (paint()); desktop/tablet then place selected and hovered districts
    * before the descending file-count/id remainder. */
   private placeDistrictLabels(g: SVGGElement, alwaysDrawn: Set<number>, islandFadeFloorZf: number, islandExceptionDistricts: Set<number>, placed: Array<[number, number, number, number]>, desktopLabels: boolean, reserveMarkers: boolean) {
@@ -2746,7 +2673,7 @@ export class MapRenderer {
         }
         desktopSubtitleAllowed = labelPlaced;
       } else {
-        // Phone: pins, hub rings and chrome are reserved before any name, so
+        // Phone: hub rings and chrome are reserved before any name, so
         // the centre anchor alone left most overview names without room
         // (dify at fit: 8 -> 2). Nearby anchors are tried in a fixed order,
         // and an off-centre one only counts while the name's middle and one
@@ -2833,7 +2760,7 @@ export class MapRenderer {
    * (spec: "its hit target sits ABOVE roads"). Returns the on-screen
    * candidates rather than placing labels itself: label placement runs
    * LATER, after folder labels (see paint()'s own comment on relative
-   * priority among pins/hub labels/folder labels/file labels -- hubs did
+   * priority among hub labels/folder labels/file labels -- hubs did
    * not exist before this PR and folder labels did, so folder labels keep
    * the priority they already had rather than losing it to a brand-new
    * label kind). */
@@ -3399,7 +3326,10 @@ export class MapRenderer {
     path.appendChild(t);
     g.appendChild(path);
     if (sel === i) {
-      g.appendChild(el("path", { d: dAttr, fill: "none", stroke: "var(--hot)", "stroke-width": 2.2, "pointer-events": "none" }));
+      g.appendChild(el("path", {
+        d: dAttr, fill: "none", stroke: "var(--hot)", "stroke-width": 2.2,
+        "pointer-events": "none", "data-selected-footprint": i,
+      }));
     }
     // Same folder-highlight outline the dot/rect path draws (issue: folder
     // dimming matches #61's selection opacity) -- a separate pointer-free
@@ -3701,7 +3631,7 @@ export class MapRenderer {
    * `reservedChrome` and `reservedMarkers` supply the shared placement
    * boxes; when `reserveMarkers` is true, a tab or name under chrome, on a
    * marker or past the map's edge is dropped (docs/UX.md §5, #195/#201/#203). */
-  private drawSymbolCardsPass(g: SVGGElement, filesNeedingCards: readonly number[], selHSym: number | null, reservedChrome: ReadonlyArray<[number, number, number, number]> | null = null, reservedMarkers: (() => ReadonlyArray<[number, number, number, number]>) | null = null, reserveMarkers = false): void {
+  private drawSymbolCardsPass(g: SVGGElement, filesNeedingCards: readonly number[], selHSym: number | null, reservedChrome: ReadonlyArray<[number, number, number, number]> | null, reservedMarkers: ReadonlyArray<[number, number, number, number]>, reserveMarkers: boolean) {
     const { doc } = this.state!;
     const needed = new Set(filesNeedingCards.map((i) => D_(doc, i)));
     this.refreshDecodedSymbols(this.state!.districtSymbols, needed);
@@ -3743,17 +3673,13 @@ export class MapRenderer {
     // passes too, each with its own budget.
     const placed: Array<[number, number, number, number]> = [];
     const hits = (b: [number, number, number, number]) => placed.some((r) => !(b[0] + b[2] < r[0] || b[0] > r[0] + r[2] || b[1] + b[3] < r[1] || b[1] > r[1] + r[3]));
-    // Chrome, the map edge, landmark pins and hub rings outrank a tab or
-    // in-card name on every profile. The marker boxes come from paint()'s
-    // own pin selection, evaluated lazily after the file loop has collected
-    // every carded-file bbox.
-    let markerBoxes: ReadonlyArray<[number, number, number, number]> | null = null;
+    // Chrome, the map edge and hub rings outrank a tab or
+    // in-card name on every profile.
     const placementBlocked = (b: [number, number, number, number]) => {
       if (!reserveMarkers) return false;
       const overlaps = (r: readonly number[]) => !(b[0] + b[2] < r[0] || b[0] > r[0] + r[2] || b[1] + b[3] < r[1] || b[1] > r[1] + r[3]);
       if (b[0] < 0 || b[1] < 0 || b[0] + b[2] > this.VW || b[1] + b[3] > this.VH || reservedChrome?.some(overlaps)) return true;
-      if (!markerBoxes) markerBoxes = reservedMarkers ? reservedMarkers() : [];
-      return markerBoxes.some(overlaps);
+      return reservedMarkers.some(overlaps);
     };
 
     // Issue #82 follow-up (round 3): a card can lose its OWN label to
@@ -4222,8 +4148,7 @@ export class MapRenderer {
 
   /** A5: folder labels, then file labels -- the tail of the pre-A5
    * drawLabels(), unchanged except that `placed` is now shared with (and
-   * arrives already containing boxes from) placeDistrictLabels/selectPins/
-   * drawHubRings rather than a fresh array seeded only with pin boxes. */
+   * arrives already containing boxes from) placeDistrictLabels and hub rings. */
   private placeContentLabels(
     g: SVGGElement,
     placed: Array<[number, number, number, number]>,
@@ -4339,7 +4264,7 @@ export class MapRenderer {
     }
     // A4: hub labels come after folder labels (which predate this PR -- see
     // paint()'s own comment) and before file labels, sharing the same
-    // `placed` list so neither collides with a district name, a pin, or a
+    // `placed` list so neither collides with a district name, a hub ring, or a
     // folder label above it.
     this.placeHubLabels(g, zf0, hubCandidates, placed, desktopLabels, reserveMarkers);
     // B4 scope item 5: neighbourhood labels come after hub labels (see this

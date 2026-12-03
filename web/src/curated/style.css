@@ -1,0 +1,167 @@
+html:has(.curated-directory, .curated-heading),
+body:has(.curated-directory, .curated-heading) {
+  overflow-y: auto;
+  min-height: 100%;
+  height: auto;
+}
+
+body:has(.curated-directory, .curated-heading) {
+  font-size: 16px;
+}
+
+.curated-directory,
+.curated-heading,
+.curated-map {
+  max-width: 76rem;
+  margin-inline: auto;
+  padding-inline: clamp(1rem, 4vw, 2.5rem);
+}
+
+.curated-directory {
+  padding-block: clamp(2rem, 10vw, 7rem);
+}
+
+.curated-heading {
+  padding-block: 1rem;
+}
+
+.curated-wordmark,
+.curated-preview,
+.curated-meta,
+.curated-list p,
+.curated-panel p {
+  color: var(--dim);
+}
+
+.curated-wordmark {
+  font-weight: 700;
+}
+
+.curated-directory h1,
+.curated-heading h1 {
+  font-size: clamp(1.8rem, 6vw, 3rem);
+  line-height: 1.15;
+  font-weight: 700;
+  margin-block: 0.35rem 0.6rem;
+  overflow-wrap: anywhere;
+}
+
+.curated-commit {
+  overflow-wrap: anywhere;
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 0.9375rem;
+}
+
+.curated-heading a,
+.curated-directory a {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.curated-list {
+  margin-top: 1.75rem;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  gap: 0.75rem;
+}
+
+.curated-list li,
+.curated-panel,
+.curated-surface {
+  border: 1px solid var(--rule);
+  border-radius: 0.75rem;
+}
+
+.curated-list li,
+.curated-panel {
+  background: var(--chrome2);
+  padding: 1rem;
+  overflow-wrap: anywhere;
+}
+
+.curated-list a {
+  font-weight: 600;
+}
+
+.curated-map {
+  display: grid;
+  gap: 0.75rem;
+  padding-bottom: 1rem;
+}
+
+.curated-surface {
+  position: relative;
+  height: clamp(17rem, 52svh, 34rem);
+  overflow: hidden;
+  background: var(--canvas);
+}
+
+.curated-controls {
+  position: absolute;
+  bottom: 0.65rem;
+  right: 0.65rem;
+  display: flex;
+  gap: 0.35rem;
+}
+
+.curated-controls button,
+.curated-panel button {
+  padding: 0.4rem 0.65rem;
+  min-height: 2.5rem;
+  border: 1px solid var(--rule);
+  border-radius: 0.45rem;
+  background: var(--chrome);
+}
+
+.curated-controls button[aria-label] {
+  min-width: 2.5rem;
+}
+
+.curated-controls button:hover,
+.curated-panel button:hover {
+  border-color: var(--accent);
+}
+
+.curated-panel h2 {
+  font-size: 1.25rem;
+  font-weight: 700;
+}
+
+.curated-panel h3 {
+  margin-top: 1rem;
+  font-weight: 600;
+}
+
+.curated-crumbs,
+.curated-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-block: 0.45rem;
+}
+
+.curated-panel article button {
+  margin-top: 0.5rem;
+}
+
+.curated-panel .curated-landmarks button {
+  margin: 0;
+  min-height: 44px;
+  text-align: left;
+}
+
+@media (min-width: 680px) {
+  .curated-map {
+    grid-template-columns: minmax(0, 1fr) minmax(13rem, 33%);
+    align-items: stretch;
+  }
+
+  .curated-panel {
+    height: clamp(17rem, 52svh, 34rem);
+    overflow-y: auto;
+  }
+
+  .curated-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

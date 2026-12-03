@@ -2,7 +2,7 @@
 // from the prototype's road()/exitPt()/inRings() (arch20.body.html) as pure
 // geometry + aggregation functions rather than 1:1 vanilla-JS, so
 // MapRenderer only has to turn the result into SVG elements. Pure and
-// deterministic: no DOM here (matches map/pins.ts, map/graph.ts), so the
+// deterministic: no DOM here (like map/graph.ts), so the
 // selection/aggregation half can be exercised from a plain Node script the
 // same way check-district-colours.ts exercises colour.ts.
 import type { District, MapDocument } from "@/types";
