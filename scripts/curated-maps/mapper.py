@@ -215,6 +215,89 @@ def receive_bundle(read):
     return validate_bundle(parts)
 
 
+def split_document(doc):
+    data = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode()
+    require(len(data) <= MAX_SCRATCH, "map document exceeds total export limit")
+    return [data[pos:pos + PART_BYTES] for pos in range(0, len(data), PART_BYTES)]
+
+
+def index_value(value):
+    # Global indices and encoded geometry must be precise JS integers.
+    return type(value) is int and 0 <= value < 2**53
+
+
+def contours(value):
+    return type(value) is list and all(
+        type(ring) is list and len(ring) >= 6 and len(ring) % 2 == 0
+        and all(type(coordinate) is int and abs(coordinate) < 2**53 for coordinate in ring)
+        for ring in value
+    )
+
+
+def validate_district(doc, component, file_ids, file_count, global_rows):
+    """Check the Rust DistrictSymbols wire shape and renderer references."""
+    require(type(doc) is dict and index_value(doc.get("district"))
+            and doc["district"] == component - 1 and type(doc.get("files")) is list
+            and all(index_value(i) for i in doc["files"]) and doc["files"] == file_ids,
+            "symbols do not match map districts")
+    files = set(file_ids)
+    indices, symbols = doc.get("symbol_indices"), doc.get("symbols")
+    require(type(indices) is list and type(symbols) is list and len(indices) == len(symbols)
+            and all(index_value(i) for i in indices) and len(set(indices)) == len(indices),
+            "invalid district symbol indices")
+    rows = dict(zip(indices, symbols))
+    for i, row in rows.items():
+        require(type(row) is list and len(row) in (7, 8)
+                and all(index_value(row[j]) for j in (0, 2, 3, 4, 6))
+                and row[0] < file_count and type(row[1]) is str and row[2] <= 6
+                and row[3] <= row[4] and (row[5] == -1 and type(row[5]) is int or index_value(row[5]))
+                and row[5] != i and (len(row) == 7 or type(row[7]) is bool),
+                "invalid district symbol row")
+        # A remote endpoint may omit its parent in this document. The
+        # owning district includes all symbols for its local files.
+        require(global_rows.setdefault(i, row) == row, "inconsistent global symbol row")
+    edges, kinds = doc.get("edges"), doc.get("kinds", ["unknown"])
+    require(type(edges) is list and type(kinds) is list and kinds
+            and all(type(kind) is str for kind in kinds), "invalid district symbol edges")
+    remote = set()
+    for edge in edges:
+        require(type(edge) is list and len(edge) in (3, 4) and all(index_value(i) for i in edge)
+                and edge[0] in rows and edge[1] in rows and edge[2] > 0
+                and (len(edge) == 3 or edge[3] < len(kinds))
+                and (rows[edge[0]][0] in files or rows[edge[1]][0] in files),
+                "invalid district symbol edge")
+        remote.update(edge[:2])
+    require(all(row[0] in files or i in remote for i, row in rows.items()),
+            "district includes unrelated remote symbols")
+    local = {i for i, row in rows.items() if row[0] in files}
+    parents = {}
+    for i in local:
+        parent = rows[i][5]
+        if parent in rows and rows[parent][0] == rows[i][0]:
+            parents[i] = parent
+    checked = set()
+    for i in parents:
+        chain = set()
+        while i in parents and i not in checked:
+            require(i not in chain, "cyclic district symbol parents")
+            chain.add(i)
+            i = parents[i]
+        checked.update(chain)
+    rings = doc.get("symbol_rings")
+    require(rings is None or (type(rings) is list and len(rings) == len(indices)
+                             and all(ring is None or contours(ring) for ring in rings)),
+            "invalid district symbol contours")
+    counts = doc.get("module_code_lines")
+    require(type(counts) is dict and counts.keys() <= {str(i) for i in files}
+            and all(index_value(value) for value in counts.values()), "invalid district module lines")
+    for key, allowed in (("module_rings", files), ("header_rings", rows)):
+        rings = doc.get(key)
+        require(rings is None or (type(rings) is dict and rings.keys() <= {str(i) for i in allowed}
+                                 and all(contours(value) for value in rings.values())),
+                "invalid district module or header contours")
+    return local
+
+
 def validate_bundle(parts, *, legacy=False):
     """Validate one JSON component at a time and retain its bounded parts."""
     require(0 in parts and len(parts) <= MAX_FILES + 1, "invalid map component count")
@@ -241,11 +324,22 @@ def validate_bundle(parts, *, legacy=False):
             "mapped files do not match map districts")
     require((legacy and parts.keys() == {0}) or parts.keys() == {0, *district_files},
             "missing or unexpected district symbols")
+    global_rows = {}
+    owned = set()
     for component, shards in parts.items():
         if component:
-            symbol_doc = json.loads(b"".join(shards))
-            require(type(symbol_doc) is dict and type(symbol_doc.get("district")) is int
-                    and symbol_doc["district"] == component - 1
-                    and symbol_doc.get("files") == district_files[component],
-                    "symbols do not match map districts")
+            owned.update(validate_district(json.loads(b"".join(shards)), component,
+                                           district_files[component], len(files), global_rows))
+    require(owned == global_rows.keys()
+            and (not owned or owned == set(range(len(owned))))
+            and all(row[5] == -1 or row[5] in owned for row in global_rows.values()),
+            "global symbols do not match their owning districts")
+    if district_files and len(parts) > 1 and (doc.get("S") or doc.get("U")):
+        # The first chunked snapshots duplicated symbols in the overview.
+        # Derive the new representation without replacing the stored pin.
+        doc.update(S={}, U={})
+        overview = split_document(doc)
+        require(total - sum(map(len, parts[0])) + sum(map(len, overview)) <= MAX_SCRATCH,
+                "normalized map export exceeds total byte limit")
+        return {**parts, 0: overview}
     return parts

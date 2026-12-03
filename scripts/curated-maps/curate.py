@@ -26,7 +26,7 @@ import urllib.request
 
 from mapper import (
     EXTENSIONS, MAX_FILES, MAX_PAGE, MAX_SCRATCH, MIB, PART_BYTES, Refused,
-    approved_sources, map_offline, require, sha, source_files, stage_blobs, validate_bundle,
+    approved_sources, map_offline, require, sha, source_files, split_document, stage_blobs, validate_bundle,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -88,26 +88,28 @@ def network_deadline(_signum, _frame):
     raise TimeoutError("GitHub response timed out")
 
 
-def fetch(url, limit):
-    # Anonymous HTTPS only. Ignore proxy/auth settings and redirects, including
-    # GitHub redirects after a repository transfer or rename.
+def api(path, *, token=None):
+    # Only this API origin can receive a token. Ignore proxy settings and
+    # refuse redirects, including redirects after a repo transfer or rename.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    request = urllib.request.Request(url, headers={"User-Agent": "tolmap-curator"})
+    request = urllib.request.Request("https://api.github.com/repos/" + path,
+                                     headers={"User-Agent": "tolmap-curator"})
+    if token is not None:
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
+    limit = 4 * MIB
     signal.signal(signal.SIGALRM, network_deadline)
     signal.alarm(20)
     try:
         with opener.open(request, timeout=8) as response:
             data = response.read(limit + 1)
         require(len(data) <= limit, "GitHub response exceeds its size limit")
-        return data
-    except OSError as error:
-        raise Refused(f"GitHub eligibility/acquisition unavailable: {error}") from error
+        return json.loads(data)
+    except urllib.error.HTTPError as error:
+        raise Refused(f"GitHub eligibility unavailable (HTTP {error.code})") from None
+    except OSError:
+        raise Refused("GitHub eligibility request failed") from None
     finally:
         signal.alarm(0)
-
-
-def api(path):
-    return json.loads(fetch("https://api.github.com/repos/" + path, 4 * MIB))
 
 
 def commit_metadata(slug, commit):
@@ -188,21 +190,16 @@ def load_published_map(map_path, symbol_files):
                 and str(symbol_doc["district"]) == district and district not in symbols,
                 "symbols do not match map districts")
         symbols[district] = symbol_doc
-    return {"map": map_doc, "symbols": symbols}
-
-
-def split_document(doc):
-    data = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode()
-    require(len(data) <= MAX_SCRATCH, "map document exceeds total export limit")
-    return [data[pos:pos + PART_BYTES] for pos in range(0, len(data), PART_BYTES)]
+    entry = {"map": map_doc, "symbols": symbols}
+    entry_bundle(entry)
+    return entry
 
 
 def entry_bundle(entry):
     if "bundle" in entry:
         return entry["bundle"]
     # Earlier snapshots and pinned fixtures use the monolithic JSON form.
-    overview = {**entry["map"], "S": {}, "U": {}} if entry["symbols"] else entry["map"]
-    return validate_bundle({0: split_document(overview), **{
+    return validate_bundle({0: split_document(entry["map"]), **{
         int(district) + 1: split_document(doc) for district, doc in entry["symbols"].items()
     }}, legacy=True)
 
@@ -346,19 +343,58 @@ def page(title, body, preview=False):
 """
 
 
-def render_map_page(entry, bundle, preview=False):
+def static_chunk_key(entry, bundle):
+    commit = sha(entry["commit"])
+    # Same-pin pages rendered before overview normalization may still be
+    # open. A new URL prevents them from mixing old and new overview parts.
+    return f"{commit}-v2" if len(bundle) > 1 else commit
+
+
+def omission_summary(doc, staged_sources):
+    def files(count, category):
+        return f"{count:,} {category} file{'s' if count != 1 else ''}"
+
+    tests = doc.get("excluded_tests")
+    if staged_sources is None:
+        if type(tests) is int and tests > 0:
+            return f"This map leaves out {files(tests, 'test')}. Other omission counts are unavailable."
+        return "File omission counts are unavailable for this map."
+
+    coverage = doc["coverage"]
+    collapsed = coverage.get("generated_collapsed", 0)
+    excluded = coverage.get("generated_excluded", 0)
+    require(all(type(count) is int and count >= 0 for count in (staged_sources, tests, collapsed, excluded)),
+            "invalid map omission counts")
+    other = staged_sources - len(doc["F"]) - tests - collapsed - excluded
+    require(other >= 0, "map omission counts exceed staged source files")
+    categories = [files(count, category) for count, category in (
+        (tests, "test"), (collapsed + excluded, "generated"), (other, "other source"),
+    ) if count]
+    if not categories:
+        return "This map includes all staged source files."
+    return "This map leaves out " + (" and ".join(categories) if len(categories) < 3
+                                     else ", ".join(categories[:-1]) + ", and " + categories[-1]) + "."
+
+
+def staged_source_count(wanted):
+    return sum(Path(path).suffix in EXTENSIONS for path in wanted)
+
+
+def render_map_page(entry, bundle, overview, preview=False):
     slug = str(slug_path(entry["slug"]))
     commit, commit_date = sha(entry["commit"]), dt.date.fromisoformat(entry["date"])
     metadata = f'<p class="curated-meta">Generated by Tolmap · <time datetime="{commit_date}">{commit_date}</time></p>'
+    omissions = html.escape(omission_summary(overview, entry.get("staged_source_count")))
     data = json.dumps({
-        "root": f"/{slug}/chunks/{commit}/",
+        "root": f"/{slug}/chunks/{static_chunk_key(entry, bundle)}/",
         "mapParts": len(bundle[0]),
         "hierarchical": len(bundle) > 1,
     }, separators=(",", ":"))
     label = '<p class="curated-preview">Local fixture preview</p>' if preview else ""
     doc = page(f"{slug} · Tolmap",
                f'<header class="curated-heading"><a href="/">All maps</a>{label}<h1>{slug}</h1>'
-               f'{metadata}<a class="curated-commit" href="https://github.com/{slug}/commit/{commit}">{commit}</a></header>'
+               f'{metadata}<p class="curated-meta curated-omissions">{omissions}</p>'
+               f'<a class="curated-commit" href="https://github.com/{slug}/commit/{commit}">{commit}</a></header>'
                '<main id="curated-map" class="curated-map"></main>'
                f'<script type="application/json" id="curated-data">{data}</script>'
                '<script type="module" src="/assets/curated.js"></script>', preview).encode("utf-8")
@@ -391,17 +427,18 @@ def write_site(path, assets, snapshots, preview=False):
             slug = str(slug_path(entry["slug"]))
             commit_date = dt.date.fromisoformat(entry["date"])
             bundle = entry_bundle(entry)
-            file_count = len(json.loads(b"".join(bundle[0]))["F"])
+            overview = json.loads(b"".join(bundle[0]))
+            file_count = len(overview["F"])
             listing.append(
                 f'<li><a href="/{slug}">{slug}</a>'
                 f'<p>{file_count} mapped files · <time datetime="{commit_date}">{commit_date}</time></p></li>'
             )
             directory = output / slug
             directory.mkdir(parents=True)
-            (directory / "index.html").write_bytes(render_map_page(entry, bundle, preview))
+            (directory / "index.html").write_bytes(render_map_page(entry, bundle, overview, preview))
             components = directory / "chunks"
             components.mkdir()
-            save_chunks(components / entry["commit"], bundle)
+            save_chunks(components / static_chunk_key(entry, bundle), bundle)
         label = '<p class="curated-preview">Local fixture preview</p>' if preview else ""
         content = '<ul class="curated-list">' + "".join(listing) + "</ul>" if listing else "<p>No maps available.</p>"
         (output / "index.html").write_text(
@@ -584,6 +621,7 @@ def reserve_job(workspace, repository_id):
 def refresh(workspace, slug, binary, libraries):
     approval, head, snapshot = refresh_state(workspace, slug)
     if snapshot is not None and snapshot["commit"] == head.commit:
+        entry_bundle(load_chunks(workspace, snapshot))
         print(f"{slug} is already mapped at {head.commit}")
         return
     binary, libraries = binary.resolve(strict=True), libraries.resolve(strict=True)
@@ -595,7 +633,8 @@ def refresh(workspace, slug, binary, libraries):
         try:
             acquire_sources(scratch, slug, head.files, source)
             bundle = map_offline(binary, libraries, source, approval["languages"])
-            mapped = json.loads(b"".join(bundle[0]))["F"]
+            overview = json.loads(b"".join(bundle[0]))
+            mapped = overview["F"]
             require(all(path in head.files and Path(path).suffix in EXTENSIONS for path in mapped),
                     "map contains paths outside the approved sources")
         finally:
@@ -605,8 +644,9 @@ def refresh(workspace, slug, binary, libraries):
     candidate = {
         "slug": slug, "repository_id": approval["id"], "languages": approval["languages"],
         "commit": head.commit, "tree": head.tree, "date": head.date,
+        "staged_source_count": staged_source_count(head.files),
     }
-    render_map_page(candidate, bundle)
+    render_map_page(candidate, bundle, overview)
     save_snapshot(workspace, candidate, bundle)
     print(f"{slug} mapped at {head.commit}")
 
@@ -626,14 +666,14 @@ def stage(workspace, assets, allowlist):
                 repository_id = snapshot_repository_id(snapshot, slug)
                 require(approval, "no current approval")
                 head = eligible(slug, approval)
-                entry = load_chunks(workspace, verified_snapshot(snapshot, approval, head))
-                bundle = entry_bundle(entry)
+                verified_snapshot(snapshot, approval, head)
             except (OSError, KeyError, TypeError, ValueError) as error:
                 withdraw(workspace, slug, repository_id)
                 withdrawn = True
                 print(f"{slug} withdrawn locally: {error}", file=sys.stderr)
                 continue
-            yield {**entry, "bundle": bundle}
+            entry = load_chunks(workspace, snapshot)
+            yield {**entry, "bundle": entry_bundle(entry)}
 
     write_site(workspace / "site", assets, snapshots())
     return 2 if withdrawn else 0

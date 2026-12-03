@@ -11,6 +11,15 @@ const browser = await chromium.launch();
 const path = `/${slug}/`;
 console.log(JSON.stringify({ slug, chromium: browser.version(), origin: "runner loopback" }));
 
+function expectedOmissions({ tests, generated, other }) {
+  const counts = [[tests, "test"], [generated, "generated"], [other, "other source"]];
+  const categories = counts.filter(([count]) => count > 0).map(([count, category]) =>
+    `${count.toLocaleString("en-US")} ${category} file${count === 1 ? "" : "s"}`);
+  if (!categories.length) return "This map includes all staged source files.";
+  const list = new Intl.ListFormat("en-US", { type: "conjunction" }).format(categories);
+  return `This map leaves out ${list}.`;
+}
+
 async function svgHit(page, selector, keys = null) {
   const hit = await page.waitForFunction(({ selector, keys }) => {
     for (const target of document.querySelectorAll(selector)) {
@@ -70,6 +79,12 @@ try {
         return { response_end_ms: Math.round(nav.responseEnd), dcl_ms: Math.round(nav.domContentLoadedEventEnd) };
       });
       console.log(JSON.stringify({ slug, width, ready_ms: ready, ...navigation }));
+      phase = "read the omission summary";
+      const summary = page.locator(".curated-omissions");
+      assert(await summary.isVisible());
+      const omissionText = await summary.innerText();
+      assert.equal(omissionText, expectedOmissions(navigationData.omissions));
+      console.log(JSON.stringify({ slug, width, omission_text: omissionText }));
 
       phase = "select a district on the map";
       const { landmarks: landmarkRoutes, mapped_files: mappedFiles, overview_parts: overviewParts } = navigationData;
@@ -86,11 +101,13 @@ try {
       await svg.scrollIntoViewIfNeeded();
       const district = await svgHit(page, "svg.map-svg text[data-k^='d:']",
         landmarkRoutes.map((route) => route.district));
+      const districtName = await svg.locator(`text[data-k="${district.key}"]`).textContent();
+      assert(districtName?.trim());
       const interactionStart = performance.now();
       if (phone) await page.touchscreen.tap(district.x, district.y);
       else await page.mouse.click(district.x, district.y);
       const districtCard = page.getByRole("article", { name: "District details" });
-      await districtCard.waitFor();
+      await districtCard.getByRole("heading", { name: districtName, exact: true }).waitFor();
 
       phase = "select a named landmark from district details";
       const { file } = landmarkRoutes.find((route) => route.district === district.key);
@@ -103,7 +120,7 @@ try {
       await page.getByRole("article", { name: "File details" })
         .getByRole("heading", { name: file, exact: true }).waitFor();
       console.log(JSON.stringify({
-        slug, width, named_file: file, route: "Map district, district landmark list", actions: 2, [phone ? "taps" : "clicks"]: 2,
+        slug, width, named_district: districtName, named_file: file, route: "Map district, district landmark list", actions: 2, [phone ? "taps" : "clicks"]: 2,
         landmark_to_details_ms: Math.round(performance.now() - namedStart),
         interaction_ms: Math.round(performance.now() - interactionStart),
       }));

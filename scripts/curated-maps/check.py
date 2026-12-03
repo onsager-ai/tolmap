@@ -2,6 +2,8 @@
 
 import argparse
 import hashlib
+import io
+import json
 from pathlib import Path
 import shutil
 import tempfile
@@ -45,6 +47,17 @@ def check_input():
 
 
 def check_eligibility():
+    with patch.object(curate.urllib.request, "build_opener") as build_opener:
+        opener = build_opener.return_value
+        opener.open.side_effect = [io.BytesIO(b"{}"), io.BytesIO(b"{}")]
+        curate.api("test/map", token="fixture-token")
+        curate.api("test/map")
+        authenticated, anonymous = (call.args[0] for call in opener.open.call_args_list)
+        assert authenticated.full_url == anonymous.full_url == "https://api.github.com/repos/test/map"
+        assert authenticated.unredirected_hdrs == {"Authorization": "Bearer fixture-token"}
+        assert not anonymous.has_header("Authorization")
+        proxy, redirect = build_opener.call_args.args
+        assert proxy.proxies == {} and isinstance(redirect, curate.NoRedirect)
     slug = "test/map"
     approval = {"id": 7, "languages": ["py"]}
     commit, tree_id = "a" * 40, "b" * 40
@@ -70,6 +83,12 @@ def check_eligibility():
 def check_site(root, assets):
     fixtures = tuple(curate.fixture_snapshots())
     fixture = fixtures[0]
+    fixture_map = root / "fixture-map.json"
+    curate.write_json(fixture_map, fixture["map"])
+    malformed = iter((district + ".json", json.dumps(
+        {key: value for key, value in doc.items() if key != "symbol_indices"}
+    ).encode()) for district, doc in fixture["symbols"].items())
+    refuses(lambda: curate.load_published_map(fixture_map, malformed))
     preview = root / "preview"
     curate.write_site(preview, assets, fixtures, preview=True)
     rendered = (preview / "onsager-ai/tolmap/index.html").read_text()

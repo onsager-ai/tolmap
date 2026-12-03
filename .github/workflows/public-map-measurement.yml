@@ -24,8 +24,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Record integrated input
-        run: git rev-parse HEAD
+      - name: Identify the baseline and final product sources
+        run: |
+          baseline=8dc2ae94666922f503e61f11d28c0b78a2a5855a
+          git fetch --no-tags --depth=1 origin "$baseline"
+          printf 'Baseline mapper and viewer sources %s\n' "$baseline"
+          printf 'Final source and CI checkout %s\n' "$(git rev-parse HEAD)"
+          git diff --exit-code "$baseline" HEAD -- \
+            src native Cargo.toml Cargo.lock build.rs scripts/install-leiden.sh web \
+            ':(exclude)web/curated/check-browser.mjs'
+
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
@@ -64,5 +72,9 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm exec vite build --config curated/vite.config.ts --outDir "$RUNNER_TEMP/curated-assets"
           pnpm exec playwright install --with-deps --only-shell chromium
+      - name: Confirm pinned public repository identities and opt-out status
+        env:
+          MEASUREMENT_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: exec /usr/bin/python3 -I -B .github/measurement/measure.py --eligibility "$RUNNER_TEMP"
       - name: Measure Magpie, then T3 Code, then Orca if both pass
         run: bash .github/measurement/run.sh

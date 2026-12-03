@@ -1,6 +1,7 @@
 """Measure the reviewed mapper without modifying its production inputs or output rules."""
 
 from collections import Counter
+from functools import partial
 import hashlib
 import gzip
 import json
@@ -27,7 +28,7 @@ import mapper
 CASES = {
     "magpie": ("yetone/magpie", 1383809012, "7c6d09f5c39baec0f49bf0eb518afc6824315456", 12_000, 96),
     "t3code": ("pingdotgg/t3code", 1153130349, "4b8199987cb63f82912b8f3dbe9de6a96cdb057b", 36_000, 300),
-    "orca": ("stablyai/orca", 1183888342, "5c10df158dcaec633db63dac91eca93439369bca", 30_000, 250),
+    "orca": ("stablyai/orca", 1183888342, "5c10df158dcaec633db63dac91eca93439369bca", 40_000, 250),
 }
 GIT_ENV = {
     "PATH": "/usr/bin:/bin",
@@ -59,32 +60,47 @@ def git(repo, *args):
     ]
 
 
-def check_eligibility(slug, repo_id, commit):
-    metadata = curate.api(slug)
+def check_eligibility(slug, repo_id, commit, api):
+    metadata = api(slug)
     mapper.require(
         metadata["id"] == repo_id and metadata["full_name"].lower() == slug
         and metadata["private"] is False and metadata["visibility"] == "public",
         "public repository identity changed",
     )
     branch = metadata["default_branch"]
-    head = curate.api(f"{slug}/git/ref/heads/{quote(branch, safe='')}")
+    head = api(f"{slug}/git/ref/heads/{quote(branch, safe='')}")
     mapper.require(head["ref"] == f"refs/heads/{branch}" and head["object"]["type"] == "commit",
                    "default branch could not be verified")
 
     def details(revision):
-        entry = curate.api(f"{slug}/git/commits/{mapper.sha(revision)}")
+        entry = api(f"{slug}/git/commits/{mapper.sha(revision)}")
         mapper.require(entry["sha"] == revision, "commit identity changed")
         return mapper.sha(entry["tree"]["sha"]), curate.date(entry["committer"]["date"])
 
     pinned_tree, date = details(commit)
     default_tree, _ = details(head["object"]["sha"]) if head["object"]["sha"] != commit else (pinned_tree, date)
     for tree_id in sorted({default_tree, pinned_tree}):
-        tree = curate.api(f"{slug}/git/trees/{tree_id}")
+        tree = api(f"{slug}/git/trees/{tree_id}")
         mapper.require(tree["sha"] == tree_id and tree["truncated"] is False,
                        "root opt-out gate unavailable")
         mapper.require(not any(entry["path"] == mapper.MARKER for entry in tree["tree"]),
                        "repository has opted out")
     return pinned_tree, date
+
+
+def preflight(runner):
+    # The workflow exposes its token only to this Python invocation. This
+    # phase runs no subprocesses and hands off only verified pin metadata.
+    token = os.environ.pop("MEASUREMENT_API_TOKEN", "")
+    mapper.require(bool(token), "measurement eligibility token is missing")
+    api = partial(curate.api, token=token)
+    pins = {}
+    for name, (slug, repo_id, commit, _, _) in CASES.items():
+        tree, date = check_eligibility(slug, repo_id, commit, api)
+        pins[name] = {"commit": commit, "tree": tree, "date": date}
+        report(eligible=slug, commit=commit, tree=tree, date=date)
+    curate.write_json(runner / "measurement-pins.json", pins)
+    return 0
 
 
 def tree_rows(repo, tree):
@@ -192,9 +208,8 @@ def report_exclusions(files, wanted):
     report(source_candidates=len(source), staged_source=len(staged),
            excluded_source=len(excluded))
     copies = sum(count for (prefix, _), count in joint["source"].items() if prefix == ".repos")
-    mapper.require((len(source), len(staged), len(excluded), copies) == (28_557, 8_137, 20_420, 20_404)
-                   and sum(joint["source"].values()) == len(excluded),
-                   "T3 Code source exclusion totals differ from the pinned baseline")
+    mapper.require(sum(joint["source"].values()) == len(excluded), "staging exclusions do not reconcile")
+    return len(source), len(staged), len(excluded), copies
 
 
 def stage(repo, source, wanted):
@@ -324,6 +339,7 @@ def verify_coverage(name, source, wanted, doc, diagnostics):
                        "Magpie staged accounting differs from the pinned inventory")
     report(staged_to_map=dict(sorted(counts.items())), represented_zero_code_lines=doc["C"].count(0),
            represented_blank_files=len(code_free), exact_partition_of_staged_paths=True)
+    return counts
 
 
 def report_bundle(bundle):
@@ -353,12 +369,16 @@ STARTED = time.monotonic()
 
 
 def main():
+    if sys.argv[1] == "--eligibility":
+        return preflight(Path(sys.argv[2]))
     name, work, runner = sys.argv[1:]
     work, runner = Path(work), Path(runner)
     slug, repo_id, commit, max_files, max_mib = CASES[name]
     report(repo=slug, commit=commit, input_max_files=max_files, input_max_mib=max_mib)
-    phase(work, "public identity and opt-out")
-    tree, date = check_eligibility(slug, repo_id, commit)
+    phase(work, "use verified public pin")
+    pin = curate.read_json(runner / "measurement-pins.json", mapper.MIB)[name]
+    mapper.require(pin["commit"] == commit, "eligibility and measurement pins differ")
+    tree, date = mapper.sha(pin["tree"]), pin["date"]
 
     phase(work, "anonymous pinned Git acquisition")
     repo = work / "objects.git"
@@ -375,8 +395,10 @@ def main():
     languages = sorted(set(mapper.EXTENSIONS.values()))
     wanted = mapper.approved_sources(files, languages)
     report(eligible_before_path_filters=coverage(files), staged_candidate=coverage(wanted))
+    source_totals = report_exclusions(files, wanted)
     if name == "t3code":
-        report_exclusions(files, wanted)
+        mapper.require(source_totals == (28_557, 8_137, 20_420, 20_404),
+                       "T3 Code source exclusion totals differ from the pinned baseline")
         route = "apps/marketing/src/pages/.well-known/security.txt.ts"
         mapper.require(route in wanted, "pinned .well-known source was omitted during staging")
     languages = sorted({entry[2] for entry in wanted.values()})
@@ -401,11 +423,12 @@ def main():
            districts=len(doc["districts"]), map_lang=doc["lang"], excluded_tests=doc.get("excluded_tests"),
            extracted_by_language=(doc.get("coverage") or {}).get("by_language"),
            landmarks=len(doc["L"]), modularity=doc["q"])
-    verify_coverage(name, source, wanted, doc, diagnostics)
+    omissions = verify_coverage(name, source, wanted, doc, diagnostics)
     report_bundle(bundle)
     phase(work, "private static preview generation")
-    curate.write_site(work / "site", runner / "curated-assets",
-                      [{"slug": slug, "commit": commit, "date": date, "bundle": bundle}], preview=True)
+    entry = {"slug": slug, "commit": commit, "date": date, "bundle": bundle,
+             "staged_source_count": curate.staged_source_count(wanted)}
+    curate.write_site(work / "site", runner / "curated-assets", [entry], preview=True)
     site = work / "site"
     report(static_html=sizes([site / slug / "index.html"]),
            static_assets=sizes(sorted((site / "assets").iterdir())),
@@ -423,6 +446,13 @@ def main():
         "regular": regular,
         "overview_parts": len(bundle[0]),
         "mapped_files": len(mapped),
+        "omissions": {
+            "tests": omissions["tests"],
+            "generated": omissions["generated_collapsed"] + omissions["generated_excluded"],
+            "other": sum(value for reason, value in omissions.items()
+                         if reason.startswith("directory:") or reason in
+                         {"typescript_declarations", "python_parse_errors"}),
+        },
     }))
     (work / "slug").write_text(slug + "\n")
     phase(work, "static preview built")

@@ -95,8 +95,13 @@ try {
       reducedMotion: "reduce",
     });
     const errors = [];
+    const districtRequests = [];
     page.on("pageerror", (error) => errors.push(error.message));
     page.on("request", (request) => {
+      const pathname = new URL(request.url()).pathname;
+      if (pathname.includes("/chunks/") && /\/d\d+(?:\.json|-\d+\.part)$/.test(pathname)) {
+        districtRequests.push(pathname);
+      }
       if (!request.url().startsWith(base + "/") || request.method() !== "GET") {
         errors.push(`Unexpected request ${request.method()} ${request.url()}`);
       }
@@ -114,6 +119,9 @@ try {
       await open(path);
       await page.getByRole("heading", { name: "Landmarks" }).waitFor();
       await page.locator("svg.map-svg text[data-k^='d:']").first().waitFor();
+      assert.equal(await page.locator(".curated-omissions").innerText(),
+        "File omission counts are unavailable for this map.");
+      assert.deepEqual(districtRequests, []);
       await page.evaluate(() => document.fonts.ready);
       await fit();
       assert.equal(await page.locator("svg.map-svg [data-k^='hs:'], svg.map-svg [data-k^='s:']").count(), 0);
@@ -137,6 +145,7 @@ try {
       // In the pinned bin & partition district, schema.rs neighbors the
       // parcels.rs symbol solve. Check both paths at the same zoom and use
       // the district's landmark button to select schema.rs again.
+      districtRequests.length = 0;
       await open(path);
       await page.getByRole("button", { name: "bin & partition", exact: true }).click();
       await districtDetails.getByRole("button", { name: "Zoom to district" }).click();
@@ -150,6 +159,8 @@ try {
       const symbolDetails = page.getByRole("article", { name: "Symbol details" });
       await symbolDetails.getByRole("heading", { name: "solve", exact: true }).waitFor({ state: "attached" });
       await symbolDetails.getByText("src/parcels.rs", { exact: false }).waitFor({ state: "attached" });
+      assert(districtRequests.some((pathname) => /\/[a-f0-9]{40}-v2\/d0\.json$/.test(pathname)));
+      assert(districtRequests.some((pathname) => /\/[a-f0-9]{40}-v2\/d0-0\.part$/.test(pathname)));
       await page.screenshot({ path: `${output}/tolmap-${width}-parcels-solve.png` });
       await tap(await hit(page, width, schemaFootprint));
       await schemaHeading.waitFor({ state: "attached" });

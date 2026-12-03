@@ -130,9 +130,38 @@ def check_refresh(root, binary, libraries):
         page = workspace / "site" / SLUG / "index.html"
         original_page = page.read_bytes()
         assert snapshot["commit"].encode() in original_page and b"curated-data" in original_page
-        site_parts = page.parent / "chunks" / snapshot["commit"]
+        assert b"This map leaves out 1 test file." in original_page
+        site_parts = page.parent / "chunks" / curate.static_chunk_key(snapshot, bundle)
         assert all((site_parts / part).read_bytes() == data for part, data in active_parts.items())
         assert refresh() == 0 and len(remote.requests) == 1  # Same pin costs no job.
+
+        # The first chunked snapshots stored legacy overview symbols.
+        # Same-pin refresh and stage derive a clean overview without
+        # remapping or touching the committed snapshot's district data.
+        active = chunk_root / snapshot["commit"]
+        old_overview = {**doc, "S": {"0": [["old", 1, 1, 1]]}, "U": {"0": [[0, 1]]}}
+        (active / "map-0.part").write_bytes(curate.split_document(old_overview)[0])
+        old_snapshot = {key: value for key, value in snapshot.items() if key != "staged_source_count"}
+        curate.write_json(cache, old_snapshot)
+        assert refresh() == 0 and len(remote.requests) == 1
+        assert stage() == 0
+        assert b"Other omission counts are unavailable." in page.read_bytes()
+        assert not (page.parent / "chunks" / snapshot["commit"]).exists()
+        staged = json.loads((site_parts / "map-0.part").read_bytes())
+        assert staged["S"] == staged["U"] == {}
+        assert all((site_parts / part).read_bytes() == data for part, data in active_parts.items()
+                   if part.startswith("d"))
+        assert json.loads((active / "map-0.part").read_bytes()) == old_overview
+
+        district_part = next(part for part in active_parts if part.startswith("d"))
+        (active / district_part).write_bytes(b"{}")
+        refuses(refresh)
+        refuses(stage)
+        assert cache.exists() and not page.exists() and len(remote.requests) == 1
+        for part, data in active_parts.items():
+            (active / part).write_bytes(data)
+        cache.write_bytes(first)
+        assert stage() == 0 and page.read_bytes() == original_page
 
         remote.blobs["unit0.py"] += b"\nextra = 1\n"
         remote.commit()

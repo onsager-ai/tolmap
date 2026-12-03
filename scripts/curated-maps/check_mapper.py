@@ -9,6 +9,7 @@ import struct
 import subprocess
 import tempfile
 
+import curate
 import mapper
 
 
@@ -147,14 +148,16 @@ def check_transfer():
     def frame(component, data):
         return struct.pack(">II", component, len(data)) + data
 
-    map_doc = {"F": ["code.ts"], "N": [[0] * 11], "districts": {"0": {}},
-               "padding": "x" * (mapper.PART_BYTES + 1)}
-    district = {"district": 0, "files": [0], "padding": "x" * mapper.MAX_PAGE}
+    fixture = next(curate.fixture_snapshots())
+    parts = curate.entry_bundle(fixture)
+    map_doc = {**json.loads(b"".join(parts[0])), "padding": "x" * (mapper.PART_BYTES + 1)}
+    district = json.loads(b"".join(parts[1]))
     frames = []
-    for component, doc in enumerate((map_doc, district)):
-        data = json.dumps(doc).encode()
-        frames.extend(frame(component, data[i:i + mapper.PART_BYTES])
-                      for i in range(0, len(data), mapper.PART_BYTES))
+    for component, payload in {
+        **parts, 0: mapper.split_document(map_doc),
+        1: mapper.split_document({**district, "padding": "x" * mapper.MAX_PAGE}),
+    }.items():
+        frames.extend(frame(component, part) for part in payload)
     wire = mapper.MAGIC + b"".join(frames) + end
     received = mapper.receive_bundle(io.BytesIO(wire).read)
     assert len(received[0]) == 2 and len(received[1]) == 21
@@ -171,6 +174,16 @@ def check_transfer():
         except (mapper.Refused, json.JSONDecodeError):
             continue
         raise AssertionError("invalid chunk stream was accepted")
+    for malformed in (
+        {key: value for key, value in district.items() if key != "symbols"},
+        {**district, "symbol_indices": []},
+        {**district, "symbol_indices": [0] * len(district["symbols"])},
+        {**district, "symbols": [[len(map_doc["F"]), "bad", 1, 1, 1, -1, 1, False], *district["symbols"][1:]]},
+        {**district, "edges": [[2**32, 0, 1, 0]]},
+        {**district, "symbol_rings": []},
+        {**district, "header_rings": {"999999": [[0, 0, 1, 0, -1, 1]]}},
+    ):
+        refuses(lambda: mapper.validate_bundle({**parts, 1: mapper.split_document(malformed)}))
     over = frame(0, b"x" * mapper.PART_BYTES) * (mapper.MAX_SCRATCH // mapper.PART_BYTES + 1)
     refuses(lambda: mapper.receive_bundle(io.BytesIO(mapper.MAGIC + over + end).read))
 
