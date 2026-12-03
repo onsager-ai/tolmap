@@ -3708,7 +3708,6 @@ export class MapRenderer {
       depth: number;
       kind: number;
       rings: WorldContours;
-      bounds: ReturnType<typeof ringBounds>;
       area: number;
       centroid: [number, number];
       expanded: boolean;
@@ -3798,8 +3797,7 @@ export class MapRenderer {
         const row = decoded.raw.symbols[local];
         const kind = rowKind(row);
         const exterior = rings[0];
-        const bounds = ringBounds(exterior);
-        const [bx0, by0, bx1, by1] = bounds;
+        const [bx0, by0, bx1, by1] = ringBounds(exterior);
         const sx0 = this.X(bx0), sx1 = this.X(bx1), sy0 = this.Y(by0), sy1 = this.Y(by1);
         const widthPx = Math.abs(sx1 - sx0);
         const heightPx = Math.abs(sy1 - sy0);
@@ -3825,7 +3823,6 @@ export class MapRenderer {
           depth,
           kind,
           rings,
-          bounds,
           area: widthPx * heightPx,
           centroid,
           expanded,

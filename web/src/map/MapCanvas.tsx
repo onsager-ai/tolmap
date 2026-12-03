@@ -305,7 +305,7 @@ export function MapCanvas({
         ref={svgRef}
         className="map-svg"
         role="img"
-        aria-label="Pannable, zoomable map of a source repository with computed districts, landmark pins and import routes"
+        aria-label="Pannable, zoomable map of a source repository with computed districts and import routes"
       />
     </div>
   );
