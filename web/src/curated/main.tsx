@@ -64,7 +64,7 @@ function CuratedMap({ map: doc, symbols }: Snapshot) {
         <MapCanvas
           handleRef={canvas}
           doc={doc}
-          geo="p"
+          geo={districtSymbols.size > 0 ? "r" : "p"}
           layer="d"
           sel={file}
           selSym={symbol}
