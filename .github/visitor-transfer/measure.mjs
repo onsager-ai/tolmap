@@ -174,11 +174,12 @@ async function validate(profile) {
         assert.equal(revalidate.status, revisit ? 304 : 200);
         assert(revalidate.wire > 0);
         assert.equal(revalidate.sentBody === 0, revisit);
-        // Check browser-observed latency and transfer duration against each
-        // configured profile. The loopback server adds its own small cost.
-        assert(metrics.small.waitMs >= profile.rtt * 0.75 && metrics.small.waitMs < profile.rtt + 180);
-        const expectedMs = 1000 * metrics.large.bytes / profile.down;
-        const deliveryMs = metrics.large.totalMs - metrics.large.waitMs;
+        // Chromium can apply simulated latency before requestStart. Use the
+        // full small fetch and subtract it from the large fetch for throughput.
+        const latencyMs = metrics.small.totalMs;
+        assert(latencyMs >= profile.rtt * 0.75 && latencyMs < profile.rtt + 180);
+        const expectedMs = 1000 * (metrics.large.bytes - metrics.small.bytes) / profile.down;
+        const deliveryMs = metrics.large.totalMs - latencyMs;
         assert(deliveryMs >= expectedMs * 0.65 && deliveryMs < expectedMs * 2 + 100);
         const cpuProbe = () => page.evaluate(() => {
           const before = performance.now();
