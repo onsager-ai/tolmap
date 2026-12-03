@@ -166,6 +166,8 @@ def check_refresh(root, binary, libraries):
             refuses(refresh)
         assert len(remote.requests) == 2 and cache.read_bytes() == old_manifest
         assert legacy.exists() and not active.exists() and page.read_bytes() == original_page
+        refuses(stage)
+        assert page.read_bytes() == original_page
 
         def interrupt_snapshot_manifest(path, *args):
             if path == cache:
@@ -179,6 +181,8 @@ def check_refresh(root, binary, libraries):
         assert all((legacy / part).read_bytes() == data for part, data in old_parts.items())
         assert page.read_bytes() == original_page
         refuses(lambda: curate.load_chunks(workspace, old_snapshot))
+        refuses(stage)
+        assert page.read_bytes() == original_page
 
         curate.write_json(ledger, {"2000-01-01": [7]})
         assert refresh() == 0 and len(remote.requests) == 4
@@ -285,7 +289,91 @@ def check_refresh(root, binary, libraries):
                                     "--libraries", str(libraries)))
             api.assert_not_called()
 
+    check_mixed_migration(root, assets, binary, libraries, allowlist, snapshot, bundle)
     check_revocation_recovery(root, assets, binary, libraries, allowlist, snapshot, bundle)
+
+
+def check_mixed_migration(root, assets, binary, libraries, allowlist, snapshot, bundle):
+    remote = SyntheticRemote(root / "mixed-remote")
+    workspace = root / "mixed-stage"
+    workspace.mkdir(mode=0o700)
+    keep, opted_out, private = "test/keep", "test/opted-out", "test/private"
+    ids = {SLUG: 7, keep: 8, opted_out: 9, private: 10}
+    curate.write_json(allowlist, {slug: {**APPROVAL, "id": repo_id} for slug, repo_id in ids.items()})
+    for slug, repo_id in ids.items():
+        curate.save_snapshot(workspace, {**snapshot, "slug": slug, "repository_id": repo_id}, bundle)
+
+    def api(query):
+        owner, repo, *_ = query.split("/")
+        slug = f"{owner}/{repo}"
+        result = remote.api(SLUG + query[len(slug):])
+        if query == slug:
+            return {**result, "id": ids[slug], "full_name": slug,
+                    "private": slug == private and (workspace / "opt-outs.json").exists()}
+        return result
+
+    def command(*args):
+        with patch.object(sys, "argv", ["curate.py", *args, "--workspace", str(workspace)]):
+            return curate.main()
+
+    def stage():
+        return command("stage", "--assets", str(assets))
+
+    def refresh(mapper):
+        return command("refresh", SLUG, "--mapper", str(mapper), "--libraries", str(libraries))
+
+    site = workspace / "site"
+    ledger = workspace / "runs.json"
+    manifest = curate.snapshot_path(workspace, SLUG)
+    commit = snapshot["commit"]
+    chunk_key = curate.static_chunk_key(snapshot)
+    source_chunks = curate.snapshot_chunks(workspace, SLUG) / chunk_key
+    real_run = subprocess.run
+    with (patch.object(curate, "ALLOWLIST", allowlist), patch.object(curate, "api", side_effect=api),
+          patch.object(subprocess, "run", side_effect=lambda *args, **kw: remote.transport(real_run, *args, **kw))):
+        assert stage() == 0
+        page = site / SLUG / "index.html"
+        prior = page.read_bytes().replace(f"/chunks/{chunk_key}/".encode(), f"/chunks/{commit}/".encode())
+        page.write_bytes(prior)
+        chunks = site / SLUG / "chunks"
+        (chunks / chunk_key).rename(chunks / commit)
+        prior_overview = chunks / commit / "map-0.part"
+        overview = json.loads(prior_overview.read_bytes())
+        del overview["bundle_version"], overview["symbol_edge_kinds"]
+        prior_bytes = split_document(overview)[0]
+        prior_overview.write_bytes(prior_bytes)
+        legacy = source_chunks.rename(source_chunks.with_name(commit))
+        (legacy / "map-0.part").write_bytes(prior_bytes)
+        legacy_manifest = {key: value for key, value in snapshot.items() if key != "bundle_version"}
+        curate.write_json(manifest, legacy_manifest)
+        other = (site / keep / "index.html").read_bytes()
+        try:
+            refresh(Path("/usr/bin/false"))
+        except subprocess.CalledProcessError:
+            pass
+        else:
+            raise AssertionError("expected a failed legacy refresh")
+        refuses(stage)
+        assert page.read_bytes() == prior and (site / keep / "index.html").read_bytes() == other
+
+        curate.write_json(workspace / "opt-outs.json", {opted_out: ids[opted_out]})
+        assert stage() == 2
+        for slug in (opted_out, private):
+            assert not (site / slug).exists() and not curate.snapshot_path(workspace, slug).exists()
+            assert slug not in (site / "index.html").read_text()
+        assert page.read_bytes() == prior and prior_overview.read_bytes() == prior_bytes
+        assert (site / keep / "index.html").read_bytes() == other
+        assert curate.read_json(manifest) == legacy_manifest
+        assert curate.read_json(workspace / "withdrawn-repository-ids.json") == {opted_out: 9, private: 10}
+        refuses(stage)
+        assert prior_overview.read_bytes() == prior_bytes
+
+        curate.write_json(ledger, {"2000-01-01": [7]})
+        assert refresh(binary) == 0 and len(remote.requests) == 2
+        assert stage() == 0 and chunk_key.encode() in page.read_bytes()
+        assert not legacy.exists() and not prior_overview.exists()
+        assert (site / keep / "index.html").read_bytes() == other
+        assert all(not (site / slug).exists() for slug in (opted_out, private))
 
 
 def check_revocation_recovery(root, assets, binary, libraries, allowlist, snapshot, bundle):

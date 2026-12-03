@@ -595,7 +595,7 @@ def recover_opt_outs(workspace):
     return denied
 
 
-def finish_withdrawal(workspace, slug, pending):
+def finish_withdrawal(workspace, slug, pending, previous_site=None):
     repository_id = detached_site_id(pending)
     if repository_id is not None:
         records = workspace / "withdrawn-repository-ids.json"
@@ -604,7 +604,10 @@ def finish_withdrawal(workspace, slug, pending):
             prior_ids[slug] = repository_id
             write_json(records, prior_ids, MIB)
     remove_snapshot(workspace, slug)
-    shutil.rmtree(pending)
+    if previous_site is None:
+        shutil.rmtree(pending)
+    else:
+        pending.rename(previous_site)
 
 
 def recover_withdrawals(workspace):
@@ -615,12 +618,13 @@ def recover_withdrawals(workspace):
     return bool(pending_withdrawals)
 
 
-def withdraw(workspace, slug, repository_id):
+def withdraw(workspace, slug, repository_id, previous_site=None):
     # Keep the pending identity and snapshot removal distinct from permanent revocation.
     pending = workspace / "detached-withdrawals" / slug_path(slug) / str(repository_id or 0)
     if detach_site(workspace, pending) is None:
         pending.mkdir(parents=True)
-    finish_withdrawal(workspace, slug, pending)
+        previous_site = None
+    finish_withdrawal(workspace, slug, pending, previous_site)
 
 
 def refresh_state(workspace, slug):
@@ -689,12 +693,34 @@ def refresh(workspace, slug, binary, libraries):
     print(f"{slug} mapped at {head.commit}")
 
 
+def restage_eligible_pages(previous, site, slugs):
+    # Work on the detached output. Preserve the original viewer and published
+    # bytes for the eligible maps without opening their legacy bundles.
+    index = previous / "index.html"
+    catalog = read_bytes(index, MAX_PAGE).decode("utf-8")
+    for repo in sorted(previous.glob("*/*/index.html")):
+        slug = repo.parent.relative_to(previous).as_posix()
+        if slug not in slugs:
+            shutil.rmtree(repo.parent)
+            catalog, removed = re.subn(rf'<li><a href="/{re.escape(slug)}">[^<]*</a><p>[^<]*'
+                                       r'<time datetime="[^"]*">[^<]*</time></p></li>', "", catalog)
+            require(removed == 1, "cannot remove the withdrawn map from the staged directory")
+    index.write_text(catalog.replace('<ul class="curated-list"></ul>', '<p>No maps available.</p>'),
+                     encoding="utf-8")
+    previous.rename(site)
+
+
 def stage(workspace, assets, allowlist):
-    invalidate_site(workspace)
-    withdrawn = recover_withdrawals(workspace)
-    denied = recover_opt_outs(workspace)
-    def snapshots():
-        nonlocal withdrawn
+    site = workspace / "site"
+    try:
+        withdrawn = recover_withdrawals(workspace)
+        denied = recover_opt_outs(workspace)
+    except (OSError, KeyError, TypeError, ValueError):
+        invalidate_site(workspace)
+        raise
+    with tempfile.TemporaryDirectory(dir=workspace) as pending:
+        previous = Path(pending) / "site"
+        snapshots = {}
         for path in sorted((workspace / "snapshots").glob("*/*.json")):
             slug = f"{path.parent.name}/{path.name.removesuffix('.json')}"
             repository_id = None
@@ -706,14 +732,24 @@ def stage(workspace, assets, allowlist):
                 head = eligible(slug, approval)
                 verified_snapshot(snapshot, approval, head)
             except (OSError, KeyError, TypeError, ValueError) as error:
-                withdraw(workspace, slug, repository_id)
+                withdraw(workspace, slug, repository_id, previous)
                 withdrawn = True
                 print(f"{slug} withdrawn locally: {error}", file=sys.stderr)
                 continue
-            yield load_chunks(workspace, snapshot)
+            snapshots[slug] = snapshot
 
-    write_site(workspace / "site", assets, snapshots())
-    return 2 if withdrawn else 0
+        legacy = [slug for slug, snapshot in snapshots.items() if snapshot.get("bundle_version") is None]
+        if legacy:
+            message = f"Refresh before staging the current bundle version: {', '.join(legacy)}"
+            if not withdrawn:
+                raise Refused(message)
+            if previous.exists():
+                restage_eligible_pages(previous, site, snapshots.keys())
+            print(message, file=sys.stderr)
+        else:
+            invalidate_site(workspace)
+            write_site(site, assets, (load_chunks(workspace, snapshot) for snapshot in snapshots.values()))
+        return 2 if withdrawn else 0
 
 
 @contextlib.contextmanager
@@ -753,9 +789,12 @@ def main():
         if args.command == "refresh":
             refresh(workspace, args.slug, args.mapper, args.libraries)
             return 0
-        if args.command == "stage":
-            invalidate_site(workspace)
-        allowlist = load_allowlist()
+        try:
+            allowlist = load_allowlist()
+        except (OSError, KeyError, TypeError, ValueError):
+            if args.command == "stage":
+                invalidate_site(workspace)
+            raise
         if args.command == "stage":
             return stage(workspace, args.assets, allowlist)
         slug = args.slug

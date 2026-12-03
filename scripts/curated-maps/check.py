@@ -10,7 +10,8 @@ import tempfile
 from unittest.mock import patch
 
 import curate
-from mapper import MARKER, MAX_SOURCE
+from check_mapper import symbol_edge_documents
+from mapper import MARKER, MAX_SOURCE, split_document, validate_bundle
 
 
 def refuses(action):
@@ -201,17 +202,18 @@ def check_interrupted_revocation(root, assets):
     slug, renamed = "test/map", "new-owner/map"
     approval = {"id": 7, "languages": ["py"]}
     allowlist = {slug: approval, renamed: approval}
-    snapshot = {"slug": slug, "repository_id": 7, "languages": ["py"], "commit": "a" * 40,
-                "tree": "b" * 40, "date": "2026-01-01", "map": {"F": ["code.py"], "N": [[0] * 11], "districts": {"0": {}}}, "symbols": {}}
+    entry = {"slug": slug, "repository_id": 7, "languages": ["py"], "commit": "a" * 40,
+             "tree": "b" * 40, "date": "2026-01-01"}
+    bundle = validate_bundle({i: split_document(doc) for i, doc in symbol_edge_documents().items()})
     for boundary in ("before-detach", "before-record", "before-unlink", "during-cleanup", "after-cleanup"):
         for recover_with_stage in (False, True):
             workspace = root / f"{boundary}-{recover_with_stage}"
             with curate.locked_workspace(workspace):
                 cache = curate.snapshot_path(workspace, slug)
-                cache.parent.mkdir(parents=True)
-                curate.write_json(cache, snapshot)
+                curate.save_snapshot(workspace, entry, bundle)
+                snapshot = curate.read_json(cache)
                 site = workspace / "site"
-                curate.write_site(site, assets, [snapshot])
+                curate.write_site(site, assets, [{**snapshot, "bundle": bundle}])
                 exclusions = workspace / "opt-outs.json"
                 detached = workspace / "detached-sites" / slug / "7"
                 unlink = Path.unlink
@@ -223,7 +225,8 @@ def check_interrupted_revocation(root, assets):
                     return unlink(path, *args, **kwargs)
 
                 def stop_during_cleanup(path):
-                    assert path == detached
+                    if path != detached:
+                        return rmtree(path)
                     if boundary == "after-cleanup":
                         rmtree(path)
                     else:

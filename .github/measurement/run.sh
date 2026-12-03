@@ -69,7 +69,11 @@ if [[ ${1:-} == --bounded ]]; then
 fi
 
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
-[[ ${GITHUB_REPOSITORY:-} == onsager-ai/tolmap && ${GITHUB_REF_NAME:-} == t3/chunked-map-export-viewer ]]
+[[ ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF_TYPE:-} == branch ]]
+# The workflow's push filter is the branch allowlist. Require that exact
+# workflow on the event ref, so this driver cannot be reused by other jobs.
+[[ ${GITHUB_REPOSITORY:-} == onsager-ai/tolmap &&
+   ${GITHUB_WORKFLOW_REF:-} == "onsager-ai/tolmap/.github/workflows/public-map-measurement.yml@$GITHUB_REF" ]]
 cd "$GITHUB_WORKSPACE"
 cgroot=/sys/fs/cgroup
 [[ $(stat -fc '%T' "$cgroot") == cgroup2fs ]]

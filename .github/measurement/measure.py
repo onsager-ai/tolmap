@@ -444,7 +444,7 @@ def main():
     curate.write_site(work / "site", runner / "curated-assets", [entry], preview=True)
     site = work / "site"
     report(static_html=sizes([site / slug / "index.html"]),
-           static_assets=sizes(sorted((site / "assets").iterdir())),
+           static_assets=sizes(sorted(path for path in (site / "assets").rglob("*") if path.is_file())),
            static_site_bytes=sum(path.stat().st_size for path in site.rglob("*") if path.is_file()))
     landmarks = {index for index, *_ in doc["L"]}
     # Keep a real, unique named target and a distinct non-landmark at both

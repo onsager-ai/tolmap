@@ -128,6 +128,67 @@ async function hit(page, width, selector, keys = null) {
   }
 }
 
+async function checkIncomingLine(page, width, order, districtRequests) {
+  const open = () => page.goto(base + path);
+  const map = page.locator("svg.map-svg");
+  const sourceDescriptor = /\/chunks\/[a-f0-9]{40}-v3\/d1\.json$/;
+  const targetDescriptor = /\/chunks\/[a-f0-9]{40}-v3\/d0\.json$/;
+  const line = map.locator("path[data-symref='in']:is([data-symref-target='s:1215'], [data-symref-target='f:32'])");
+
+  districtRequests.length = 0;
+  await open();
+  await map.locator("text[data-k^='d:']").first().waitFor();
+  assert.deepEqual(districtRequests, []);
+  if (order === "source-first") {
+    const part = page.waitForResponse(/\/chunks\/[a-f0-9]{40}-v3\/d1-0\.part$/);
+    await page.getByRole("searchbox", { name: "Find a file" }).fill("src/symbols.rs");
+    await page.getByRole("button", { name: "src/symbols.rs", exact: true }).click();
+    const response = await part;
+    assert(response.ok());
+    assert.equal(await response.finished(), null);
+    assert(districtRequests.some((url) => sourceDescriptor.test(url)));
+    assert(!districtRequests.some((url) => targetDescriptor.test(url)));
+    await page.getByRole("navigation", { name: "Map selection" })
+      .getByRole("button", { name: "Districts", exact: true }).click();
+  }
+
+  const { promise: release, resolve } = Promise.withResolvers();
+  const holdSource = async (route) => { await release; await route.continue(); };
+  if (order === "target-first") await page.route(sourceDescriptor, holdSource);
+  try {
+    await page.getByRole("button", { name: "bin & partition", exact: true }).click();
+    await page.getByRole("button", { name: "Zoom to district" }).click();
+    await page.getByRole("button", { name: "src/schema.rs", exact: true }).click();
+    await map.scrollIntoViewIfNeeded();
+    await page.locator("svg.map-svg.previewing").waitFor({ state: "detached" });
+    const schema = await hit(page, width, "svg.map-svg path[data-footprint-cell='19']");
+    await map.dispatchEvent("wheel", { clientX: schema.x, clientY: schema.y, deltaY: -1050, ctrlKey: true });
+    await page.locator("svg.map-svg.previewing").waitFor({ state: "detached" });
+    const target = await hit(page, width, "svg.map-svg path[data-k='hs:765']");
+    assert(districtRequests.some((url) => targetDescriptor.test(url)));
+
+    const tap = () => width === 390 ? page.touchscreen.tap(target.x, target.y) : page.mouse.click(target.x, target.y);
+    if (order === "target-first") {
+      assert(!districtRequests.some((url) => sourceDescriptor.test(url)), "source requested before selecting target");
+      await Promise.all([page.waitForRequest(sourceDescriptor), tap()]);
+    } else {
+      await tap();
+    }
+    await page.getByRole("article", { name: "Symbol details" })
+      .getByRole("heading", { name: "symbol_edge_kinds", exact: true }).waitFor({ state: "attached" });
+    if (order === "target-first") {
+      assert.equal(await line.count(), 0, "incoming line appeared before its source arrived");
+      resolve();
+    }
+    await line.waitFor({ state: "visible" });
+    assert.equal(await line.getAttribute("stroke-dasharray"), "5 3");
+    console.log(`${width}px ${order}: selected schema.rs::symbol_edge_kinds and drew incoming src/symbols.rs reference`);
+  } finally {
+    resolve();
+    if (order === "target-first") await page.unroute(sourceDescriptor, holdSource);
+  }
+}
+
 try {
   await checkReferenceLoadOrders();
   for (const width of [390, 1280, 728]) {
@@ -246,6 +307,11 @@ try {
         await schemaLandmark.focus();
         await page.keyboard.press("Enter");
         await schemaHeading.waitFor();
+      }
+
+      if (width === 390 || width === 1280) {
+        await checkIncomingLine(page, width, "target-first", districtRequests);
+        await checkIncomingLine(page, width, "source-first", districtRequests);
       }
 
       assert.deepEqual(errors, []);
