@@ -123,7 +123,7 @@ def check_refresh(root, binary, libraries):
         imports = {(files[a], files[b]) for a, b in doc["E"]}
         assert len(files) == 19 and len(bundle) > 1
         chunk_root = curate.snapshot_chunks(workspace, SLUG)
-        active_parts = {part.name: part.read_bytes() for part in (chunk_root / snapshot["commit"]).glob("*.part")}
+        active_parts = {part.name: part.read_bytes() for part in (chunk_root / curate.static_chunk_key(snapshot)).glob("*.part")}
         assert ("services/core/cmd/main.go", "services/core/lib/measure.go") in imports
         assert ("frontend/src/main.ts", "frontend/src/target.ts") in imports
         assert stage() == 0
@@ -131,28 +131,12 @@ def check_refresh(root, binary, libraries):
         original_page = page.read_bytes()
         assert snapshot["commit"].encode() in original_page and b"curated-data" in original_page
         assert b"This map leaves out 1 test file." in original_page
-        site_parts = page.parent / "chunks" / curate.static_chunk_key(snapshot, bundle)
+        site_parts = page.parent / "chunks" / curate.static_chunk_key(snapshot)
         assert all((site_parts / part).read_bytes() == data for part, data in active_parts.items())
         assert refresh() == 0 and len(remote.requests) == 1  # Same pin costs no job.
 
-        # The first chunked snapshots stored legacy overview symbols.
-        # Same-pin refresh and stage derive a clean overview without
-        # remapping or touching the committed snapshot's district data.
-        active = chunk_root / snapshot["commit"]
-        old_overview = {**doc, "S": {"0": [["old", 1, 1, 1]]}, "U": {"0": [[0, 1]]}}
-        (active / "map-0.part").write_bytes(curate.split_document(old_overview)[0])
-        old_snapshot = {key: value for key, value in snapshot.items() if key != "staged_source_count"}
-        curate.write_json(cache, old_snapshot)
-        assert refresh() == 0 and len(remote.requests) == 1
-        assert stage() == 0
-        assert b"Other omission counts are unavailable." in page.read_bytes()
-        assert not (page.parent / "chunks" / snapshot["commit"]).exists()
-        staged = json.loads((site_parts / "map-0.part").read_bytes())
-        assert staged["S"] == staged["U"] == {}
-        assert all((site_parts / part).read_bytes() == data for part, data in active_parts.items()
-                   if part.startswith("d"))
-        assert json.loads((active / "map-0.part").read_bytes()) == old_overview
-
+        # A current manifest with bad bytes fails closed.
+        active = chunk_root / curate.static_chunk_key(snapshot)
         district_part = next(part for part in active_parts if part.startswith("d"))
         (active / district_part).write_bytes(b"{}")
         refuses(refresh)
@@ -160,13 +144,51 @@ def check_refresh(root, binary, libraries):
         assert cache.exists() and not page.exists() and len(remote.requests) == 1
         for part, data in active_parts.items():
             (active / part).write_bytes(data)
-        cache.write_bytes(first)
+        assert stage() == 0 and page.read_bytes() == original_page
+
+        # Emulate an older same-pin snapshot. Keep its distinct paths and
+        # existing site if replacement is invalid or interrupted.
+        ledger = workspace / "runs.json"
+        legacy = chunk_root / snapshot["commit"]
+        active.rename(legacy)
+        old_doc = {key: value for key, value in doc.items()
+                   if key not in {"bundle_version", "symbol_edge_kinds"}}
+        (legacy / "map-0.part").write_bytes(split_document(old_doc)[0])
+        old_parts = {part.name: part.read_bytes() for part in legacy.glob("*.part")}
+        old_snapshot = {key: value for key, value in snapshot.items() if key != "bundle_version"}
+        curate.write_json(cache, old_snapshot)
+        old_manifest = cache.read_bytes()
+        documents = symbol_edge_documents()
+        documents[2]["incoming"] = {}
+        invalid = {component: split_document(doc) for component, doc in documents.items()}
+        curate.write_json(ledger, {"2000-01-01": [7]})
+        with patch.object(curate, "map_offline", side_effect=lambda *_: validate_bundle(invalid)):
+            refuses(refresh)
+        assert len(remote.requests) == 2 and cache.read_bytes() == old_manifest
+        assert legacy.exists() and not active.exists() and page.read_bytes() == original_page
+
+        def interrupt_snapshot_manifest(path, *args):
+            if path == cache:
+                raise KeyboardInterrupt
+            return real_write_json(path, *args)
+
+        curate.write_json(ledger, {"2000-01-01": [7]})
+        with patch.object(curate, "write_json", side_effect=interrupt_snapshot_manifest):
+            interrupted(refresh)
+        assert len(remote.requests) == 3 and cache.read_bytes() == old_manifest
+        assert all((legacy / part).read_bytes() == data for part, data in old_parts.items())
+        assert page.read_bytes() == original_page
+        refuses(lambda: curate.load_chunks(workspace, old_snapshot))
+
+        curate.write_json(ledger, {"2000-01-01": [7]})
+        assert refresh() == 0 and len(remote.requests) == 4
+        assert cache.read_bytes() == first and not legacy.exists()
         assert stage() == 0 and page.read_bytes() == original_page
 
         remote.blobs["unit0.py"] += b"\nextra = 1\n"
         remote.commit()
         refuses(refresh)
-        assert len(remote.requests) == 1  # A new commit does not bypass the daily quota.
+        assert len(remote.requests) == 4  # A new commit does not bypass the daily quota.
         ledger = workspace / "runs.json"
         curate.write_json(ledger, {"2000-01-01": [7]})
         try:
@@ -175,44 +197,27 @@ def check_refresh(root, binary, libraries):
             pass
         else:
             raise AssertionError("expected a failed sandbox run")
-        assert len(remote.requests) == 2 and cache.read_bytes() == first
+        assert len(remote.requests) == 5 and cache.read_bytes() == first
         assert page.read_bytes() == original_page
         refuses(refresh)
-        assert len(remote.requests) == 2  # The failed build consumed its reservation.
+        assert len(remote.requests) == 5  # The failed build consumed its reservation.
         assert stage() == 0 and cache.read_bytes() == first
 
-        # Reject a mapper export with an inconsistent mirrored count before
-        # creating any candidate chunks or replacing the active snapshot.
-        documents = symbol_edge_documents()
-        documents[2]["edges"][1][2] += 1
-        candidate = {component: split_document(doc) for component, doc in documents.items()}
+        # Validation fails before a newer invalid pin can replace active data.
         curate.write_json(ledger, {"2000-01-01": [7]})
-        with patch.object(curate, "map_offline", side_effect=lambda *_: validate_bundle(candidate)):
-            try:
-                refresh()
-            except curate.Refused as error:
-                assert str(error) == "inconsistent district symbol edge counts"
-            else:
-                raise AssertionError("expected a refused mapper export")
-        assert len(remote.requests) == 3 and cache.read_bytes() == first
-        assert not (chunk_root / remote.head).exists()
+        with patch.object(curate, "map_offline", side_effect=lambda *_: validate_bundle(invalid)):
+            refuses(refresh)
+        assert len(remote.requests) == 6 and cache.read_bytes() == first
+        assert not (chunk_root / curate.static_chunk_key({"commit": remote.head})).exists()
         assert all((active / part).read_bytes() == data for part, data in active_parts.items())
         assert stage() == 0 and page.read_bytes() == original_page
 
-        # An interruption while replacing the manifest leaves the old pin
-        # and every old chunk intact. A later stage still uses that pin.
+        # A newer valid candidate can also be interrupted before commit.
         curate.write_json(ledger, {"2000-01-01": [7]})
-
-        def interrupt_snapshot_manifest(path, *args):
-            if path == cache:
-                raise KeyboardInterrupt
-            return real_write_json(path, *args)
-
         with patch.object(curate, "write_json", side_effect=interrupt_snapshot_manifest):
             interrupted(refresh)
-        assert len(remote.requests) == 4 and cache.read_bytes() == first
-        assert all((chunk_root / snapshot["commit"] / part).read_bytes() == data
-                   for part, data in active_parts.items())
+        assert len(remote.requests) == 7 and cache.read_bytes() == first
+        assert all((active / part).read_bytes() == data for part, data in active_parts.items())
         assert stage() == 0 and page.read_bytes() == original_page
 
         # Before acquisition, losing approval detaches the site even if recording is interrupted.
@@ -220,7 +225,7 @@ def check_refresh(root, binary, libraries):
         curate.write_json(allowlist, {})
         with patch.object(curate, "write_json", side_effect=interrupt_withdrawal_record):
             interrupted(refresh)
-        assert len(remote.requests) == 4 and cache.read_bytes() == first
+        assert len(remote.requests) == 7 and cache.read_bytes() == first
         assert not (workspace / "site").exists()
         assert (pending / SLUG / "index.html").read_bytes() == original_page
         assert not withdrawals.exists()
@@ -233,7 +238,7 @@ def check_refresh(root, binary, libraries):
         assert not (workspace / "opt-outs.json").exists()
 
         curate.write_json(ledger, {"2000-01-01": [7]})
-        assert refresh() == 0 and len(remote.requests) == 5
+        assert refresh() == 0 and len(remote.requests) == 8
         assert curate.read_json(cache)["commit"] == remote.head
         assert not page.exists()
         assert stage() == 0 and remote.head.encode() in page.read_bytes()
@@ -260,12 +265,12 @@ def check_refresh(root, binary, libraries):
         with (patch.object(curate, "map_offline", side_effect=opt_out_during_map),
               patch.object(curate.shutil, "rmtree", side_effect=interrupt_withdrawal_cleanup)):
             interrupted(refresh)
-        assert len(remote.requests) == 6 and not cache.exists() and not (workspace / "site").exists()
+        assert len(remote.requests) == 9 and not cache.exists() and not (workspace / "site").exists()
         assert pending.exists()
         refuses(refresh)
         assert not pending.exists() and not (workspace / "opt-outs.json").exists()
         assert curate.read_json(withdrawals) == {SLUG: 7}
-        assert len(remote.requests) == 6  # Opt-out is checked before acquisition, too.
+        assert len(remote.requests) == 9  # Opt-out is checked before acquisition, too.
 
         # Recover the immutable ID from the withdrawal even if the approval
         # has already been removed, then reject an approval at a new slug.

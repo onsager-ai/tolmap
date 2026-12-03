@@ -250,7 +250,20 @@ def measure_mapper(work, binary, libraries, source, languages):
             with error_path.open("rb") as log:
                 log.seek(max(0, error_path.stat().st_size - 32 * 1024))
                 for line in log.read(32 * 1024).splitlines():
-                    if re.fullmatch(rb"TOLMAP_(?:COVERAGE|CURATED) [a-z0-9_= ]+", line):
+                    if re.fullmatch(
+                        rb"TOLMAP_PHASE language=(go|py|rs|ts) step=(enumerate|parse|resolve) "
+                        rb"status=(started|storage_full|file_too_large|out_of_memory|invalid_data|"
+                        rb"permission_denied|not_found|io_error|mapper_error)", line
+                    ):
+                        report(mapper_phase=line.removeprefix(b"TOLMAP_PHASE ").decode("ascii"))
+                    if re.fullmatch(
+                        rb"TOLMAP_COVERAGE language=(go|py|rs|ts) enumerated=[0-9]{1,10} "
+                        rb"parsed=[0-9]{1,10} resolved=[0-9]{1,10}|"
+                        rb"TOLMAP_CURATED phase=extracted scratch_used=[0-9]{1,12} "
+                        rb"spool_bytes=[0-9]{1,12} segments=[0-9]{1,10} graph_files=[0-9]{1,10}|"
+                        rb"TOLMAP_CURATED phase=layout scratch_used=[0-9]{1,12} mapped_files=[0-9]{1,10}",
+                        line,
+                    ):
                         fields = dict(item.decode().split("=", 1) for item in line.split()[1:])
                         reports.append(fields)
                         report(mapper_diagnostic=fields)

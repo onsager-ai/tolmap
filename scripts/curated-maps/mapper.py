@@ -19,7 +19,12 @@ MAX_SOURCE = 25 * MIB
 MAX_PAGE = 20 * MIB
 MAX_SCRATCH = 32 * MIB
 PART_BYTES = MIB
-MAGIC = b"TOLMAP1\n"
+BUNDLE_VERSION = 3
+EDGE_KINDS = [
+    "unknown", "call", "extends", "implements", "overrides", "annotation",
+    "decorator", "value", "possible_implementation",
+]
+MAGIC = b"TOLMAP3\n"
 END = 2**32 - 1
 MARKER = ".tolmap-opt-out"
 EXTENSIONS = {".py": "py", ".go": "go", ".ts": "ts", ".tsx": "ts", ".rs": "rs"}
@@ -234,12 +239,15 @@ def contours(value):
     )
 
 
-def validate_district(doc, component, file_ids, file_count, global_rows, unmatched_edges):
+def validate_district(doc, component, file_ids, file_districts, global_rows,
+                      expected_incoming):
     """Check the Rust DistrictSymbols wire shape and renderer references."""
     require(type(doc) is dict and index_value(doc.get("district"))
             and doc["district"] == component - 1 and type(doc.get("files")) is list
             and all(index_value(i) for i in doc["files"]) and doc["files"] == file_ids,
             "symbols do not match map districts")
+    require(type(doc.get("bundle_version")) is int and doc["bundle_version"] == BUNDLE_VERSION
+            and "kinds" not in doc, "invalid district bundle version or legend")
     files = set(file_ids)
     indices, symbols = doc.get("symbol_indices"), doc.get("symbols")
     require(type(indices) is list and type(symbols) is list and len(indices) == len(symbols)
@@ -249,41 +257,40 @@ def validate_district(doc, component, file_ids, file_count, global_rows, unmatch
     for i, row in rows.items():
         require(type(row) is list and len(row) in (7, 8)
                 and all(index_value(row[j]) for j in (0, 2, 3, 4, 6))
-                and row[0] < file_count and type(row[1]) is str and row[2] <= 6
+                and row[0] < len(file_districts) and type(row[1]) is str and row[2] <= 6
                 and row[3] <= row[4] and (row[5] == -1 and type(row[5]) is int or index_value(row[5]))
                 and row[5] != i and (len(row) == 7 or type(row[7]) is bool),
                 "invalid district symbol row")
         # A remote endpoint may omit its parent in this document. The
         # owning district includes all symbols for its local files.
         require(global_rows.setdefault(i, row) == row, "inconsistent global symbol row")
-    edges, kinds = doc.get("edges"), doc.get("kinds", ["unknown"])
-    require(type(edges) is list and type(kinds) is list and kinds
-            and all(type(kind) is str for kind in kinds), "invalid district symbol edges")
+    edges = doc.get("edges")
+    require(type(edges) is list, "invalid district symbol edges")
     remote = set()
     seen_edges = set()
     for edge in edges:
-        require(type(edge) is list and len(edge) in (3, 4) and all(index_value(i) for i in edge)
+        require(type(edge) is list and len(edge) == 4 and all(index_value(i) for i in edge)
                 and edge[0] in rows and edge[1] in rows and edge[2] > 0
-                and (len(edge) == 3 or edge[3] < len(kinds))
-                and (rows[edge[0]][0] in files or rows[edge[1]][0] in files),
-                "invalid district symbol edge")
-        source, target, count = edge[:3]
-        key = (source, target, edge[3] if len(edge) == 4 else 0)
+                and edge[3] < len(EDGE_KINDS), "invalid district symbol edge")
+        source, target, _, kind = edge
+        require(rows[source][0] in files, "symbol edge outside its source district")
+        key = (source, target, kind)
         require(key not in seen_edges, "duplicate district symbol edge")
         seen_edges.add(key)
-        # An edge between districts must appear once at each endpoint. The
-        # ownership check above and per-district uniqueness limit it to those
-        # two copies, so only the first copy needs to survive this district.
-        if (rows[source][0] in files) != (rows[target][0] in files):
-            previous_count = unmatched_edges.pop(key, None)
-            if previous_count is None:
-                unmatched_edges[key] = count
-            else:
-                require(previous_count == count, "inconsistent district symbol edge counts")
-        remote.update((source, target))
+        if rows[target][0] not in files:
+            remote.add(target)
+            expected_incoming.setdefault(str(target), set()).add(component - 1)
     require(all(row[0] in files or i in remote for i, row in rows.items()),
             "district includes unrelated remote symbols")
     local = {i for i, row in rows.items() if row[0] in files}
+    incoming = doc.get("incoming")
+    require(type(incoming) is dict and incoming.keys() <= {str(i) for i in local},
+            "invalid incoming symbol membership")
+    valid_sources = set(file_districts) - {component - 1}
+    for sources in incoming.values():
+        require(type(sources) is list and 0 < len(sources) <= len(valid_sources)
+                and all(type(source) is int and source in valid_sources for source in sources)
+                and sources == sorted(set(sources)), "invalid incoming source districts")
     parents = {}
     for i in local:
         parent = rows[i][5]
@@ -309,10 +316,10 @@ def validate_district(doc, component, file_ids, file_count, global_rows, unmatch
         require(rings is None or (type(rings) is dict and rings.keys() <= {str(i) for i in allowed}
                                  and all(contours(value) for value in rings.values())),
                 "invalid district module or header contours")
-    return local
+    return local, incoming, sum(edge[2] for edge in edges)
 
 
-def validate_bundle(parts, *, legacy=False):
+def validate_bundle(parts, *, overview_only=False):
     """Validate one JSON component at a time and retain its bounded parts."""
     require(0 in parts and len(parts) <= MAX_FILES + 1, "invalid map component count")
     total = 0
@@ -325,8 +332,11 @@ def validate_bundle(parts, *, legacy=False):
     require(type(doc) is dict and type(doc.get("F")) is list and type(doc.get("N")) is list
             and 0 < len(doc["F"]) == len(doc["N"]) <= MAX_FILES
             and type(doc.get("districts")) is dict, "map exceeds file limit or is invalid")
+    require(type(doc.get("bundle_version")) is int and doc["bundle_version"] == BUNDLE_VERSION
+            and doc.get("symbol_edge_kinds") == EDGE_KINDS, "invalid bundle version or symbol edge legend")
     files = set()
     district_files = {}
+    file_districts = []
     for index, (path, row) in enumerate(zip(doc["F"], doc["N"])):
         safe_source_path(path)
         require(path not in files and type(row) is list and len(row) == 11
@@ -334,29 +344,34 @@ def validate_bundle(parts, *, legacy=False):
                 "invalid map file or district")
         files.add(path)
         district_files.setdefault(row[0] + 1, []).append(index)
+        file_districts.append(row[0])
     require({str(component - 1) for component in district_files} == doc["districts"].keys(),
             "mapped files do not match map districts")
-    require((legacy and parts.keys() == {0}) or parts.keys() == {0, *district_files},
-            "missing or unexpected district symbols")
+    if overview_only:
+        require(parts.keys() == {0}, "unexpected fixture district symbols")
+        return parts
+    require(parts.keys() == {0, *district_files}, "missing or unexpected district symbols")
+    require(doc.get("S") == doc.get("U") == {}, "hierarchical overview contains legacy symbols")
     global_rows = {}
-    unmatched_edges = {}
+    expected_incoming = {}
+    incoming = {}
     owned = set()
+    occurrences = 0
     for component, shards in parts.items():
         if component:
-            owned.update(validate_district(json.loads(b"".join(shards)), component,
-                                           district_files[component], len(files), global_rows,
-                                           unmatched_edges))
-    require(not unmatched_edges, "missing district symbol edge counterpart")
+            local, directory, count = validate_district(
+                json.loads(b"".join(shards)), component, district_files[component],
+                file_districts, global_rows, expected_incoming,
+            )
+            owned.update(local)
+            incoming.update(directory)
+            occurrences += count
+    require(index_value(occurrences), "symbol edge counts exceed safe integer range")
     require(owned == global_rows.keys()
             and (not owned or owned == set(range(len(owned))))
-            and all(row[5] == -1 or row[5] in owned for row in global_rows.values()),
+            and all(row[5] == -1 or row[5] in owned
+                    for row in global_rows.values()),
             "global symbols do not match their owning districts")
-    if district_files and len(parts) > 1 and (doc.get("S") or doc.get("U")):
-        # The first chunked snapshots duplicated symbols in the overview.
-        # Derive the new representation without replacing the stored pin.
-        doc.update(S={}, U={})
-        overview = split_document(doc)
-        require(total - sum(map(len, parts[0])) + sum(map(len, overview)) <= MAX_SCRATCH,
-                "normalized map export exceeds total byte limit")
-        return {**parts, 0: overview}
+    require(incoming == {target: sorted(sources) for target, sources in expected_incoming.items()},
+            "incoming directory does not match source-owned symbol edges")
     return parts

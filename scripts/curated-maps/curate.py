@@ -25,7 +25,7 @@ import urllib.parse
 import urllib.request
 
 from mapper import (
-    EXTENSIONS, MAX_FILES, MAX_PAGE, MAX_SCRATCH, MIB, PART_BYTES, Refused,
+    BUNDLE_VERSION, EDGE_KINDS, EXTENSIONS, MAX_FILES, MAX_PAGE, MAX_SCRATCH, MIB, PART_BYTES, Refused,
     approved_sources, map_offline, require, sha, source_files, split_document, stage_blobs, validate_bundle,
 )
 
@@ -191,17 +191,50 @@ def load_published_map(map_path, symbol_files):
                 "symbols do not match map districts")
         symbols[district] = symbol_doc
     entry = {"map": map_doc, "symbols": symbols}
-    entry_bundle(entry)
-    return entry
+    return {**entry, "bundle": fixture_bundle(map_doc, symbols)}
 
 
-def entry_bundle(entry):
-    if "bundle" in entry:
-        return entry["bundle"]
-    # Earlier snapshots and pinned fixtures use the monolithic JSON form.
-    return validate_bundle({0: split_document(entry["map"]), **{
-        int(district) + 1: split_document(doc) for district, doc in entry["symbols"].items()
-    }}, legacy=True)
+def fixture_bundle(map_doc, symbols):
+    """Project the checked-in preview fixtures into the current viewer format."""
+    overview = {**map_doc, "bundle_version": BUNDLE_VERSION, "symbol_edge_kinds": EDGE_KINDS}
+    if not symbols:
+        return validate_bundle({0: split_document(overview)}, overview_only=True)
+    overview.update(S={}, U={})
+    documents = {}
+    incoming = {}
+    for district, doc in symbols.items():
+        require(doc.get("kinds") == EDGE_KINDS, "unexpected pinned fixture legend")
+        files = set(doc["files"])
+        indices = doc.get("symbol_indices")
+        require(type(indices) is list, "invalid pinned fixture symbol indices")
+        rows = dict(zip(indices, doc["symbols"], strict=True))
+        edges = [edge for edge in doc["edges"] if rows[edge[0]][0] in files]
+        endpoints = {edge[1] for edge in edges}
+        keep = [pos for pos, i in enumerate(indices) if rows[i][0] in files or i in endpoints]
+        projected = {key: value for key, value in doc.items() if key != "kinds"}
+        projected.update(
+            bundle_version=BUNDLE_VERSION,
+            edges=edges,
+            symbol_indices=[indices[pos] for pos in keep],
+            symbols=[doc["symbols"][pos] for pos in keep],
+        )
+        if doc.get("symbol_rings") is not None:
+            projected["symbol_rings"] = [doc["symbol_rings"][pos] for pos in keep]
+        if doc.get("header_rings") is not None:
+            keys = {str(i) for i in projected["symbol_indices"]}
+            projected["header_rings"] = {k: v for k, v in doc["header_rings"].items() if k in keys}
+        documents[int(district) + 1] = projected
+        for _, target, _, _ in edges:
+            destination = overview["N"][rows[target][0]][0]
+            if destination != int(district):
+                incoming.setdefault(destination, {}).setdefault(str(target), set()).add(int(district))
+
+    for component, doc in documents.items():
+        doc["incoming"] = {target: sorted(sources)
+                           for target, sources in incoming.get(component - 1, {}).items()}
+    return validate_bundle({0: split_document(overview), **{
+        component: split_document(doc) for component, doc in documents.items()
+    }})
 
 
 def component_name(component):
@@ -219,9 +252,9 @@ def save_chunks(directory, bundle):
 
 
 def load_chunks(workspace, snapshot):
-    if "parts" not in snapshot:
-        return snapshot
-    directory = snapshot_chunks(workspace, snapshot["slug"]) / sha(snapshot["commit"])
+    require(snapshot.get("bundle_version") == BUNDLE_VERSION,
+            "snapshot requires refresh for the current bundle version")
+    directory = snapshot_chunks(workspace, snapshot["slug"]) / static_chunk_key(snapshot)
     counts = snapshot["parts"]
     require(type(counts) is dict and 0 < len(counts) <= MAX_FILES + 1,
             "invalid snapshot component manifest")
@@ -250,20 +283,23 @@ def snapshot_chunks(workspace, slug):
 def save_snapshot(workspace, candidate, bundle):
     root = snapshot_chunks(workspace, candidate["slug"])
     root.mkdir(parents=True, exist_ok=True)
-    destination = root / candidate["commit"]
+    destination = root / static_chunk_key(candidate)
     current = snapshot_path(workspace, candidate["slug"])
     current.parent.mkdir(parents=True, exist_ok=True)
-    # The current manifest is the single commit point. A new pin is written
-    # privately and installed before the manifest can reference its chunks.
-    require(not current.exists() or read_json(current)["commit"] != candidate["commit"],
-            "cannot replace chunks of the active snapshot")
+    # The manifest commits the pin and bundle version together. Even at the
+    # same pin, a migration installs new chunks without editing the old ones.
+    if current.exists():
+        active = read_json(current)
+        require((active["commit"], active.get("bundle_version")) != (candidate["commit"], BUNDLE_VERSION),
+                "cannot replace chunks of the active snapshot")
     with tempfile.TemporaryDirectory(dir=root) as pending:
         chunks = Path(pending) / "chunks"
         save_chunks(chunks, bundle)
         if destination.exists():
             shutil.rmtree(destination)
         chunks.rename(destination)
-        write_json(current, {**candidate, "parts": {str(key): len(parts) for key, parts in bundle.items()}})
+        write_json(current, {**candidate, "bundle_version": BUNDLE_VERSION,
+                             "parts": {str(key): len(parts) for key, parts in bundle.items()}})
     for old in root.iterdir():
         if old != destination:
             shutil.rmtree(old)
@@ -334,7 +370,7 @@ def page(title, body, preview=False):
 <meta name="robots" content="{robots}">
 <title>{html.escape(title)}</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="/assets/curated.css">
+<link rel="stylesheet" href="/assets/v{BUNDLE_VERSION}/curated.css">
 </head>
 <body>
 {body}
@@ -343,11 +379,8 @@ def page(title, body, preview=False):
 """
 
 
-def static_chunk_key(entry, bundle):
-    commit = sha(entry["commit"])
-    # Same-pin pages rendered before overview normalization may still be
-    # open. A new URL prevents them from mixing old and new overview parts.
-    return f"{commit}-v2" if len(bundle) > 1 else commit
+def static_chunk_key(entry):
+    return f"{sha(entry['commit'])}-v{BUNDLE_VERSION}"
 
 
 def omission_summary(doc, staged_sources):
@@ -386,9 +419,10 @@ def render_map_page(entry, bundle, overview, preview=False):
     metadata = f'<p class="curated-meta">Generated by Tolmap · <time datetime="{commit_date}">{commit_date}</time></p>'
     omissions = html.escape(omission_summary(overview, entry.get("staged_source_count")))
     data = json.dumps({
-        "root": f"/{slug}/chunks/{static_chunk_key(entry, bundle)}/",
+        "root": f"/{slug}/chunks/{static_chunk_key(entry)}/",
         "mapParts": len(bundle[0]),
         "hierarchical": len(bundle) > 1,
+        "version": BUNDLE_VERSION,
     }, separators=(",", ":"))
     label = '<p class="curated-preview">Local fixture preview</p>' if preview else ""
     doc = page(f"{slug} · Tolmap",
@@ -397,7 +431,7 @@ def render_map_page(entry, bundle, overview, preview=False):
                f'<a class="curated-commit" href="https://github.com/{slug}/commit/{commit}">{commit}</a></header>'
                '<main id="curated-map" class="curated-map"></main>'
                f'<script type="application/json" id="curated-data">{data}</script>'
-               '<script type="module" src="/assets/curated.js"></script>', preview).encode("utf-8")
+               f'<script type="module" src="/assets/v{BUNDLE_VERSION}/curated.js"></script>', preview).encode("utf-8")
     require(len(doc) <= MAX_PAGE, "rendered map exceeds page size limit")
     return doc
 
@@ -406,9 +440,10 @@ def write_site(path, assets, snapshots, preview=False):
     require(not path.exists(), "site output path already exists")
     with tempfile.TemporaryDirectory(dir=path.parent) as pending:
         output = Path(pending) / "site"
-        (output / "assets").mkdir(parents=True)
+        static_assets = output / "assets" / f"v{BUNDLE_VERSION}"
+        static_assets.mkdir(parents=True)
         for name in ("curated.js", "curated.css"):
-            shutil.copyfile(assets / name, output / "assets" / name)
+            shutil.copyfile(assets / name, static_assets / name)
         shutil.copytree(ROOT / "web/public/fonts", output / "fonts")
         shutil.copyfile(ROOT / "web/public/favicon.svg", output / "favicon.svg")
         cache = "Cache-Control: no-store, max-age=0"
@@ -426,7 +461,7 @@ def write_site(path, assets, snapshots, preview=False):
         for entry in snapshots:
             slug = str(slug_path(entry["slug"]))
             commit_date = dt.date.fromisoformat(entry["date"])
-            bundle = entry_bundle(entry)
+            bundle = entry["bundle"]
             overview = json.loads(b"".join(bundle[0]))
             file_count = len(overview["F"])
             listing.append(
@@ -438,7 +473,7 @@ def write_site(path, assets, snapshots, preview=False):
             (directory / "index.html").write_bytes(render_map_page(entry, bundle, overview, preview))
             components = directory / "chunks"
             components.mkdir()
-            save_chunks(components / static_chunk_key(entry, bundle), bundle)
+            save_chunks(components / static_chunk_key(entry), bundle)
         label = '<p class="curated-preview">Local fixture preview</p>' if preview else ""
         content = '<ul class="curated-list">' + "".join(listing) + "</ul>" if listing else "<p>No maps available.</p>"
         (output / "index.html").write_text(
@@ -620,10 +655,13 @@ def reserve_job(workspace, repository_id):
 
 def refresh(workspace, slug, binary, libraries):
     approval, head, snapshot = refresh_state(workspace, slug)
-    if snapshot is not None and snapshot["commit"] == head.commit:
-        entry_bundle(load_chunks(workspace, snapshot))
-        print(f"{slug} is already mapped at {head.commit}")
-        return
+    if snapshot is not None:
+        version = snapshot.get("bundle_version")
+        require(version is None or version == BUNDLE_VERSION, "unsupported snapshot bundle version")
+        if version == BUNDLE_VERSION and snapshot["commit"] == head.commit:
+            load_chunks(workspace, snapshot)
+            print(f"{slug} is already mapped at {head.commit}")
+            return
     binary, libraries = binary.resolve(strict=True), libraries.resolve(strict=True)
     reserve_job(workspace, approval["id"])
     with tempfile.TemporaryDirectory(dir=workspace) as directory:
@@ -672,8 +710,7 @@ def stage(workspace, assets, allowlist):
                 withdrawn = True
                 print(f"{slug} withdrawn locally: {error}", file=sys.stderr)
                 continue
-            entry = load_chunks(workspace, snapshot)
-            yield {**entry, "bundle": entry_bundle(entry)}
+            yield load_chunks(workspace, snapshot)
 
     write_site(workspace / "site", assets, snapshots())
     return 2 if withdrawn else 0

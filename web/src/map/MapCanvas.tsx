@@ -61,6 +61,7 @@ interface MapCanvasProps {
   /** Issue #82 C2: every district's symbols document React currently has --
    * see data/queries.ts's useDistrictSymbolsMap. */
   districtSymbols: ReadonlyMap<number, DistrictSymbols>;
+  districtReferences?: MapRenderState["districtReferences"];
   selHSym: number | null;
   /** docs/UX.md §3.3: the real chrome around the map (MapRenderer's
    * FrameInsets doc comment). */
@@ -95,6 +96,7 @@ export function MapCanvas({
   folderLabels,
   activeDirectory,
   districtSymbols,
+  districtReferences,
   selHSym,
   insets,
   callbacks,
@@ -206,6 +208,7 @@ export function MapCanvas({
       folderLabels,
       activeDirectory,
       districtSymbols,
+      districtReferences,
       selHSym,
     };
     renderer.fit(false, state);
@@ -251,10 +254,11 @@ export function MapCanvas({
       folderLabels,
       activeDirectory,
       districtSymbols,
+      districtReferences,
       selHSym,
     };
     renderer.render(state);
-  }, [doc, lens, lensRoads, lensComparison, impactFiles, impactDistricts, geo, layer, sel, selSym, selD, route, packageGrouping, districtPaths, folderFiles, folderOnlyIslands, folderLabels, activeDirectory, districtSymbols, selHSym]);
+  }, [doc, lens, lensRoads, lensComparison, impactFiles, impactDistricts, geo, layer, sel, selSym, selD, route, packageGrouping, districtPaths, folderFiles, folderOnlyIslands, folderLabels, activeDirectory, districtSymbols, districtReferences, selHSym]);
 
   // docs/UX.md §3.3: new chrome insets (a sheet detent, a resize) reach the
   // renderer without moving the camera -- MapView decides when a move is

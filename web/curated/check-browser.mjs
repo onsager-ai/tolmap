@@ -1,10 +1,54 @@
 import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { chromium, errors as playwrightErrors } from "playwright";
+import { createServer } from "vite";
 
 const [base, output] = process.argv.slice(2);
 const browser = await chromium.launch();
 const path = "/onsager-ai/tolmap/";
+
+async function checkReferenceLoadOrders() {
+  // Use the production adapter and renderer's rollup against the served
+  // first-party fixture. This checks network arrival order independently of
+  // camera-driven requests, which vary by viewport.
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const vite = await createServer({
+    root, configFile: false, resolve: { alias: { "@": `${root}src` } },
+    server: { middlewareMode: true, hmr: false, watch: null },
+  });
+  try {
+    const { districtReferenceReader, incomingSources } = await vite.ssrLoadModule("/src/curated/references.ts");
+    const { rollReferences } = await vite.ssrLoadModule("/src/map/symbolCards.ts");
+    const html = await (await fetch(base + path)).text();
+    const index = JSON.parse(html.match(/id="curated-data">(.*?)<\/script>/)[1]);
+    const component = async (name, count) => {
+      const parts = await Promise.all(Array.from({ length: count }, (_, i) =>
+        fetch(base + index.root + `${name}-${i}.part`).then((response) => response.text())));
+      return JSON.parse(parts.join(""));
+    };
+    const overview = await component("map", index.mapParts);
+    const shard = async (district) => {
+      const name = `d${district}`;
+      const count = Number(await (await fetch(base + index.root + `${name}.json`)).text());
+      return { ...await component(name, count), kinds: overview.symbol_edge_kinds };
+    };
+    const [target, source] = await Promise.all([shard(0), shard(1)]);
+    assert.deepEqual(incomingSources(target, 765), new Set([1])); // schema.rs::symbol_edge_kinds
+    for (const order of [[[0, target], [1, source]], [[1, source], [0, target]]]) {
+      const read = districtReferenceReader(new Map(order));
+      const result = (district, global) => {
+        const decoded = read(district);
+        return rollReferences(decoded, decoded.globalToLocal.get(global), new Set([765, 1215]));
+      };
+      assert.equal(result(0, 765).in.get("s:1215"), 1);
+      assert.equal(result(1, 1215).out.get("s:765"), 1);
+    }
+    console.log("Cross-district schema.rs::symbol_edge_kinds references match in both district load orders");
+  } finally {
+    await vite.close();
+  }
+}
 
 async function logHitTimeout(page, width, selector, keys) {
   const diagnostic = await page.evaluate(({ selector, keys }) => {
@@ -85,6 +129,7 @@ async function hit(page, width, selector, keys = null) {
 }
 
 try {
+  await checkReferenceLoadOrders();
   for (const width of [390, 1280, 728]) {
     const phone = width === 390;
     const page = await browser.newPage({
@@ -159,8 +204,10 @@ try {
       const symbolDetails = page.getByRole("article", { name: "Symbol details" });
       await symbolDetails.getByRole("heading", { name: "solve", exact: true }).waitFor({ state: "attached" });
       await symbolDetails.getByText("src/parcels.rs", { exact: false }).waitFor({ state: "attached" });
-      assert(districtRequests.some((pathname) => /\/[a-f0-9]{40}-v2\/d0\.json$/.test(pathname)));
-      assert(districtRequests.some((pathname) => /\/[a-f0-9]{40}-v2\/d0-0\.part$/.test(pathname)));
+      assert(districtRequests.some((pathname) => /\/[a-f0-9]{40}-v3\/d0\.json$/.test(pathname)));
+      assert(districtRequests.some((pathname) => /\/[a-f0-9]{40}-v3\/d0-0\.part$/.test(pathname)));
+      await mapSvg.locator("path[data-symref='in']").first().waitFor({ state: "attached" });
+      await mapSvg.locator("path[data-symref='out']").first().waitFor({ state: "attached" });
       await page.screenshot({ path: `${output}/tolmap-${width}-parcels-solve.png` });
       await tap(await hit(page, width, schemaFootprint));
       await schemaHeading.waitFor({ state: "attached" });

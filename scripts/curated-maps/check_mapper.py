@@ -147,50 +147,55 @@ def symbol_edge_documents():
         "F": ["left.py", "right.py", "other.py"],
         "N": [[district] + [0] * 10 for district in range(3)],
         "districts": {str(district): {} for district in range(3)},
+        "bundle_version": mapper.BUNDLE_VERSION, "symbol_edge_kinds": mapper.EDGE_KINDS,
+        "S": {}, "U": {},
     }
     rows = [[file, name, 1, 1, 1, -1, 1] for file, name in (
         (0, "caller"), (0, "local"), (1, "remote"),
     )]
 
-    def district(d, indices, edges):
+    def district(d, indices, edges, incoming):
         return {
             "district": d, "files": [d], "symbol_indices": indices,
             "symbols": [rows[i] for i in indices], "edges": edges,
-            "kinds": ["unknown", "call", "extends"], "module_code_lines": {},
+            "bundle_version": mapper.BUNDLE_VERSION, "incoming": incoming, "module_code_lines": {},
         }
 
-    # A local edge occurs once. Mirrored edges preserve direction, kind and
-    # occurrence count. A three-column legacy edge has kind index zero.
-    left = district(0, [0, 1, 2], [[0, 1, 1], [0, 2, 4], [0, 2, 5, 1]])
-    right = district(1, [0, 2], [[0, 2, 4, 0], [0, 2, 5, 1]])
-    return {0: overview, 1: left, 2: right, 3: district(2, [], [])}
+    # The two directions are independent. Distinct kinds may share endpoints.
+    left = district(0, [0, 1, 2], [[0, 1, 1, 0], [0, 2, 4, 2], [0, 2, 5, 1]], {"0": [1]})
+    right = district(1, [0, 2], [[2, 0, 7, 1]], {"2": [0]})
+    return {0: overview, 1: left, 2: right, 3: district(2, [], [], {})}
 
 
 def check_symbol_edges():
     documents = symbol_edge_documents()
-    left, right, other = (documents[i] for i in (1, 2, 3))
+    overview, left, right, other = (documents[i] for i in range(4))
 
-    def validate(changes):
-        return mapper.validate_bundle({component: mapper.split_document(doc)
-                                       for component, doc in {**documents, **changes}.items()})
+    def bundle(docs):
+        return {component: mapper.split_document(doc) for component, doc in docs.items()}
 
-    validate({})
-    for edges in (
-        [*left["edges"], [0, 1, 2, 0]],  # Duplicate local edge, even with a different count.
-        [*left["edges"], [0, 2, 4, 0]],  # Duplicate mirrored edge, even with a four-column spelling.
+    for components in ([0, 1, 2, 3], [0, 2, 1, 3]):
+        mapper.validate_bundle(bundle({i: documents[i] for i in components}))
+
+    for bad, component in (
+        ({**overview, "bundle_version": 2}, 0),
+        ({**overview, "symbol_edge_kinds": ["unknown", "extends", "call"]}, 0),
+        ({**left, "kinds": mapper.EDGE_KINDS}, 1),
+        ({**left, "edges": [*left["edges"], [0, 2, 9, 1]]}, 1),
+        ({**left, "edges": [*left["edges"], [0, 2, 1, 99]]}, 1),
+        ({**left, "edges": [*left["edges"], [0, 99, 1, 1]]}, 1),
+        ({**left, "edges": [[0, 1, 0, 0], *left["edges"][1:]]}, 1),
+        ({**left, "edges": [[0, 1, 2**53 - 1, 0], *left["edges"][1:]]}, 1),
+        ({**left, "files": [1]}, 1),
+        ({**left, "incoming": {"0": [1, 1]}}, 1),
+        ({**left, "incoming": {"2": [1]}}, 1),
+        ({**left, "incoming": {"0": [1, 2]}}, 1),
+        ({**right, "incoming": {}}, 2),
+        ({**right, "edges": [*right["edges"], left["edges"][2]]}, 2),
+        ({**right, "symbol_indices": [0, 3], "edges": [[3, 0, 7, 1]], "incoming": {"3": [0]}}, 2),
+        ({**other, "symbol_indices": [0], "symbols": [left["symbols"][0]]}, 3),
     ):
-        refuses(lambda: validate({1: {**left, "edges": edges}}))
-    for replacement in (
-        [],  # Missing counterpart for the call edge. The other kind still needs both rows.
-        [[2, 0, 5, 1]],  # Reversed direction is a different key.
-        [[0, 2, 5, 2]],  # A different kind cannot mirror the call edge.
-        [[0, 2, 6, 1]],  # Same key, different count.
-    ):
-        refuses(lambda: validate({2: {**right, "edges": [right["edges"][0], *replacement]}}))
-    refuses(lambda: validate({
-        3: {**other, "symbol_indices": right["symbol_indices"], "symbols": right["symbols"],
-            "edges": [right["edges"][1]]},
-    }))  # A third district cannot host either copy.
+        refuses(lambda: mapper.validate_bundle(bundle({**documents, component: bad})))
 
 
 def check_transfer():
@@ -200,7 +205,7 @@ def check_transfer():
         return struct.pack(">II", component, len(data)) + data
 
     fixture = next(curate.fixture_snapshots())
-    parts = curate.entry_bundle(fixture)
+    parts = fixture["bundle"]
     map_doc = {**json.loads(b"".join(parts[0])), "padding": "x" * (mapper.PART_BYTES + 1)}
     district = json.loads(b"".join(parts[1]))
     frames = []

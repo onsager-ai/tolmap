@@ -811,6 +811,36 @@ fn snapshot_files(files: &[String]) -> Result<BTreeMap<String, Vec<String>>> {
     Ok(selected)
 }
 
+// Diagnostics contain fixed fields. A start marker survives a signal in the phase.
+fn curated_phase<T>(
+    curated: bool,
+    language: LanguageKind,
+    phase: &str,
+    action: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if !curated {
+        return action();
+    }
+    let language = language.as_str();
+    eprintln!("TOLMAP_PHASE language={language} step={phase} status=started");
+    action().inspect_err(|error| {
+        let kind = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<std::io::Error>());
+        let status = match kind.map(std::io::Error::kind) {
+            Some(std::io::ErrorKind::StorageFull) => "storage_full",
+            Some(std::io::ErrorKind::FileTooLarge) => "file_too_large",
+            Some(std::io::ErrorKind::OutOfMemory) => "out_of_memory",
+            Some(std::io::ErrorKind::InvalidData) => "invalid_data",
+            Some(std::io::ErrorKind::PermissionDenied) => "permission_denied",
+            Some(std::io::ErrorKind::NotFound) => "not_found",
+            Some(_) => "io_error",
+            None => "mapper_error",
+        };
+        eprintln!("TOLMAP_PHASE language={language} step={phase} status={status}");
+    })
+}
+
 fn build_selected_sources(
     repo: &Path,
     sources: &[(String, LanguageKind)],
@@ -855,22 +885,24 @@ fn build_selected_sources(
         // RefsMode and InstallMode are consumed later, after raw parsing and
         // source resolution, by apply_scip_references; they cannot affect
         // these records and therefore stay out of their provenance keys.
-        let files = match selected {
-            Some(files) => files[language.as_str()].clone(),
-            None => source_files_with_hidden(repo, pkg, *language, curated)?,
-        };
+        let files = curated_phase(curated, *language, "enumerate", || match selected {
+            Some(files) => Ok(files[language.as_str()].clone()),
+            None => source_files_with_hidden(repo, pkg, *language, curated),
+        })?;
         let enumerated = files.len();
         let (parsed, raw, collection_time, steps) =
-            parse_selected_files(repo, pkg, *language, files, spool.as_mut(), progress)?;
+            curated_phase(curated, *language, "parse", || {
+                parse_selected_files(repo, pkg, *language, files, spool.as_mut(), progress)
+            })?;
         let parsed_count = parsed.len();
         symbol_collection += collection_time;
         collect_steps.add(&steps);
         let graph_started = Instant::now();
         let resolve_stage =
             progress.stage(crate::progress::StageId::Resolve, Some(parsed.len() as u64));
-        let intermediate = match language {
+        let intermediate = curated_phase(curated, *language, "resolve", || match language {
             LanguageKind::Python => {
-                parse_python_with_progress(repo, pkg, parsed, raw, &resolve_stage)?
+                parse_python_with_progress(repo, pkg, parsed, raw, &resolve_stage)
             }
             LanguageKind::Go | LanguageKind::TypeScript => parse_multi_with_progress(
                 repo,
@@ -882,9 +914,9 @@ fn build_selected_sources(
                     .as_ref()
                     .expect("multi-language source has an index"),
                 &resolve_stage,
-            )?,
-            LanguageKind::Rust => rust::resolve(repo, pkg, parsed, raw, &resolve_stage)?,
-        };
+            ),
+            LanguageKind::Rust => rust::resolve(repo, pkg, parsed, raw, &resolve_stage),
+        })?;
         if curated {
             eprintln!(
                 "TOLMAP_COVERAGE language={} enumerated={enumerated} parsed={parsed_count} resolved={}",

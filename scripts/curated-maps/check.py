@@ -99,17 +99,20 @@ def check_site(root, assets):
     assert not (preview / "api").exists() and not (preview / "maps").exists()
     specimen = {"slug": "test/map", "commit": "a" * 40, "date": "2026-01-01",
                 "map": {"F": ["</script><script>active</script>"], "N": [[0] * 11], "districts": {"0": {}}}, "symbols": {}}
+    specimen["bundle"] = curate.fixture_bundle(specimen["map"], specimen["symbols"])
     curate.write_site(root / "escape", assets, [specimen])
     escaped = (root / "escape/test/map/index.html").read_text()
     assert "</script><script>active</script>" not in escaped
-    part = root / "escape/test/map/chunks" / specimen["commit"] / "map-0.part"
+    part = root / "escape/test/map/chunks" / curate.static_chunk_key(specimen) / "map-0.part"
     assert b"</script><script>active</script>" in part.read_bytes()
 
     workspace = root / "workspace"
     cache = curate.snapshot_path(workspace, fixture["slug"])
     cache.parent.mkdir(parents=True)
     tree = "a" * 40
-    curate.write_json(cache, {**fixture, "repository_id": 1, "languages": ["rs"], "tree": tree})
+    manifest = {key: fixture[key] for key in ("slug", "commit", "date")}
+    curate.save_snapshot(workspace, {**manifest, "repository_id": 1, "languages": ["rs"], "tree": tree},
+                         fixture["bundle"])
     allowlist = {fixture["slug"]: {"id": 1, "languages": ["rs"]}}
     with patch.object(curate, "eligible", return_value=curate.Pin(fixture["commit"], tree, fixture["date"], {})):
         assert curate.stage(workspace, assets, allowlist) == 0
@@ -128,7 +131,7 @@ def check_site(root, assets):
         assert curate.stage(workspace, assets, allowlist) == 2
     assert not cache.exists() and not (site / "onsager-ai/tolmap").exists()
     assert "No maps available." in (site / "index.html").read_text()
-    curate.write_json(cache, fixture)
+    curate.write_json(cache, manifest)
     curate.write_json(workspace / "opt-outs.json", {fixture["slug"]: 1})
     assert curate.stage(workspace, assets, allowlist) == 2
     assert not cache.exists() and not (site / "onsager-ai/tolmap").exists()

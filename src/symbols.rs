@@ -2376,6 +2376,25 @@ pub(crate) fn mapped_symbols(
 
 impl SymbolsDocument {
     pub fn district(&self, map: &MapDocument, district: usize) -> Option<DistrictSymbols> {
+        self.project_district(map, district, false)
+    }
+
+    /// Curated bundles carry the legend once, in the overview, and assign
+    /// each directed edge to the district that owns its source.
+    pub fn source_owned_district(
+        &self,
+        map: &MapDocument,
+        district: usize,
+    ) -> Option<DistrictSymbols> {
+        self.project_district(map, district, true)
+    }
+
+    fn project_district(
+        &self,
+        map: &MapDocument,
+        district: usize,
+        source_owned: bool,
+    ) -> Option<DistrictSymbols> {
         if !map.districts.contains_key(&district.to_string()) {
             return None;
         }
@@ -2395,7 +2414,9 @@ impl SymbolsDocument {
         let edges = self
             .edges
             .iter()
-            .filter(|e| symbol_indices.contains(&e[0]) || symbol_indices.contains(&e[1]))
+            .filter(|e| {
+                symbol_indices.contains(&e[0]) || (!source_owned && symbol_indices.contains(&e[1]))
+            })
             .copied()
             .collect::<Vec<_>>();
         for e in &edges {
@@ -2437,7 +2458,11 @@ impl SymbolsDocument {
             symbol_indices,
             symbols,
             edges,
-            kinds: self.kinds.clone(),
+            kinds: if source_owned {
+                Vec::new()
+            } else {
+                self.kinds.clone()
+            },
             module_code_lines,
             symbol_rings,
             module_rings,

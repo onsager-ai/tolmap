@@ -6,15 +6,19 @@ import { D_, symbolsOf } from "@/map/geometry";
 import { buildPackageLayout } from "@/map/packageLayout";
 import { KIND } from "@/map/constants";
 import { KIND_NAMES } from "@/map/symbolCards";
-import type { DistrictSymbols, MapDocument } from "@/types";
+import type { MapDocument } from "@/types";
 import "@/index.css";
+import { BUNDLE_VERSION, districtReferenceReader, incomingSources, type CuratedDistrict } from "./references";
 import "./style.css";
 
 interface MapIndex {
   root: string;
   mapParts: number;
   hierarchical: boolean;
+  version: number;
 }
+
+type CuratedOverview = MapDocument & { bundle_version: number; symbol_edge_kinds: string[] };
 
 const PART_BYTES = 1024 * 1024;
 const MAX_PARTS = 32;
@@ -55,11 +59,12 @@ type Selection =
 const margins = { left: 14, right: 14, top: 18, bottom: 60 };
 const insets = { frame: margins, safe: margins, centreInSafe: true };
 
-function CuratedMap({ doc, index }: { doc: MapDocument; index: MapIndex }) {
+function CuratedMap({ doc, index }: { doc: CuratedOverview; index: MapIndex }) {
   const canvas = useRef<MapCanvasHandle>(null);
   const [selected, setSelected] = useState<Selection | null>(null);
-  const [districtSymbols, setDistrictSymbols] = useState<ReadonlyMap<number, DistrictSymbols>>(() => new Map());
-  const [failedDistrict, setFailedDistrict] = useState<number | null>(null);
+  const [districtSymbols, setDistrictSymbols] = useState<ReadonlyMap<number, CuratedDistrict>>(() => new Map());
+  const [failedDistricts, setFailedDistricts] = useState<ReadonlySet<number>>(() => new Set());
+  const readReferences = useMemo(() => districtReferenceReader(districtSymbols), [districtSymbols]);
   const pending = useRef(new Set<number>());
   const [query, setQuery] = useState("");
   const layout = useMemo(() => buildPackageLayout(doc), [doc]);
@@ -98,7 +103,12 @@ function CuratedMap({ doc, index }: { doc: MapDocument; index: MapIndex }) {
   async function loadDistrict(district: number) {
     if (!index.hierarchical || districtSymbols.has(district) || pending.current.has(district)) return;
     pending.current.add(district);
-    setFailedDistrict(null);
+    setFailedDistricts((failed) => {
+      if (!failed.has(district)) return failed;
+      const remaining = new Set(failed);
+      remaining.delete(district);
+      return remaining;
+    });
     try {
       const name = `d${district}`;
       const response = await fetch(`${index.root}${name}.json`);
@@ -118,11 +128,15 @@ function CuratedMap({ doc, index }: { doc: MapDocument; index: MapIndex }) {
         count += new TextDecoder().decode(value);
       }
       if (!/^\d{1,2}$/.test(count)) throw new Error("Invalid district part count");
-      const data = await loadParts<DistrictSymbols>(index.root, name, Number(count));
-      if (data.district !== district) throw new Error("District data mismatch");
-      setDistrictSymbols((loaded) => new Map(loaded).set(district, data));
+      const data = await loadParts<Omit<CuratedDistrict, "kinds">>(index.root, name, Number(count));
+      if (data.district !== district || data.bundle_version !== BUNDLE_VERSION || "kinds" in data) {
+        throw new Error("District data mismatch");
+      }
+      setDistrictSymbols((loaded) => new Map(loaded).set(district, {
+        ...data, kinds: doc.symbol_edge_kinds,
+      }));
     } catch {
-      setFailedDistrict(district);
+      setFailedDistricts((failed) => new Set(failed).add(district));
     } finally {
       pending.current.delete(district);
     }
@@ -131,8 +145,9 @@ function CuratedMap({ doc, index }: { doc: MapDocument; index: MapIndex }) {
   function selectHierSymbol(index: number) {
     for (const data of districtSymbols.values()) {
       const row = data.symbols[data.symbol_indices.indexOf(index)];
-      if (row) {
+      if (row && data.district === D_(doc, row[0])) {
         setSelected({ file: row[0], global: index });
+        for (const source of incomingSources(data, index)) void loadDistrict(source);
         return;
       }
     }
@@ -169,6 +184,7 @@ function CuratedMap({ doc, index }: { doc: MapDocument; index: MapIndex }) {
           folderOnlyIslands={false}
           folderLabels={layout.folderLabels}
           districtSymbols={districtSymbols}
+          districtReferences={readReferences}
           selHSym={global}
           insets={insets}
           callbacks={{
@@ -200,8 +216,10 @@ function CuratedMap({ doc, index }: { doc: MapDocument; index: MapIndex }) {
             ))}
           </ul>
         ) : <p role="status">No matching files</p>)}
-        {failedDistrict != null && (
-          <button type="button" onClick={() => { void loadDistrict(failedDistrict); }}>
+        {failedDistricts.size > 0 && (
+          <button type="button" onClick={() => {
+            for (const district of failedDistricts) void loadDistrict(district);
+          }}>
             Retry loading district symbols
           </button>
         )}
@@ -259,8 +277,13 @@ if (container && data?.textContent) {
   const index = JSON.parse(data.textContent) as MapIndex;
   const root = createRoot(container);
   root.render(<p role="status">Loading map…</p>);
-  void loadParts<MapDocument>(index.root, "map", index.mapParts).then(
-    (doc) => root.render(<CuratedMap doc={doc} index={index} />),
-    () => root.render(<p role="alert">Map data unavailable. Reload to try again.</p>),
-  );
+  const showUnavailable = () => root.render(<p role="alert">Map data unavailable. Reload to try again.</p>);
+  if (index.version !== BUNDLE_VERSION) {
+    showUnavailable();
+  } else {
+    void loadParts<CuratedOverview>(index.root, "map", index.mapParts).then((doc) => {
+      if (doc.bundle_version !== BUNDLE_VERSION) throw new Error("Map version mismatch");
+      root.render(<CuratedMap doc={doc} index={index} />);
+    }).catch(showUnavailable);
+  }
 }

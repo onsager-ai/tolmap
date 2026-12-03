@@ -1,16 +1,35 @@
 //! Offline mapper handoff. Each frame carries a bounded part of the map or
 //! one district's symbols. The host never opens sandbox-created paths.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
 use tolmap::extract::LanguageKind;
+use tolmap::schema::{DistrictSymbols, MapDocument};
 
-const MAGIC: &[u8] = b"TOLMAP1\n";
+const MAGIC: &[u8] = b"TOLMAP3\n";
+const BUNDLE_VERSION: u32 = 3;
 const PART_BYTES: usize = 1024 * 1024;
 const END: u32 = u32::MAX;
+
+#[derive(Serialize)]
+struct Overview<'a> {
+    bundle_version: u32,
+    symbol_edge_kinds: &'a [String],
+    #[serde(flatten)]
+    map: &'a MapDocument,
+}
+
+#[derive(Serialize)]
+struct DistrictPart {
+    bundle_version: u32,
+    incoming: BTreeMap<usize, BTreeSet<usize>>,
+    #[serde(flatten)]
+    symbols: DistrictSymbols,
+}
 
 pub fn build_and_export(source: &Path, languages: &[LanguageKind], out: &Path) -> Result<()> {
     let (mut map, symbols) = tolmap::geometry::build_curated(source, languages, out)?;
@@ -20,7 +39,28 @@ pub fn build_and_export(source: &Path, languages: &[LanguageKind], out: &Path) -
     map.uses.clear();
     let mut stream = io::BufWriter::new(io::stdout().lock());
     stream.write_all(MAGIC)?;
-    write_document(&mut stream, 0, &map)?;
+    write_document(
+        &mut stream,
+        0,
+        &Overview {
+            bundle_version: BUNDLE_VERSION,
+            symbol_edge_kinds: &symbols.kinds,
+            map: &map,
+        },
+    )?;
+    let mut incoming = BTreeMap::<usize, BTreeMap<usize, BTreeSet<usize>>>::new();
+    for &[source, target, ..] in &symbols.edges {
+        let from = map.nodes[symbols.symbols[source].0 .0].district();
+        let to = map.nodes[symbols.symbols[target].0 .0].district();
+        if from != to {
+            incoming
+                .entry(to)
+                .or_default()
+                .entry(target)
+                .or_default()
+                .insert(from);
+        }
+    }
     let mut districts = map
         .districts
         .keys()
@@ -33,9 +73,17 @@ pub fn build_and_export(source: &Path, languages: &[LanguageKind], out: &Path) -
             .filter(|&component| component != END)
             .context("district ID does not fit export")?;
         let doc = symbols
-            .district(&map, id as usize)
+            .source_owned_district(&map, id as usize)
             .context("missing district symbols")?;
-        write_document(&mut stream, component, &doc)?;
+        write_document(
+            &mut stream,
+            component,
+            &DistrictPart {
+                bundle_version: BUNDLE_VERSION,
+                incoming: incoming.remove(&(id as usize)).unwrap_or_default(),
+                symbols: doc,
+            },
+        )?;
     }
     write_frame(&mut stream, END, &[])?;
     stream.flush()?;
