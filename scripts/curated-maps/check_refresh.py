@@ -13,7 +13,7 @@ from unittest.mock import patch
 import curate
 from check import interrupted, refuses
 from check_mapper import source_tree, synthetic_sources
-from mapper import MARKER
+from mapper import MARKER, MAX_PAGE
 
 
 SLUG = "test/map"
@@ -93,6 +93,14 @@ def check_refresh(root, binary, libraries):
     def stage():
         return command("stage", "--assets", str(assets))
 
+    real_write_json = curate.write_json
+    withdrawals = workspace / "withdrawn-repository-ids.json"
+
+    def interrupt_withdrawal_record(path, *args):
+        if path == withdrawals:
+            raise KeyboardInterrupt
+        return real_write_json(path, *args)
+
     real_run = subprocess.run
     with (patch.object(curate, "ALLOWLIST", allowlist),
           patch.object(curate, "api", side_effect=remote.api),
@@ -138,10 +146,48 @@ def check_refresh(root, binary, libraries):
         assert len(remote.requests) == 2  # The failed build consumed its reservation.
         assert stage() == 0 and cache.read_bytes() == first
 
+        # The compact snapshot fits. Escaping '<' in the HTML pushes the page over the cap.
+        candidate = {"map": {**snapshot["map"], "fixture": "<" * 1024}, "symbols": snapshot["symbols"]}
+        compact = json.dumps(candidate, separators=(",", ":")).encode()
+        candidate["map"]["fixture"] += "x" * (MAX_PAGE - len(compact) - 4096)
+        compact = json.dumps(candidate, separators=(",", ":")).encode()
+        assert len(compact) == MAX_PAGE - 4096
+        curate.write_json(root / "candidate.json", {**snapshot, **candidate})
         curate.write_json(ledger, {"2000-01-01": [7]})
-        assert refresh() == 0 and len(remote.requests) == 3
-        assert curate.read_json(cache)["commit"] == remote.head
+        with patch.object(curate, "map_offline", return_value=compact):
+            try:
+                refresh()
+            except curate.Refused as error:
+                assert str(error) == "rendered map exceeds page size limit"
+            else:
+                raise AssertionError("expected refresh to reject the oversized HTML")
+        assert len(remote.requests) == 3 and cache.read_bytes() == first
         assert page.read_bytes() == original_page
+        refuses(refresh)
+        assert len(remote.requests) == 3  # Rendering failure also consumes the reservation.
+        assert stage() == 0 and page.read_bytes() == original_page
+
+        # Before acquisition, losing approval detaches the site even if recording is interrupted.
+        pending = workspace / "detached-withdrawals" / SLUG / "7"
+        curate.write_json(allowlist, {})
+        with patch.object(curate, "write_json", side_effect=interrupt_withdrawal_record):
+            interrupted(refresh)
+        assert len(remote.requests) == 3 and cache.read_bytes() == first
+        assert not (workspace / "site").exists()
+        assert (pending / SLUG / "index.html").read_bytes() == original_page
+        assert not withdrawals.exists()
+
+        # Restoring approval must not let stage publish the interrupted withdrawal's snapshot.
+        curate.write_json(allowlist, {SLUG: APPROVAL})
+        assert stage() == 2
+        assert not cache.exists() and not page.exists() and not pending.exists()
+        assert curate.read_json(withdrawals) == {SLUG: 7}
+        assert not (workspace / "opt-outs.json").exists()
+
+        curate.write_json(ledger, {"2000-01-01": [7]})
+        assert refresh() == 0 and len(remote.requests) == 4
+        assert curate.read_json(cache)["commit"] == remote.head
+        assert not page.exists()
         assert stage() == 0 and remote.head.encode() in page.read_bytes()
 
         remote.blobs["unit1.py"] += b"\nextra = 2\n"
@@ -155,12 +201,23 @@ def check_refresh(root, binary, libraries):
             remote.commit()
             return payload
 
-        with patch.object(curate, "map_offline", side_effect=opt_out_during_map):
-            refuses(refresh)
-        assert len(remote.requests) == 4 and not cache.exists() and not page.exists()
-        assert curate.read_json(workspace / "withdrawn-repository-ids.json") == {SLUG: 7}
+        rmtree = curate.shutil.rmtree
+
+        def interrupt_withdrawal_cleanup(path, *args, **kwargs):
+            if path == pending:
+                (pending / SLUG / "index.html").unlink()
+                raise KeyboardInterrupt
+            return rmtree(path, *args, **kwargs)
+
+        with (patch.object(curate, "map_offline", side_effect=opt_out_during_map),
+              patch.object(curate.shutil, "rmtree", side_effect=interrupt_withdrawal_cleanup)):
+            interrupted(refresh)
+        assert len(remote.requests) == 5 and not cache.exists() and not (workspace / "site").exists()
+        assert pending.exists()
         refuses(refresh)
-        assert len(remote.requests) == 4  # Opt-out is checked before acquisition, too.
+        assert not pending.exists() and not (workspace / "opt-outs.json").exists()
+        assert curate.read_json(withdrawals) == {SLUG: 7}
+        assert len(remote.requests) == 5  # Opt-out is checked before acquisition, too.
 
         # Recover the immutable ID from the withdrawal even if the approval
         # has already been removed, then reject an approval at a new slug.
