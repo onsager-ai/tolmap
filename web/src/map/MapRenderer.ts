@@ -180,6 +180,7 @@ export interface MapRenderState {
   impactFiles?: readonly string[];
   impactDistricts?: readonly number[];
   doc: MapDocument;
+  testFiles?: ReadonlySet<number>;
   geo: Geo;
   layer: Layer;
   sel: number | null;
@@ -199,6 +200,8 @@ export interface MapRenderState {
    * a missing one via `onNeedSymbols` and degrades silently until it
    * arrives (scope item 1's "must degrade silently"). */
   districtSymbols: ReadonlyMap<number, DistrictSymbols>;
+  /** The curated reader resolves its source-owned edge shards on demand. */
+  districtReferences?: (district: number) => DecodedDistrictSymbols | undefined;
   /** A GLOBAL hierarchical-symbol index (docs/API.md's `symbol_indices`
    * space) -- MapSearch's new `hsym` param, distinct from `selSym` (the
    * map's own parity-constrained `S` list, untouched by this feature). */
@@ -3607,7 +3610,10 @@ export class MapRenderer {
       }
       this.symDecodedByDistrict.set(d, decoded);
       for (let local = 0; local < raw.symbols.length; local++) {
-        this.symLocalByGlobal.set(raw.symbol_indices[local], { decoded, local });
+        const global = raw.symbol_indices[local];
+        if (this.state!.districtReferences && this.symLocalByGlobal.has(global)
+            && D_(this.state!.doc, raw.symbols[local][0]) !== d) continue;
+        this.symLocalByGlobal.set(global, { decoded, local });
       }
     }
     for (const d of neededDistricts) {
@@ -4034,7 +4040,10 @@ export class MapRenderer {
     const entry = active != null ? this.symLocalByGlobal.get(active) : undefined;
     if (this.gRoadsFade) this.gRoadsFade.style.opacity = entry ? "0.12" : "";
     if (!entry) return;
-    const { decoded, local } = entry;
+    const district = D_(this.state!.doc, entry.decoded.raw.symbols[entry.local][0]);
+    const decoded = this.state!.districtReferences?.(district) ?? entry.decoded;
+    const local = decoded.globalToLocal.get(active!);
+    if (local == null) return;
     const { out, in: inn } = rollReferences(decoded, local, this.symVisible);
     const meScreen = this.symScreenAnchor.get(active!) ?? (() => {
       const p = fileXY(this.state!.doc, this.state!.geo, decoded.raw.symbols[local][0]);
@@ -4047,7 +4056,7 @@ export class MapRenderer {
         if (a) return a;
         const e2 = this.symLocalByGlobal.get(idNum);
         if (!e2) return null;
-        const p = fileXY(this.state!.doc, this.state!.geo, decoded.raw.symbols[e2.local][0]);
+        const p = fileXY(this.state!.doc, this.state!.geo, e2.decoded.raw.symbols[e2.local][0]);
         return [this.X(p[0]), this.Y(p[1])];
       }
       const p = fileXY(this.state!.doc, this.state!.geo, idNum);
@@ -4295,6 +4304,7 @@ export class MapRenderer {
         // footprint is actually on screen, hiding labels for no reason.
         if (!this.hasFootprints && geo !== "t" && !alwaysDrawn.has(i) && this.dotFactor(i) <= 0) continue;
         const basename = this.fileBasenames[i];
+        const label = this.state!.testFiles?.has(i) ? `${basename} · Test` : basename;
         const repeatKey = `${D_(doc, i)}\0${basename}`;
         if (this.repeatedBasenames.has(repeatKey) && shownRepeated.has(repeatKey)) continue;
         const p = this.anchor(i);
@@ -4304,10 +4314,10 @@ export class MapRenderer {
         // The anchor test above lets a long name run off the map's edge;
         // drop it rather than clip it on every profile.
         if (reserveMarkers) {
-          const halfWidth = (basename.length * MONO_LABEL_PX * 0.62) / 2;
+          const halfWidth = (label.length * MONO_LABEL_PX * 0.62) / 2;
           if (x - halfWidth < 0 || x + halfWidth > this.VW || y - 9 - MONO_LABEL_PX * 1.25 < 0) continue;
         }
-        if (put(x, y - 9, basename, MONO_LABEL_PX, 0.82, undefined, undefined, i)) {
+        if (put(x, y - 9, label, MONO_LABEL_PX, 0.82, undefined, undefined, i)) {
           n++;
           if (this.repeatedBasenames.has(repeatKey)) shownRepeated.add(repeatKey);
         }

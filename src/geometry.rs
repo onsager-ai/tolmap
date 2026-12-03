@@ -491,18 +491,58 @@ pub fn build_multi_warm_with_progress(
 
 /// Build a cold map from a curator-staged, source-only tree. Acquisition,
 /// repository eligibility and process limits are owned by the curator script.
-pub fn build_curated(repo: &Path, languages: &[LanguageKind], out: &Path) -> Result<PathBuf> {
+pub fn build_curated(
+    repo: &Path,
+    languages: &[LanguageKind],
+    out: &Path,
+    include_tests: bool,
+) -> Result<(MapDocument, crate::schema::SymbolsDocument, Vec<usize>)> {
+    build_curated_with_progress(
+        repo,
+        languages,
+        out,
+        include_tests,
+        &crate::progress::Progress::silent(),
+    )
+}
+
+/// Curated build with pipeline progress for the offline exporter.
+pub fn build_curated_with_progress(
+    repo: &Path,
+    languages: &[LanguageKind],
+    out: &Path,
+    include_tests: bool,
+    progress: &crate::progress::Progress,
+) -> Result<(MapDocument, crate::schema::SymbolsDocument, Vec<usize>)> {
     let sources = languages
         .iter()
         .map(|language| (".".to_owned(), *language))
         .collect::<Vec<_>>();
-    let progress = crate::progress::Progress::silent();
-    let (graph, symbols) = extract::build_curated_with_symbols(repo, &sources, &progress)?;
-    let excluded_tests = extract::excluded_tests(repo, &sources)?;
+    progress.log("curated_extract_start");
+    let (graph, symbols) =
+        extract::build_curated_with_symbols(repo, &sources, include_tests, progress)?;
+    let tests = extract::test_paths(repo, &sources, true)?;
+    progress.log("curated_extract_end");
+    #[cfg(target_os = "linux")]
+    {
+        let (spool_bytes, segments) = symbols.storage_size();
+        let stats = rustix::fs::statvfs("/tmp")?;
+        let scratch_used = (stats.f_blocks - stats.f_bfree) * stats.f_frsize;
+        let graph_tests = graph
+            .nodes
+            .iter()
+            .filter(|node| tests.contains(&node.file))
+            .count();
+        eprintln!(
+            "TOLMAP_CURATED phase=extracted scratch_used={scratch_used} spool_bytes={spool_bytes} segments={segments} graph_files={} graph_tests={graph_tests}",
+            graph.nodes.len(),
+        );
+    }
     let nodes = graph.nodes.clone();
-    let output = build_from_graph_with_exclusions(
+    progress.log("curated_prepare_start");
+    let map = prepare_map(
         graph,
-        Some(excluded_tests),
+        Some(if include_tests { 0 } else { tests.len() }),
         "map".to_owned(),
         out,
         1.1,
@@ -515,10 +555,32 @@ pub fn build_curated(repo: &Path, languages: &[LanguageKind], out: &Path) -> Res
             install: extract::InstallMode::Off,
         },
         None,
-        &progress,
+        progress,
     )?;
-    crate::symbols::write_sibling_with_progress(repo, &nodes, &output, symbols, &progress)?;
-    Ok(output)
+    let test_files = if include_tests {
+        map.files
+            .iter()
+            .enumerate()
+            .filter_map(|(index, file)| tests.contains(file).then_some(index))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let stats = rustix::fs::statvfs("/tmp")?;
+        let scratch_used = (stats.f_blocks - stats.f_bfree) * stats.f_frsize;
+        eprintln!(
+            "TOLMAP_CURATED phase=layout scratch_used={scratch_used} mapped_files={} mapped_tests={}",
+            map.files.len(),
+            test_files.len()
+        );
+    }
+    progress.log("curated_prepare_end");
+    progress.log("curated_symbols_start");
+    let symbols = crate::symbols::mapped_symbols(repo, &nodes, &map, symbols, progress)?;
+    progress.log("curated_symbols_end");
+    Ok((map, symbols, test_files))
 }
 
 /// Runs the pipeline (partition, naming, geometry, parcels) against an
@@ -592,6 +654,39 @@ pub(crate) fn build_from_graph_with_exclusions(
     previous_document: Option<&MapDocument>,
     progress: &crate::progress::Progress,
 ) -> Result<PathBuf> {
+    let document = prepare_map(
+        graph,
+        excluded_tests,
+        map_name,
+        out,
+        resolution,
+        features,
+        previous_document,
+        progress,
+    )?;
+    let write_stage = progress.stage(crate::progress::StageId::WriteMap, None);
+    let output = out.join(format!("{}.json", document.repo));
+    let bytes = serde_json::to_vec(&document)?;
+    let temporary = output.with_extension("json.tmp");
+    let byte_count = bytes.len() as u64;
+    fs::write(&temporary, bytes)?;
+    fs::rename(&temporary, &output)?;
+    write_stage.set(byte_count);
+    write_stage.finish();
+    Ok(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_map(
+    graph: GraphData,
+    excluded_tests: Option<usize>,
+    map_name: String,
+    out: &Path,
+    resolution: f64,
+    features: BuildFeatures,
+    previous_document: Option<&MapDocument>,
+    progress: &crate::progress::Progress,
+) -> Result<MapDocument> {
     let partitioner = LeidenFfi;
     let previous_membership = previous_document.map(|document| {
         document
@@ -705,17 +800,7 @@ pub(crate) fn build_from_graph_with_exclusions(
         document.file_neighbourhoods = Some(partition.file_ids.clone());
         document.neighbourhoods = Some(output.neighbourhoods);
     }
-    let write_stage = progress.stage(crate::progress::StageId::WriteMap, None);
-    fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
-    let output = out.join(format!("{}.json", document.repo));
-    let bytes = serde_json::to_vec(&document)?;
-    let temporary = output.with_extension("json.tmp");
-    let byte_count = bytes.len() as u64;
-    fs::write(&temporary, bytes)?;
-    fs::rename(&temporary, &output)?;
-    write_stage.set(byte_count);
-    write_stage.finish();
-    Ok(output)
+    Ok(document)
 }
 
 fn compact(

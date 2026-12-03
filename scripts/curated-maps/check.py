@@ -2,13 +2,19 @@
 
 import argparse
 import hashlib
+import io
+import json
+import os
+import signal
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 from unittest.mock import patch
 
 import curate
-from mapper import MARKER, MAX_SOURCE
+from check_mapper import symbol_edge_documents
+from mapper import MARKER, MAX_SOURCE, split_document, validate_bundle
 
 
 def refuses(action):
@@ -45,6 +51,17 @@ def check_input():
 
 
 def check_eligibility():
+    with patch.object(curate.urllib.request, "build_opener") as build_opener:
+        opener = build_opener.return_value
+        opener.open.side_effect = [io.BytesIO(b"{}"), io.BytesIO(b"{}")]
+        curate.api("test/map", token="fixture-token")
+        curate.api("test/map")
+        authenticated, anonymous = (call.args[0] for call in opener.open.call_args_list)
+        assert authenticated.full_url == anonymous.full_url == "https://api.github.com/repos/test/map"
+        assert authenticated.unredirected_hdrs == {"Authorization": "Bearer fixture-token"}
+        assert not anonymous.has_header("Authorization")
+        proxy, redirect = build_opener.call_args.args
+        assert proxy.proxies == {} and isinstance(redirect, curate.NoRedirect)
     slug = "test/map"
     approval = {"id": 7, "languages": ["py"]}
     commit, tree_id = "a" * 40, "b" * 40
@@ -70,6 +87,12 @@ def check_eligibility():
 def check_site(root, assets):
     fixtures = tuple(curate.fixture_snapshots())
     fixture = fixtures[0]
+    fixture_map = root / "fixture-map.json"
+    curate.write_json(fixture_map, fixture["map"])
+    malformed = iter((district + ".json", json.dumps(
+        {key: value for key, value in doc.items() if key != "symbol_indices"}
+    ).encode()) for district, doc in fixture["symbols"].items())
+    refuses(lambda: curate.load_published_map(fixture_map, malformed))
     preview = root / "preview"
     curate.write_site(preview, assets, fixtures, preview=True)
     rendered = (preview / "onsager-ai/tolmap/index.html").read_text()
@@ -79,16 +102,21 @@ def check_site(root, assets):
     assert (preview / "404.html").exists()
     assert not (preview / "api").exists() and not (preview / "maps").exists()
     specimen = {"slug": "test/map", "commit": "a" * 40, "date": "2026-01-01",
-                "map": {"F": ["</script><script>active</script>"]}, "symbols": {}}
+                "map": {"F": ["</script><script>active</script>"], "N": [[0] * 11], "districts": {"0": {}}}, "symbols": {}}
+    specimen["bundle"] = curate.fixture_bundle(specimen["map"], specimen["symbols"])
     curate.write_site(root / "escape", assets, [specimen])
     escaped = (root / "escape/test/map/index.html").read_text()
-    assert "</script><script>active</script>" not in escaped and r"\u003c/script>" in escaped
+    assert "</script><script>active</script>" not in escaped
+    part = root / "escape/test/map/chunks" / curate.static_chunk_key(specimen) / "map-0.part"
+    assert b"</script><script>active</script>" in part.read_bytes()
 
     workspace = root / "workspace"
     cache = curate.snapshot_path(workspace, fixture["slug"])
     cache.parent.mkdir(parents=True)
     tree = "a" * 40
-    curate.write_json(cache, {**fixture, "repository_id": 1, "languages": ["rs"], "tree": tree})
+    manifest = {key: fixture[key] for key in ("slug", "commit", "date")}
+    curate.save_snapshot(workspace, {**manifest, "repository_id": 1, "languages": ["rs"], "tree": tree},
+                         fixture["bundle"])
     allowlist = {fixture["slug"]: {"id": 1, "languages": ["rs"]}}
     with patch.object(curate, "eligible", return_value=curate.Pin(fixture["commit"], tree, fixture["date"], {})):
         assert curate.stage(workspace, assets, allowlist) == 0
@@ -107,7 +135,7 @@ def check_site(root, assets):
         assert curate.stage(workspace, assets, allowlist) == 2
     assert not cache.exists() and not (site / "onsager-ai/tolmap").exists()
     assert "No maps available." in (site / "index.html").read_text()
-    curate.write_json(cache, fixture)
+    curate.write_json(cache, manifest)
     curate.write_json(workspace / "opt-outs.json", {fixture["slug"]: 1})
     assert curate.stage(workspace, assets, allowlist) == 2
     assert not cache.exists() and not (site / "onsager-ai/tolmap").exists()
@@ -131,7 +159,7 @@ def check_revocation(root, assets):
         curate.revoke(workspace, slug, {})
         denied = curate.read_json(workspace / "opt-outs.json")
         assert denied == {slug: 7}
-        assert not cache.exists() and not site.exists()
+        assert not cache.exists() and not (site / slug).exists()
         assert curate.approved(renamed, rename_approval, denied) is None
         curate.revoke(workspace, slug, {})
         assert curate.read_json(workspace / "opt-outs.json") == {slug: 7}
@@ -148,17 +176,16 @@ def check_revocation(root, assets):
     cache.parent.mkdir(parents=True)
     curate.write_json(cache, {"slug": renamed, "repository_id": 7})
     site = workspace / "site"
-    site.mkdir()
+    curate.write_site(site, assets, [])
+    before = site_fingerprint(site)
     with patch.object(curate, "write_json", side_effect=KeyboardInterrupt):
         interrupted(lambda: curate.revoke(workspace, slug, {}))
-    assert not site.exists() and not (workspace / "opt-outs.json").exists()
-    refuses(lambda: curate.stage(workspace, assets, rename_approval))
+    assert site_fingerprint(site) == before and not (workspace / "opt-outs.json").exists()
     refuses(lambda: curate.revoke(workspace, slug, {}))
-    assert cache.exists() and not site.exists()
-    denied = curate.read_json(workspace / "opt-outs.json")
-    assert denied == {slug: None}
+    assert cache.exists() and site_fingerprint(site) == before
+    assert curate.read_json(workspace / "opt-outs.json") == {slug: None}
     refuses(lambda: curate.stage(workspace, assets, rename_approval))
-    assert not site.exists()
+    assert site_fingerprint(site) == before
     curate.write_json(cache, {"slug": slug, "repository_id": 7})
     curate.revoke(workspace, slug, {})
     assert curate.read_json(workspace / "opt-outs.json") == {slug: 7}
@@ -173,99 +200,165 @@ def interrupted(action):
     raise AssertionError("expected interruption")
 
 
-def check_interrupted_revocation(root, assets):
-    slug, renamed = "test/map", "new-owner/map"
-    approval = {"id": 7, "languages": ["py"]}
-    allowlist = {slug: approval, renamed: approval}
-    snapshot = {"slug": slug, "repository_id": 7, "languages": ["py"], "commit": "a" * 40,
-                "tree": "b" * 40, "date": "2026-01-01", "map": {"F": ["code.py"]}, "symbols": {}}
-    for boundary in ("before-detach", "before-record", "before-unlink", "during-cleanup", "after-cleanup"):
-        for recover_with_stage in (False, True):
-            workspace = root / f"{boundary}-{recover_with_stage}"
-            with curate.locked_workspace(workspace):
-                cache = curate.snapshot_path(workspace, slug)
-                cache.parent.mkdir(parents=True)
-                curate.write_json(cache, snapshot)
-                site = workspace / "site"
-                curate.write_site(site, assets, [snapshot])
-                exclusions = workspace / "opt-outs.json"
-                detached = workspace / "detached-sites" / slug / "7"
-                unlink = Path.unlink
-                rmtree = shutil.rmtree
+def site_fingerprint(site):
+    hashes = {}
+    for path in site.rglob("*"):
+        if path.is_file():
+            with path.open("rb") as stream:
+                hashes[path.relative_to(site)] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return hashes
 
-                def stop_before_unlink(path, *args, **kwargs):
-                    if path == cache:
-                        raise KeyboardInterrupt
-                    return unlink(path, *args, **kwargs)
 
-                def stop_during_cleanup(path):
-                    assert path == detached
-                    if boundary == "after-cleanup":
-                        rmtree(path)
+def interrupt_publication(workspace, action, boundary):
+    publish = curate.publish_site
+
+    def stop(candidate, live):
+        if boundary == "after":
+            publish(candidate, live)
+        os.kill(os.getpid(), signal.SIGKILL)
+
+    child = os.fork()
+    if child == 0:
+        with patch.object(curate, "publish_site", stop):
+            action()
+        os._exit(92)
+    _, status = os.waitpid(child, 0)
+    assert os.waitstatus_to_exitcode(status) == -signal.SIGKILL
+    assert (workspace / ".site-candidate").is_dir()
+
+
+def check_atomic_generations(root, assets):
+    kept, slug, alias = "test/legacy", "test/map", "new-owner/map"
+    tree, commit, date = "b" * 40, "a" * 40, "2026-01-01"
+    bundle = validate_bundle({i: split_document(doc) for i, doc in symbol_edge_documents().items()})
+    allowlist = {name: {"id": repository_id, "languages": ["py"]}
+                 for name, repository_id in ((kept, 8), (slug, 7), (alias, 7))}
+    pin = curate.Pin(commit, tree, date, {})
+
+    for command in ("stage", "refresh", "revoke"):
+        for boundary in ("before", "after"):
+            workspace = root / f"{command}-{boundary}"
+            site = workspace / "site"
+            approvals = dict(allowlist)
+
+            def eligible(name, _approval):
+                if name == slug:
+                    raise OSError("eligibility unavailable")
+                return pin
+
+            def run():
+                with curate.locked_workspace(workspace):
+                    if command == "stage":
+                        return curate.stage(workspace, assets, approvals)
+                    if command == "refresh":
+                        refuses(lambda: curate.refresh(workspace, slug, Path("unused"), Path("unused")))
                     else:
-                        (path / slug / "index.html").unlink()
-                    raise KeyboardInterrupt
+                        curate.revoke(workspace, slug, approvals)
 
-                faults = {
-                    "before-detach": patch.object(Path, "rename", side_effect=KeyboardInterrupt),
-                    "before-record": patch.object(curate, "write_json", side_effect=KeyboardInterrupt),
-                    "before-unlink": patch.object(Path, "unlink", stop_before_unlink),
-                    "during-cleanup": patch.object(shutil, "rmtree", stop_during_cleanup),
-                    "after-cleanup": patch.object(shutil, "rmtree", stop_during_cleanup),
-                }
-                with faults[boundary]:
-                    interrupted(lambda: curate.revoke(workspace, slug, allowlist))
-                if boundary == "before-detach":
-                    assert (site / slug / "index.html").exists() and not exclusions.exists()
-                    if recover_with_stage:
-                        pin = curate.Pin(snapshot["commit"], snapshot["tree"], snapshot["date"], {})
-                        with patch.object(curate, "eligible", return_value=pin):
-                            assert curate.stage(workspace, assets, allowlist) == 0
-                        assert (site / slug / "index.html").exists()
-                        continue
+            with curate.locked_workspace(workspace):
+                entries = []
+                for name in (kept, slug, *([alias] if command == "revoke" else [])):
+                    entry = {"slug": name, "repository_id": approvals[name]["id"], "languages": ["py"],
+                             "commit": commit, "tree": tree, "date": date}
+                    curate.save_snapshot(workspace, entry, bundle)
+                    entries.append({**entry, "bundle": bundle})
+                curate.write_site(site, assets, entries)
+                manifest = curate.snapshot_path(workspace, kept)
+                snapshot = curate.read_json(manifest)
+                del snapshot["bundle_version"]
+                curate.write_json(manifest, snapshot)
+                kept_page = site / kept / "index.html"
+                kept_page.write_bytes(kept_page.read_bytes().replace(b"/assets/v3/", b"/assets/"))
+                for name in ("curated.js", "curated.css"):
+                    shutil.copyfile(site / "assets/v3" / name, site / "assets" / name)
+                before = site_fingerprint(site)
+
+            with (patch.object(curate, "eligible", side_effect=eligible),
+                  patch.object(curate, "load_allowlist", return_value=approvals)):
+                interrupt_publication(workspace, run, boundary)
+                interrupted_site = site_fingerprint(site)
+                if boundary == "before":
+                    assert interrupted_site == before
                 else:
-                    assert not site.exists()
-                    assert exclusions.exists() == (boundary != "before-record")
-                if boundary == "before-record":
-                    assert (detached / slug / "index.html").exists()
-                    if not recover_with_stage:
-                        # Revocation must recover the detached ID without a snapshot or approval.
-                        cache.unlink()
+                    assert set(curate.catalog_rows(site)) == {kept}
+                    assert not (site / slug).exists() and not (site / alias).exists()
+                    assert all(interrupted_site[path] == digest for path, digest in before.items()
+                               if str(path).startswith((kept + "/", "assets/curated.")))
+                run()
+                after = site_fingerprint(site)
+                run()
+                assert site_fingerprint(site) == after
+                if boundary == "after":
+                    assert after == interrupted_site
+                assert set(curate.catalog_rows(site)) == {kept}
+                assert not (site / slug).exists() and not (site / alias).exists()
+                assert all(after[path] == digest for path, digest in before.items()
+                           if str(path).startswith((kept + "/", "assets/curated.")))
+                assert not curate.snapshot_path(workspace, slug).exists()
+                assert not (workspace / ".site-candidate").exists()
+                if command == "revoke":
+                    assert not curate.snapshot_path(workspace, alias).exists()
+                    assert curate.approved(alias, approvals, curate.resolved_opt_outs(workspace)) is None
+                    with curate.locked_workspace(workspace), patch.object(curate, "eligible") as check:
+                        refuses(lambda: curate.refresh(workspace, alias, Path("unused"), Path("unused")))
+                        check.assert_not_called()
+    print("Stage, refresh and revoke preserve complete generations across SIGKILL at the publication boundary")
 
-                if not recover_with_stage:
-                    curate.revoke(workspace, slug, {})
-                    assert not detached.exists() and not cache.exists()
-                renamed_cache = curate.snapshot_path(workspace, renamed)
-                renamed_cache.parent.mkdir()
-                curate.write_json(renamed_cache, {**snapshot, "slug": renamed})
-                if not cache.exists():
-                    curate.write_json(cache, snapshot)
-                with patch.object(curate, "eligible") as eligible:
-                    if boundary == "before-record" and recover_with_stage:
-                        with patch.object(shutil, "rmtree", stop_during_cleanup):
-                            interrupted(lambda: curate.stage(workspace, assets, allowlist))
-                        assert curate.read_json(exclusions) == {slug: 7}
-                        assert not site.exists() and detached.exists()
-                    assert curate.stage(workspace, assets, allowlist) == 2
-                    assert curate.stage(workspace, assets, allowlist) == 0
-                    eligible.assert_not_called()
-                assert not (site / slug).exists() and not (site / renamed).exists()
-                assert not detached.exists() and not cache.exists() and not renamed_cache.exists()
-                assert curate.read_json(exclusions) == {slug: 7}
-                curate.revoke(workspace, slug, allowlist)
-                assert curate.read_json(exclusions) == {slug: 7}
-                assert not site.exists()
+
+def retain_legacy_fixture(workspace, previous):
+    # The old preview was generated by its pinned historical curator and viewer.
+    kept, withdrawn = "pallets/flask", "onsager-ai/tolmap"
+    approvals = {kept: {"id": 7, "languages": ["py"]}, withdrawn: {"id": 8, "languages": ["rs"]}}
+    with curate.locked_workspace(workspace):
+        shutil.copytree(previous, workspace / "site")
+        for entry in curate.fixture_snapshots():
+            slug = entry["slug"]
+            approval = approvals[slug]
+            manifest = curate.snapshot_path(workspace, slug)
+            manifest.parent.mkdir(parents=True)
+            curate.write_json(manifest, {**{key: entry[key] for key in ("slug", "commit", "date")},
+                                         "tree": "b" * 40, "repository_id": approval["id"],
+                                         "languages": approval["languages"]})
+
+    site = workspace / "site"
+
+    def pin(slug, _approval):
+        entry = curate.read_json(curate.snapshot_path(workspace, slug))
+        return curate.Pin(entry["commit"], entry["tree"], entry["date"], {})
+
+    def revoke():
+        with curate.locked_workspace(workspace):
+            curate.revoke(workspace, withdrawn, approvals)
+
+    with patch.object(curate, "eligible", side_effect=pin):
+        before = site_fingerprint(site)
+        interrupt_publication(workspace, revoke, "before")
+        assert site_fingerprint(site) == before
+        interrupt_publication(workspace, revoke, "after")
+        after = site_fingerprint(site)
+        assert set(curate.catalog_rows(site)) == {kept}
+        assert not (site / withdrawn).exists()
+        assert all(after[path] == digest for path, digest in before.items()
+                   if str(path).startswith((kept + "/", "assets/curated.")))
+        revoke()
+        assert site_fingerprint(site) == after
+    print("Historical static generation survived both publication interruptions")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("assets", type=Path)
+    parser.add_argument("--legacy-preview", type=Path)
+    parser.add_argument("--legacy-workspace", type=Path)
     args = parser.parse_args()
+    if args.legacy_preview:
+        retain_legacy_fixture(args.legacy_workspace, args.legacy_preview)
+        sys.exit(0)
     assert curate.load_allowlist() == {}
     with tempfile.TemporaryDirectory() as directory:
         check_input()
         check_eligibility()
         check_site(Path(directory), args.assets)
         check_revocation(Path(directory), args.assets)
-        check_interrupted_revocation(Path(directory), args.assets)
+        check_atomic_generations(Path(directory), args.assets)
     print("Curated maps checks passed")

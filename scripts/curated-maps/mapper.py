@@ -6,8 +6,11 @@ import os
 from pathlib import Path
 import re
 import resource
+import select
+import struct
 import subprocess
 import sys
+import time
 
 
 MIB = 1024 * 1024
@@ -15,6 +18,14 @@ MAX_FILES = 1000
 MAX_SOURCE = 25 * MIB
 MAX_PAGE = 20 * MIB
 MAX_SCRATCH = 32 * MIB
+PART_BYTES = MIB
+BUNDLE_VERSION = 3
+EDGE_KINDS = [
+    "unknown", "call", "extends", "implements", "overrides", "annotation",
+    "decorator", "value", "possible_implementation",
+]
+MAGIC = b"TOLMAP3\n"
+END = 2**32 - 1
 MARKER = ".tolmap-opt-out"
 EXTENSIONS = {".py": "py", ".go": "go", ".ts": "ts", ".tsx": "ts", ".rs": "rs"}
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -36,9 +47,8 @@ def sha(value):
 
 def safe_source_path(value):
     require(
-        len(value.encode()) <= 512
-        and all(part not in ("", ".", "..") and not part.startswith(".")
-                for part in value.split("/"))
+        isinstance(value, str) and len(value.encode()) <= 512
+        and all(part not in ("", ".", "..", ".git") for part in value.split("/"))
         and "\\" not in value and all(ord(char) >= 32 and ord(char) != 127 for char in value),
         "unsafe eligible source path",
     )
@@ -52,7 +62,7 @@ def metadata_language(basename):
     return None
 
 
-def source_files(tree):
+def source_files(tree, *, max_files=MAX_FILES, max_source=MAX_SOURCE):
     require(tree["truncated"] is False, "GitHub returned an incomplete source tree")
     files = {}
     total = 0
@@ -69,18 +79,27 @@ def source_files(tree):
         require(type(size) is int and size >= 0 and path not in files, "invalid Git tree")
         files[path] = (sha(entry["sha"]), size, language)
         total += size
-        require(len(files) <= MAX_FILES and total <= MAX_SOURCE, "repository exceeds source limits")
+        require(len(files) <= max_files and total <= max_source, "repository exceeds source limits")
     require(any(Path(path).suffix in EXTENSIONS for path in files),
             "repository has no supported source files")
     return files
 
 
+def source_path_exclusions(path):
+    parts = path.split("/")
+    basename = parts[-1]
+    return tuple(rule for rule, matched in (
+        (".repos", len(parts) > 1 and parts[0] == ".repos"),
+        (".git", ".git" in parts[:-1]),
+        ("setup", basename == "setup.py"),
+        ("config", ".config." in basename),
+    ) if matched)
+
+
 def approved_sources(files, languages):
     wanted = {}
     for path, entry in files.items():
-        basename = path.rsplit("/", 1)[-1]
-        if (entry[2] in languages and not any(part.startswith(".") for part in path.split("/"))
-                and basename != "setup.py" and ".config." not in basename):
+        if entry[2] in languages and not source_path_exclusions(path):
             safe_source_path(path)
             wanted[path] = entry
     require(any(Path(path).suffix in EXTENSIONS for path in wanted),
@@ -112,7 +131,8 @@ def mapping_limits():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
-def map_offline(binary, libraries, source, languages):
+def map_offline(binary, libraries, source, languages, *, launch=subprocess.Popen,
+                max_files=MAX_FILES, include_tests=False, receiver_timeout=60):
     """Run the trusted mapper and return its bounded artifact stream."""
     require(sys.platform == "linux" and os.geteuid() != 0, "a non-root Linux sandbox is required")
     require(binary.is_file() and libraries.is_dir(), "trusted mapper and library directory required")
@@ -131,28 +151,234 @@ def map_offline(binary, libraries, source, languages):
     ]
     for language in languages:
         command += ["--lang", language]
-    # The writable filesystem is one bounded tmpfs, including build outputs
-    # and temporary files. Stdout goes to an anonymous in-memory file, also
-    # subject to RLIMIT_FSIZE. Discard it if the process fails.
-    with os.fdopen(os.memfd_create("curated-map", os.MFD_CLOEXEC), "rb") as exported:
-        subprocess.run(command, check=True, timeout=60, preexec_fn=mapping_limits,
-                       stdin=subprocess.DEVNULL, stdout=exported, env={"PATH": "/usr/bin:/bin"})
-        exported.seek(0)
-        data = exported.read(MAX_PAGE + 1)
-    require(len(data) <= MAX_PAGE, "map and symbols exceed page size limit")
-    return data
+    if include_tests:
+        command.append("--include-tests")
+    # No writable host filesystem is mounted. A pipe transports individual
+    # frames, each smaller than RLIMIT_FSIZE, with independent receiver bounds.
+    with launch(command, preexec_fn=mapping_limits, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, env={"PATH": "/usr/bin:/bin"}) as process:
+        deadline = time.monotonic() + receiver_timeout
+        eof = False
+
+        def read(size):
+            nonlocal eof
+            data = bytearray()
+            while len(data) < size:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+                    raise subprocess.TimeoutExpired(command, receiver_timeout)
+                part = os.read(process.stdout.fileno(), size - len(data))
+                if not part:
+                    eof = True
+                    break
+                data.extend(part)
+            return bytes(data)
+
+        try:
+            bundle = receive_bundle(read, max_files=max_files)
+            status = process.wait(timeout=max(0, deadline - time.monotonic()))
+        except BaseException:
+            # A mapper that exits before producing a stream should retain its
+            # process error. A live producer of invalid frames is terminated.
+            try:
+                status = process.wait(timeout=max(0, deadline - time.monotonic())) if eof else process.poll()
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
+            if status:
+                raise subprocess.CalledProcessError(status, command) from None
+            if status is None:
+                process.kill()
+            raise
+        if status:
+            raise subprocess.CalledProcessError(status, command)
+    return bundle
 
 
-def snapshot_from_build(payload):
-    require(len(payload) <= MAX_PAGE, "map and symbols exceed page size limit")
-    data = json.loads(payload)
-    require(type(data) is dict and data.keys() == {"map", "symbols"}, "invalid mapper output")
-    map_doc, symbols = data["map"], data["symbols"]
-    require(type(map_doc) is dict and type(symbols) is dict
-            and type(map_doc.get("F")) is list and 0 < len(map_doc["F"]) <= MAX_FILES
-            and type(map_doc.get("districts")) is dict, "map exceeds file limit or is invalid")
-    require(map_doc["districts"].keys() == symbols.keys(), "missing or unexpected district symbols")
-    for district, symbol_doc in symbols.items():
-        require(type(symbol_doc) is dict and type(symbol_doc.get("district")) is int
-                and str(symbol_doc["district"]) == district, "symbols do not match map districts")
-    return data
+def receive_bundle(read, *, max_files=MAX_FILES):
+    require(read(len(MAGIC)) == MAGIC, "missing mapper export header")
+    parts = {}
+    previous = -1
+    total = 0
+    while True:
+        header = read(8)
+        require(len(header) == 8, "incomplete mapper frame header")
+        component, size = struct.unpack(">II", header)
+        if component == END:
+            require(size == 0 and not read(1), "extra mapper output")
+            break
+        require(component >= previous and 0 < size <= PART_BYTES,
+                "invalid mapper frame order or size")
+        if component != previous:
+            require(len(parts) <= max_files, "too many map components")
+            parts[component] = []
+        else:
+            require(len(parts[component][-1]) == PART_BYTES, "short non-final mapper frame")
+        total += size
+        require(total <= MAX_SCRATCH, "map export exceeds total byte limit")
+        chunk = read(size)
+        require(len(chunk) == size, "incomplete mapper frame")
+        parts[component].append(chunk)
+        previous = component
+    return validate_bundle(parts, max_files=max_files)
+
+
+def split_document(doc):
+    data = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode()
+    require(len(data) <= MAX_SCRATCH, "map document exceeds total export limit")
+    return [data[pos:pos + PART_BYTES] for pos in range(0, len(data), PART_BYTES)]
+
+
+def index_value(value):
+    # Global indices and encoded geometry must be precise JS integers.
+    return type(value) is int and 0 <= value < 2**53
+
+
+def contours(value):
+    return type(value) is list and all(
+        type(ring) is list and len(ring) >= 6 and len(ring) % 2 == 0
+        and all(type(coordinate) is int and abs(coordinate) < 2**53 for coordinate in ring)
+        for ring in value
+    )
+
+
+def validate_district(doc, component, file_ids, file_districts, global_rows,
+                      expected_incoming):
+    """Check the Rust DistrictSymbols wire shape and renderer references."""
+    require(type(doc) is dict and index_value(doc.get("district"))
+            and doc["district"] == component - 1 and type(doc.get("files")) is list
+            and all(index_value(i) for i in doc["files"]) and doc["files"] == file_ids,
+            "symbols do not match map districts")
+    require(type(doc.get("bundle_version")) is int and doc["bundle_version"] == BUNDLE_VERSION
+            and "kinds" not in doc, "invalid district bundle version or legend")
+    files = set(file_ids)
+    indices, symbols = doc.get("symbol_indices"), doc.get("symbols")
+    require(type(indices) is list and type(symbols) is list and len(indices) == len(symbols)
+            and all(index_value(i) for i in indices) and len(set(indices)) == len(indices),
+            "invalid district symbol indices")
+    rows = dict(zip(indices, symbols))
+    for i, row in rows.items():
+        require(type(row) is list and len(row) in (7, 8)
+                and all(index_value(row[j]) for j in (0, 2, 3, 4, 6))
+                and row[0] < len(file_districts) and type(row[1]) is str and row[2] <= 6
+                and row[3] <= row[4] and (row[5] == -1 and type(row[5]) is int or index_value(row[5]))
+                and row[5] != i and (len(row) == 7 or type(row[7]) is bool),
+                "invalid district symbol row")
+        # A remote endpoint may omit its parent in this document. The
+        # owning district includes all symbols for its local files.
+        require(global_rows.setdefault(i, row) == row, "inconsistent global symbol row")
+    edges = doc.get("edges")
+    require(type(edges) is list, "invalid district symbol edges")
+    remote = set()
+    seen_edges = set()
+    for edge in edges:
+        require(type(edge) is list and len(edge) == 4 and all(index_value(i) for i in edge)
+                and edge[0] in rows and edge[1] in rows and edge[2] > 0
+                and edge[3] < len(EDGE_KINDS), "invalid district symbol edge")
+        source, target, _, kind = edge
+        require(rows[source][0] in files, "symbol edge outside its source district")
+        key = (source, target, kind)
+        require(key not in seen_edges, "duplicate district symbol edge")
+        seen_edges.add(key)
+        if rows[target][0] not in files:
+            remote.add(target)
+            expected_incoming.setdefault(str(target), set()).add(component - 1)
+    require(all(row[0] in files or i in remote for i, row in rows.items()),
+            "district includes unrelated remote symbols")
+    local = {i for i, row in rows.items() if row[0] in files}
+    incoming = doc.get("incoming")
+    require(type(incoming) is dict and incoming.keys() <= {str(i) for i in local},
+            "invalid incoming symbol membership")
+    valid_sources = set(file_districts) - {component - 1}
+    for sources in incoming.values():
+        require(type(sources) is list and 0 < len(sources) <= len(valid_sources)
+                and all(type(source) is int and source in valid_sources for source in sources)
+                and sources == sorted(set(sources)), "invalid incoming source districts")
+    parents = {}
+    for i in local:
+        parent = rows[i][5]
+        if parent in rows and rows[parent][0] == rows[i][0]:
+            parents[i] = parent
+    checked = set()
+    for i in parents:
+        chain = set()
+        while i in parents and i not in checked:
+            require(i not in chain, "cyclic district symbol parents")
+            chain.add(i)
+            i = parents[i]
+        checked.update(chain)
+    rings = doc.get("symbol_rings")
+    require(rings is None or (type(rings) is list and len(rings) == len(indices)
+                             and all(ring is None or contours(ring) for ring in rings)),
+            "invalid district symbol contours")
+    counts = doc.get("module_code_lines")
+    require(type(counts) is dict and counts.keys() <= {str(i) for i in files}
+            and all(index_value(value) for value in counts.values()), "invalid district module lines")
+    for key, allowed in (("module_rings", files), ("header_rings", rows)):
+        rings = doc.get(key)
+        require(rings is None or (type(rings) is dict and rings.keys() <= {str(i) for i in allowed}
+                                 and all(contours(value) for value in rings.values())),
+                "invalid district module or header contours")
+    return local, incoming, sum(edge[2] for edge in edges)
+
+
+def validate_bundle(parts, *, overview_only=False, max_files=MAX_FILES):
+    """Validate one JSON component at a time and retain its bounded parts."""
+    require(0 in parts and len(parts) <= max_files + 1, "invalid map component count")
+    total = 0
+    for shards in parts.values():
+        require(shards and all(len(part) == PART_BYTES for part in shards[:-1])
+                and 0 < len(shards[-1]) <= PART_BYTES, "invalid map component sizes")
+        total += sum(map(len, shards))
+        require(total <= MAX_SCRATCH, "map export exceeds total byte limit")
+    doc = json.loads(b"".join(parts[0]))
+    require(type(doc) is dict and type(doc.get("F")) is list and type(doc.get("N")) is list
+            and 0 < len(doc["F"]) == len(doc["N"]) <= max_files
+            and type(doc.get("districts")) is dict, "map exceeds file limit or is invalid")
+    require(type(doc.get("bundle_version")) is int and doc["bundle_version"] == BUNDLE_VERSION
+            and doc.get("symbol_edge_kinds") == EDGE_KINDS, "invalid bundle version or symbol edge legend")
+    test_files = doc.get("test_files", [])
+    require(type(test_files) is list
+            and all(type(index) is int and 0 <= index < len(doc["F"]) for index in test_files)
+            and test_files == sorted(set(test_files)), "invalid test file indices")
+    files = set()
+    district_files = {}
+    file_districts = []
+    for index, (path, row) in enumerate(zip(doc["F"], doc["N"])):
+        safe_source_path(path)
+        require(path not in files and type(row) is list and len(row) == 11
+                and type(row[0]) is int and 0 <= row[0] < END - 1,
+                "invalid map file or district")
+        files.add(path)
+        district_files.setdefault(row[0] + 1, []).append(index)
+        file_districts.append(row[0])
+    require({str(component - 1) for component in district_files} == doc["districts"].keys(),
+            "mapped files do not match map districts")
+    if overview_only:
+        require(parts.keys() == {0}, "unexpected fixture district symbols")
+        return parts
+    require(parts.keys() == {0, *district_files}, "missing or unexpected district symbols")
+    require(doc.get("S") == doc.get("U") == {}, "hierarchical overview contains legacy symbols")
+    global_rows = {}
+    expected_incoming = {}
+    incoming = {}
+    owned = set()
+    occurrences = 0
+    for component, shards in parts.items():
+        if component:
+            local, directory, count = validate_district(
+                json.loads(b"".join(shards)), component, district_files[component],
+                file_districts, global_rows, expected_incoming,
+            )
+            owned.update(local)
+            incoming.update(directory)
+            occurrences += count
+    require(index_value(occurrences), "symbol edge counts exceed safe integer range")
+    require(owned == global_rows.keys()
+            and (not owned or owned == set(range(len(owned))))
+            and all(row[5] == -1 or row[5] in owned
+                    for row in global_rows.values()),
+            "global symbols do not match their owning districts")
+    require(incoming == {target: sorted(sources) for target, sources in expected_incoming.items()},
+            "incoming directory does not match source-owned symbol edges")
+    return parts

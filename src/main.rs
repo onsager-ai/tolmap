@@ -197,6 +197,8 @@ enum Command {
         lang: Vec<String>,
         #[arg(long)]
         out: PathBuf,
+        #[arg(long)]
+        include_tests: bool,
     },
     /// Dump the weighted graph after blending and pruning.
     DumpBlend {
@@ -938,12 +940,17 @@ fn main() -> Result<()> {
     let data = cli.data.as_deref();
     match cli.command {
         #[cfg(target_os = "linux")]
-        Command::BuildCurated { source, lang, out } => {
+        Command::BuildCurated {
+            source,
+            lang,
+            out,
+            include_tests,
+        } => {
             let languages = lang
                 .iter()
                 .map(|language| tolmap::extract::LanguageKind::parse(language))
                 .collect::<Result<Vec<_>>>()?;
-            curated::build_and_export(&source, &languages, &out)
+            curated::build_and_export(&source, &languages, &out, include_tests)
         }
         Command::PersonalGithubCredential { operation } => {
             tolmap::personal_github::credential(&operation)

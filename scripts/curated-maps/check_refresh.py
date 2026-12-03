@@ -11,9 +11,9 @@ import tempfile
 from unittest.mock import patch
 
 import curate
-from check import interrupted, refuses
-from check_mapper import source_tree, synthetic_sources
-from mapper import MARKER, MAX_PAGE
+from check import interrupt_publication, interrupted, refuses, site_fingerprint
+from check_mapper import source_tree, symbol_edge_documents, synthetic_sources
+from mapper import MARKER, split_document, validate_bundle
 
 
 SLUG = "test/map"
@@ -93,13 +93,7 @@ def check_refresh(root, binary, libraries):
     def stage():
         return command("stage", "--assets", str(assets))
 
-    real_write_json = curate.write_json
     withdrawals = workspace / "withdrawn-repository-ids.json"
-
-    def interrupt_withdrawal_record(path, *args):
-        if path == withdrawals:
-            raise KeyboardInterrupt
-        return real_write_json(path, *args)
 
     real_run = subprocess.run
     with (patch.object(curate, "ALLOWLIST", allowlist),
@@ -117,21 +111,86 @@ def check_refresh(root, binary, libraries):
         assert remote.requests == [{blob for blob, _, _ in approved_files.values()}]
         assert {"services/core/go.mod", "frontend/tsconfig.app.json"} <= approved_files.keys()
         assert "frontend/package.json" not in approved_files
-        files = snapshot["map"]["F"]
-        imports = {(files[a], files[b]) for a, b in snapshot["map"]["E"]}
-        assert len(files) == 16 and snapshot["symbols"]
+        bundle = curate.load_chunks(workspace, snapshot)["bundle"]
+        doc = json.loads(b"".join(bundle[0]))
+        files = doc["F"]
+        imports = {(files[a], files[b]) for a, b in doc["E"]}
+        assert len(files) == 19 and len(bundle) > 1
+        chunk_root = curate.snapshot_chunks(workspace, SLUG)
+        active_parts = {part.name: part.read_bytes() for part in (chunk_root / curate.static_chunk_key(snapshot)).glob("*.part")}
         assert ("services/core/cmd/main.go", "services/core/lib/measure.go") in imports
         assert ("frontend/src/main.ts", "frontend/src/target.ts") in imports
         assert stage() == 0
         page = workspace / "site" / SLUG / "index.html"
         original_page = page.read_bytes()
         assert snapshot["commit"].encode() in original_page and b"curated-data" in original_page
+        assert b"This map leaves out 1 test file." in original_page
+        site_parts = page.parent / "chunks" / curate.static_chunk_key(snapshot)
+        assert all((site_parts / part).read_bytes() == data for part, data in active_parts.items())
         assert refresh() == 0 and len(remote.requests) == 1  # Same pin costs no job.
+
+        # A current manifest with bad bytes fails closed.
+        active = chunk_root / curate.static_chunk_key(snapshot)
+        district_part = next(part for part in active_parts if part.startswith("d"))
+        published = site_fingerprint(workspace / "site")
+        (active / district_part).write_bytes(b"{}")
+        refuses(refresh)
+        refuses(stage)
+        assert cache.read_bytes() == first and len(remote.requests) == 1
+        assert site_fingerprint(workspace / "site") == published
+        for part, data in active_parts.items():
+            (active / part).write_bytes(data)
+        assert stage() == 0 and page.read_bytes() == original_page
+
+        # Emulate an older same-pin snapshot. Keep its distinct paths and
+        # existing site if replacement is invalid or interrupted.
+        ledger = workspace / "runs.json"
+        legacy = chunk_root / snapshot["commit"]
+        active.rename(legacy)
+        old_doc = {key: value for key, value in doc.items()
+                   if key not in {"bundle_version", "symbol_edge_kinds"}}
+        (legacy / "map-0.part").write_bytes(split_document(old_doc)[0])
+        old_parts = {part.name: part.read_bytes() for part in legacy.glob("*.part")}
+        old_snapshot = {key: value for key, value in snapshot.items() if key != "bundle_version"}
+        curate.write_json(cache, old_snapshot)
+        old_manifest = cache.read_bytes()
+        documents = symbol_edge_documents()
+        documents[2]["incoming"] = {}
+        invalid = {component: split_document(doc) for component, doc in documents.items()}
+        curate.write_json(ledger, {"2000-01-01": [7]})
+        with patch.object(curate, "map_offline", side_effect=lambda *_: validate_bundle(invalid)):
+            refuses(refresh)
+        assert len(remote.requests) == 2 and cache.read_bytes() == old_manifest
+        assert legacy.exists() and not active.exists() and page.read_bytes() == original_page
+        assert stage() == 1
+        assert page.read_bytes() == original_page
+
+        real_write_json = curate.write_json
+
+        def interrupt_snapshot_manifest(path, *args):
+            if path == cache:
+                raise KeyboardInterrupt
+            return real_write_json(path, *args)
+
+        curate.write_json(ledger, {"2000-01-01": [7]})
+        with patch.object(curate, "write_json", side_effect=interrupt_snapshot_manifest):
+            interrupted(refresh)
+        assert len(remote.requests) == 3 and cache.read_bytes() == old_manifest
+        assert all((legacy / part).read_bytes() == data for part, data in old_parts.items())
+        assert page.read_bytes() == original_page
+        refuses(lambda: curate.load_chunks(workspace, old_snapshot))
+        assert stage() == 1
+        assert page.read_bytes() == original_page
+
+        curate.write_json(ledger, {"2000-01-01": [7]})
+        assert refresh() == 0 and len(remote.requests) == 4
+        assert cache.read_bytes() == first and not legacy.exists()
+        assert stage() == 0 and page.read_bytes() == original_page
 
         remote.blobs["unit0.py"] += b"\nextra = 1\n"
         remote.commit()
         refuses(refresh)
-        assert len(remote.requests) == 1  # A new commit does not bypass the daily quota.
+        assert len(remote.requests) == 4  # A new commit does not bypass the daily quota.
         ledger = workspace / "runs.json"
         curate.write_json(ledger, {"2000-01-01": [7]})
         try:
@@ -140,52 +199,41 @@ def check_refresh(root, binary, libraries):
             pass
         else:
             raise AssertionError("expected a failed sandbox run")
-        assert len(remote.requests) == 2 and cache.read_bytes() == first
+        assert len(remote.requests) == 5 and cache.read_bytes() == first
         assert page.read_bytes() == original_page
         refuses(refresh)
-        assert len(remote.requests) == 2  # The failed build consumed its reservation.
+        assert len(remote.requests) == 5  # The failed build consumed its reservation.
         assert stage() == 0 and cache.read_bytes() == first
 
-        # The compact snapshot fits. Escaping '<' in the HTML pushes the page over the cap.
-        candidate = {"map": {**snapshot["map"], "fixture": "<" * 1024}, "symbols": snapshot["symbols"]}
-        compact = json.dumps(candidate, separators=(",", ":")).encode()
-        candidate["map"]["fixture"] += "x" * (MAX_PAGE - len(compact) - 4096)
-        compact = json.dumps(candidate, separators=(",", ":")).encode()
-        assert len(compact) == MAX_PAGE - 4096
-        curate.write_json(root / "candidate.json", {**snapshot, **candidate})
+        # Validation fails before a newer invalid pin can replace active data.
         curate.write_json(ledger, {"2000-01-01": [7]})
-        with patch.object(curate, "map_offline", return_value=compact):
-            try:
-                refresh()
-            except curate.Refused as error:
-                assert str(error) == "rendered map exceeds page size limit"
-            else:
-                raise AssertionError("expected refresh to reject the oversized HTML")
-        assert len(remote.requests) == 3 and cache.read_bytes() == first
-        assert page.read_bytes() == original_page
-        refuses(refresh)
-        assert len(remote.requests) == 3  # Rendering failure also consumes the reservation.
+        with patch.object(curate, "map_offline", side_effect=lambda *_: validate_bundle(invalid)):
+            refuses(refresh)
+        assert len(remote.requests) == 6 and cache.read_bytes() == first
+        assert not (chunk_root / curate.static_chunk_key({"commit": remote.head})).exists()
+        assert all((active / part).read_bytes() == data for part, data in active_parts.items())
         assert stage() == 0 and page.read_bytes() == original_page
 
-        # Before acquisition, losing approval detaches the site even if recording is interrupted.
-        pending = workspace / "detached-withdrawals" / SLUG / "7"
-        curate.write_json(allowlist, {})
-        with patch.object(curate, "write_json", side_effect=interrupt_withdrawal_record):
+        # A newer valid candidate can also be interrupted before commit.
+        curate.write_json(ledger, {"2000-01-01": [7]})
+        with patch.object(curate, "write_json", side_effect=interrupt_snapshot_manifest):
             interrupted(refresh)
-        assert len(remote.requests) == 3 and cache.read_bytes() == first
-        assert not (workspace / "site").exists()
-        assert (pending / SLUG / "index.html").read_bytes() == original_page
-        assert not withdrawals.exists()
+        assert len(remote.requests) == 7 and cache.read_bytes() == first
+        assert all((active / part).read_bytes() == data for part, data in active_parts.items())
+        assert stage() == 0 and page.read_bytes() == original_page
 
-        # Restoring approval must not let stage publish the interrupted withdrawal's snapshot.
-        curate.write_json(allowlist, {SLUG: APPROVAL})
-        assert stage() == 2
-        assert not cache.exists() and not page.exists() and not pending.exists()
+        # Approval loss withdraws before another mapping job can be reserved.
+        curate.write_json(allowlist, {})
+        refuses(refresh)
+        assert len(remote.requests) == 7
+        assert not cache.exists() and not page.exists() and not chunk_root.exists()
+        assert "No maps available." in (workspace / "site/index.html").read_text()
         assert curate.read_json(withdrawals) == {SLUG: 7}
         assert not (workspace / "opt-outs.json").exists()
+        curate.write_json(allowlist, {SLUG: APPROVAL})
 
         curate.write_json(ledger, {"2000-01-01": [7]})
-        assert refresh() == 0 and len(remote.requests) == 4
+        assert refresh() == 0 and len(remote.requests) == 8
         assert curate.read_json(cache)["commit"] == remote.head
         assert not page.exists()
         assert stage() == 0 and remote.head.encode() in page.read_bytes()
@@ -201,23 +249,14 @@ def check_refresh(root, binary, libraries):
             remote.commit()
             return payload
 
-        rmtree = curate.shutil.rmtree
-
-        def interrupt_withdrawal_cleanup(path, *args, **kwargs):
-            if path == pending:
-                (pending / SLUG / "index.html").unlink()
-                raise KeyboardInterrupt
-            return rmtree(path, *args, **kwargs)
-
-        with (patch.object(curate, "map_offline", side_effect=opt_out_during_map),
-              patch.object(curate.shutil, "rmtree", side_effect=interrupt_withdrawal_cleanup)):
-            interrupted(refresh)
-        assert len(remote.requests) == 5 and not cache.exists() and not (workspace / "site").exists()
-        assert pending.exists()
+        with patch.object(curate, "map_offline", side_effect=opt_out_during_map):
+            refuses(refresh)
+        assert len(remote.requests) == 9 and not cache.exists() and not page.exists()
+        assert "No maps available." in (workspace / "site/index.html").read_text()
         refuses(refresh)
-        assert not pending.exists() and not (workspace / "opt-outs.json").exists()
+        assert not (workspace / "opt-outs.json").exists()
         assert curate.read_json(withdrawals) == {SLUG: 7}
-        assert len(remote.requests) == 5  # Opt-out is checked before acquisition, too.
+        assert len(remote.requests) == 9  # Opt-out is checked before acquisition, too.
 
         # Recover the immutable ID from the withdrawal even if the approval
         # has already been removed, then reject an approval at a new slug.
@@ -232,32 +271,147 @@ def check_refresh(root, binary, libraries):
                                     "--libraries", str(libraries)))
             api.assert_not_called()
 
-    check_revocation_recovery(root, assets, binary, libraries, allowlist, snapshot)
+    check_mixed_migration(root, assets, binary, libraries, allowlist, snapshot, bundle)
 
 
-def check_revocation_recovery(root, assets, binary, libraries, allowlist, snapshot):
-    renamed = "test/renamed"
-    for resolved in (True, False):
-        workspace = root / f"interrupted-revoke-{resolved}"
-        with curate.locked_workspace(workspace):
-            cache = curate.snapshot_path(workspace, SLUG)
-            cache.parent.mkdir(parents=True)
-            curate.write_json(cache, snapshot if resolved else {**snapshot, "slug": renamed})
-            curate.write_site(workspace / "site", assets, [snapshot])
-            with patch.object(curate, "write_json", side_effect=KeyboardInterrupt):
-                interrupted(lambda: curate.revoke(workspace, SLUG, {}))
-            detached = workspace / "detached-sites" / SLUG / ("7" if resolved else "0")
-            exclusions = workspace / "opt-outs.json"
-            assert detached.exists() and not exclusions.exists()
-            assert not (workspace / "site").exists()
-            with patch.object(curate, "ALLOWLIST", allowlist), patch.object(curate, "api") as api:
-                refuses(lambda: curate.refresh(workspace, renamed, binary, libraries))
-                api.assert_not_called()
-            assert cache.exists()
-            if resolved:
-                assert curate.read_json(exclusions) == {SLUG: 7} and not detached.exists()
+def check_mixed_migration(root, assets, binary, libraries, allowlist, snapshot, bundle):
+    remote = SyntheticRemote(root / "mixed-remote")
+    workspace = root / "mixed-stage"
+    workspace.mkdir(mode=0o700)
+    keep, opted_out, private = "test/keep", "test/opted-out", "test/private"
+    ids = {SLUG: 7, keep: 8, opted_out: 9, private: 10}
+    curate.write_json(allowlist, {slug: {**APPROVAL, "id": repo_id} for slug, repo_id in ids.items()})
+    for slug, repo_id in ids.items():
+        curate.save_snapshot(workspace, {**snapshot, "slug": slug, "repository_id": repo_id}, bundle)
+
+    def api(query):
+        owner, repo, *_ = query.split("/")
+        slug = f"{owner}/{repo}"
+        result = remote.api(SLUG + query[len(slug):])
+        if query == slug:
+            return {**result, "id": ids[slug], "full_name": slug,
+                    "private": slug == private and (workspace / "opt-outs.json").exists()}
+        return result
+
+    def command(*args):
+        with patch.object(sys, "argv", ["curate.py", *args, "--workspace", str(workspace)]):
+            return curate.main()
+
+    def stage():
+        return command("stage", "--assets", str(assets))
+
+    def refresh(mapper):
+        return command("refresh", SLUG, "--mapper", str(mapper), "--libraries", str(libraries))
+
+    site = workspace / "site"
+    ledger = workspace / "runs.json"
+    manifest = curate.snapshot_path(workspace, SLUG)
+    commit = snapshot["commit"]
+    chunk_key = curate.static_chunk_key(snapshot)
+    source_chunks = curate.snapshot_chunks(workspace, SLUG) / chunk_key
+    real_run = subprocess.run
+    with (patch.object(curate, "ALLOWLIST", allowlist), patch.object(curate, "api", side_effect=api),
+          patch.object(subprocess, "run", side_effect=lambda *args, **kw: remote.transport(real_run, *args, **kw))):
+        assert stage() == 0
+        page = site / SLUG / "index.html"
+        prior = page.read_bytes().replace(f"/chunks/{chunk_key}/".encode(), f"/chunks/{commit}/".encode())
+        page.write_bytes(prior)
+        chunks = site / SLUG / "chunks"
+        (chunks / chunk_key).rename(chunks / commit)
+        prior_overview = chunks / commit / "map-0.part"
+        overview = json.loads(prior_overview.read_bytes())
+        del overview["bundle_version"], overview["symbol_edge_kinds"]
+        prior_bytes = split_document(overview)[0]
+        prior_overview.write_bytes(prior_bytes)
+        legacy = source_chunks.rename(source_chunks.with_name(commit))
+        (legacy / "map-0.part").write_bytes(prior_bytes)
+        legacy_manifest = {key: value for key, value in snapshot.items() if key != "bundle_version"}
+        curate.write_json(manifest, legacy_manifest)
+        other = (site / keep / "index.html").read_bytes()
+        try:
+            refresh(Path("/usr/bin/false"))
+        except subprocess.CalledProcessError:
+            pass
+        else:
+            raise AssertionError("expected a failed legacy refresh")
+        assert stage() == 1
+        assert page.read_bytes() == prior and (site / keep / "index.html").read_bytes() == other
+
+        curate.write_json(workspace / "opt-outs.json", {opted_out: ids[opted_out]})
+        assert stage() == 2
+        for slug in (opted_out, private):
+            assert not (site / slug).exists() and not curate.snapshot_path(workspace, slug).exists()
+            assert slug not in (site / "index.html").read_text()
+        assert page.read_bytes() == prior and prior_overview.read_bytes() == prior_bytes
+        assert (site / keep / "index.html").read_bytes() == other
+        assert curate.read_json(manifest) == legacy_manifest
+        assert curate.read_json(workspace / "withdrawn-repository-ids.json") == {opted_out: 9, private: 10}
+        assert stage() == 1
+        assert prior_overview.read_bytes() == prior_bytes
+
+        curate.write_json(ledger, {"2000-01-01": [7]})
+        assert refresh(binary) == 0 and len(remote.requests) == 2
+        assert stage() == 0 and chunk_key.encode() in page.read_bytes()
+        assert not legacy.exists() and not prior_overview.exists()
+        assert (site / keep / "index.html").read_bytes() == other
+        assert all(not (site / slug).exists() for slug in (opted_out, private))
+
+        # Keep a legacy snapshot staged while the other map is withdrawn.
+        keep_manifest = curate.snapshot_path(workspace, keep)
+        keep_snapshot = curate.read_json(keep_manifest)
+        del keep_snapshot["bundle_version"]
+        curate.write_json(keep_manifest, keep_snapshot)
+        kept = site / keep
+        kept_page = kept / "index.html"
+        kept_page.write_bytes(other.replace(f"/chunks/{chunk_key}/".encode(), f"/chunks/{commit}/".encode()))
+        kept_chunks = kept / "chunks"
+        (kept_chunks / chunk_key).rename(kept_chunks / commit)
+        (kept_chunks / commit / "map-0.part").write_bytes(prior_bytes)
+        retained = {
+            path: digest for path, digest in site_fingerprint(site).items()
+            if path.is_relative_to(keep)
+        }
+        approvals = curate.read_json(allowlist)
+
+        for boundary, quota_blocks_retry in (("before", True), ("after", True), ("before", False)):
+            published = site_fingerprint(site)
+            requests = len(remote.requests)
+            curate.write_json(allowlist, {name: entry for name, entry in approvals.items() if name != SLUG})
+            interrupt_publication(workspace, lambda: refresh(binary), boundary)
+            assert not manifest.exists() and not source_chunks.exists()
+            if boundary == "before":
+                assert site_fingerprint(site) == published
             else:
-                assert not exclusions.exists() and detached.exists()
+                assert not page.parent.exists()
+            post_interrupt = site_fingerprint(site)
+
+            # The same-day reservation still applies when eligibility recovers.
+            curate.write_json(allowlist, approvals)
+            if quota_blocks_retry:
+                try:
+                    refresh(binary)
+                except curate.Refused as error:
+                    assert str(error) == "this repository already had a remap attempt today (UTC)"
+                else:
+                    raise AssertionError("expected the recovered refresh to hit quota")
+                assert not manifest.exists() and len(remote.requests) == requests
+            else:
+                curate.write_json(ledger, {"2000-01-01": [7]})
+                assert refresh(binary) == 0 and len(remote.requests) == requests + 1
+                assert manifest.exists()
+            excluded = site_fingerprint(site)
+            assert set(curate.catalog_rows(site)) == {keep} and not page.parent.exists()
+            assert all(excluded[path] == digest for path, digest in retained.items())
+            if boundary == "after":
+                assert excluded == post_interrupt
+            assert not (workspace / ".site-candidate").exists()
+            assert curate.read_json(workspace / "opt-outs.json") == {opted_out: ids[opted_out]}
+
+            if quota_blocks_retry:
+                curate.write_json(ledger, {"2000-01-01": [7]})
+                assert refresh(binary) == 0 and len(remote.requests) == requests + 1
+                assert manifest.exists() and site_fingerprint(site) == excluded
+            assert stage() == 1 and page.exists()
 
 
 def blocked_revoke(workspace, allowlist):

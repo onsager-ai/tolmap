@@ -52,6 +52,11 @@ body:has(.curated-directory, .curated-heading) {
   font-size: 0.9375rem;
 }
 
+.curated-test-total {
+  font-size: 1.125rem;
+  font-weight: 700;
+}
+
 .curated-heading a,
 .curated-directory a {
   text-decoration: underline;
@@ -130,6 +135,27 @@ body:has(.curated-directory, .curated-heading) {
 .curated-panel h3 {
   margin-top: 1rem;
   font-weight: 600;
+}
+
+.curated-test {
+  font-weight: 700;
+}
+
+.curated-search {
+  display: grid;
+  gap: 0.35rem;
+  margin-bottom: 1rem;
+}
+
+.curated-search input {
+  width: 100%;
+  min-height: 44px;
+  font: inherit;
+  padding: 0.4rem 0.65rem;
+  color: inherit;
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: 4px;
 }
 
 .curated-crumbs,

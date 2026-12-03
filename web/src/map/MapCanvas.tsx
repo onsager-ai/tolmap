@@ -41,6 +41,7 @@ export interface MapCanvasHandle {
 
 interface MapCanvasProps {
   doc: MapDocument;
+  testFiles?: ReadonlySet<number>;
   lens?: LensReport;
   lensRoads?: readonly CutRoad[];
   lensComparison?: LensComparison;
@@ -61,6 +62,7 @@ interface MapCanvasProps {
   /** Issue #82 C2: every district's symbols document React currently has --
    * see data/queries.ts's useDistrictSymbolsMap. */
   districtSymbols: ReadonlyMap<number, DistrictSymbols>;
+  districtReferences?: MapRenderState["districtReferences"];
   selHSym: number | null;
   /** docs/UX.md §3.3: the real chrome around the map (MapRenderer's
    * FrameInsets doc comment). */
@@ -77,6 +79,7 @@ interface MapCanvasProps {
  * pan frame is the thing this split avoids. */
 export function MapCanvas({
   doc,
+  testFiles,
   lens,
   lensRoads,
   lensComparison,
@@ -95,6 +98,7 @@ export function MapCanvas({
   folderLabels,
   activeDirectory,
   districtSymbols,
+  districtReferences,
   selHSym,
   insets,
   callbacks,
@@ -188,6 +192,7 @@ export function MapCanvas({
     renderer.setInsets(insetsRef.current);
     const state: MapRenderState = {
       doc,
+      testFiles,
       lens,
       lensRoads,
       lensComparison,
@@ -206,6 +211,7 @@ export function MapCanvas({
       folderLabels,
       activeDirectory,
       districtSymbols,
+      districtReferences,
       selHSym,
     };
     renderer.fit(false, state);
@@ -233,6 +239,7 @@ export function MapCanvas({
     }
     const state: MapRenderState = {
       doc,
+      testFiles,
       lens,
       lensRoads,
       lensComparison,
@@ -251,10 +258,11 @@ export function MapCanvas({
       folderLabels,
       activeDirectory,
       districtSymbols,
+      districtReferences,
       selHSym,
     };
     renderer.render(state);
-  }, [doc, lens, lensRoads, lensComparison, impactFiles, impactDistricts, geo, layer, sel, selSym, selD, route, packageGrouping, districtPaths, folderFiles, folderOnlyIslands, folderLabels, activeDirectory, districtSymbols, selHSym]);
+  }, [doc, testFiles, lens, lensRoads, lensComparison, impactFiles, impactDistricts, geo, layer, sel, selSym, selD, route, packageGrouping, districtPaths, folderFiles, folderOnlyIslands, folderLabels, activeDirectory, districtSymbols, districtReferences, selHSym]);
 
   // docs/UX.md §3.3: new chrome insets (a sheet detent, a resize) reach the
   // renderer without moving the camera -- MapView decides when a move is
