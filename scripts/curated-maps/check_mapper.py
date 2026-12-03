@@ -71,9 +71,7 @@ def check_input(root):
     })))
 
 
-def check_mapping(root, binary, libraries):
-    source = root / "synthetic"
-    source.mkdir()
+def synthetic_sources():
     blobs = {
         "services/core/go.mod": b"module example.com/curated\n",
         "services/core/cmd/main.go": (
@@ -94,6 +92,13 @@ def check_mapping(root, binary, libraries):
             f"def measure{index}(value):\n"
             f"    return value if value > {index} else measure{next_file}(value + 1)\n"
         ).encode()
+    return blobs
+
+
+def check_mapping(root, binary, libraries):
+    source = root / "synthetic"
+    source.mkdir()
+    blobs = synthetic_sources()
     languages = ["py", "go", "ts"]
     wanted = mapper.approved_sources(mapper.source_files(source_tree(blobs)), languages)
     assert set(wanted) == blobs.keys() - {"frontend/package.json"}

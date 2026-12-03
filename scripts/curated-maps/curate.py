@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+from dataclasses import dataclass
 import datetime as dt
 import fcntl
 import gzip
@@ -11,9 +12,11 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import shutil
 import signal
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -21,36 +24,29 @@ import tomllib
 import urllib.parse
 import urllib.request
 
+from mapper import (
+    EXTENSIONS, MAX_FILES, MAX_PAGE, MIB, Refused, approved_sources, map_offline, require,
+    sha, snapshot_from_build, source_files, stage_blobs,
+)
+
 ROOT = Path(__file__).resolve().parents[2]
 ALLOWLIST = Path(__file__).with_name("allowlist.json")
-MIB = 1024 * 1024
-MAX_FILES = 1000
-MAX_SOURCE = 25 * MIB
-MAX_PAGE = 20 * MIB
-MARKER = ".tolmap-opt-out"
-EXTENSIONS = {".py": "py", ".go": "go", ".ts": "ts", ".tsx": "ts", ".rs": "rs"}
+MAX_JOBS_PER_DAY = 4
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,38}/[a-z0-9_][a-z0-9_.-]{0,99}", re.ASCII)
-SHA = re.compile(r"[0-9a-f]{40}")
 
 
-class Refused(ValueError):
-    pass
-
-
-def require(condition, message):
-    if not condition:
-        raise Refused(message)
+@dataclass(frozen=True)
+class Pin:
+    commit: str
+    tree: str
+    date: str
+    files: dict[str, tuple[str, int, str]]
 
 
 def slug_path(slug):
     require(isinstance(slug, str) and SLUG.fullmatch(slug), "expected a canonical owner/repo")
     require(slug.split("/", 1)[0] not in {"assets", "fonts"}, "repository overlaps a site asset path")
     return Path(slug)
-
-
-def sha(value):
-    require(isinstance(value, str) and SHA.fullmatch(value), "invalid Git commit or object id")
-    return value
 
 
 def date(value):
@@ -70,11 +66,13 @@ def read_json(path, limit=MAX_PAGE):
     return json.loads(read_bytes(path, limit))
 
 
-def write_json(path, value):
+def write_json(path, value, limit=MAX_PAGE):
+    data = json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode()
+    require(len(data) <= limit, f"{path.name} exceeds its size limit")
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         pending = Path(stream.name)
         try:
-            stream.write(json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode())
+            stream.write(data)
             stream.close()
             pending.replace(path)
         finally:
@@ -112,31 +110,17 @@ def api(path):
     return json.loads(fetch("https://api.github.com/repos/" + path, 4 * MIB))
 
 
-def source_files(tree):
-    require(tree["truncated"] is False, "GitHub returned an incomplete source tree")
-    files = {}
-    total = 0
-    for entry in tree["tree"]:
-        path = entry["path"]
-        require(path != MARKER, "repository has opted out")
-        if entry["type"] != "blob" or entry["mode"] not in ("100644", "100755"):
-            continue
-        language = EXTENSIONS.get(Path(path).suffix)
-        if language is None:
-            continue
-        size = entry["size"]
-        require(type(size) is int and size >= 0 and path not in files, "invalid Git tree")
-        files[path] = (sha(entry["sha"]), size, language)
-        total += size
-        require(len(files) <= MAX_FILES and total <= MAX_SOURCE, "repository exceeds source limits")
-    require(files, "repository has no supported source files")
-    return files
+def commit_metadata(slug, commit):
+    metadata = api(f"{slug}/git/commits/{commit}")
+    require(metadata["sha"] == commit, "GitHub returned a different commit")
+    return sha(metadata["tree"]["sha"]), date(metadata["committer"]["date"])
 
 
-def eligible(slug, repository_id):
+def eligible(slug, approval):
     repository = api(slug)
     require(
-        repository["id"] == repository_id and repository["private"] is False
+        type(repository["id"]) is int and repository["id"] == approval["id"]
+        and repository["private"] is False
         and repository["visibility"] == "public" and repository["full_name"].lower() == slug,
         "repository is no longer the approved public repository",
     )
@@ -145,12 +129,48 @@ def eligible(slug, repository_id):
     require(ref["ref"] == "refs/heads/" + branch and ref["object"]["type"] == "commit",
             "GitHub did not confirm the default branch")
     commit = sha(ref["object"]["sha"])
-    metadata = api(f"{slug}/git/commits/{commit}")
-    require(metadata["sha"] == commit, "GitHub returned a different commit")
-    tree_id = sha(metadata["tree"]["sha"])
+    tree_id, commit_date = commit_metadata(slug, commit)
     tree = api(f"{slug}/git/trees/{tree_id}?recursive=1")
     require(tree["sha"] == tree_id, "GitHub returned a different tree")
-    return commit, date(metadata["committer"]["date"]), source_files(tree)
+    return Pin(commit, tree_id, commit_date, approved_sources(source_files(tree), approval["languages"]))
+
+
+def git_limits():
+    resource.setrlimit(resource.RLIMIT_FSIZE, (32 * MIB, 32 * MIB))
+    resource.setrlimit(resource.RLIMIT_AS, (256 * MIB, 256 * MIB))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+
+def run_git(*args, **kwargs):
+    subprocess.run(
+        ["/usr/bin/timeout", "--signal=KILL", "30s", "/usr/bin/git",
+         "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
+         "-c", "http.followRedirects=false", "-c", "fetch.unpackLimit=1",
+         "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", *args],
+        check=True, preexec_fn=git_limits,
+        env={
+            "PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0",
+        },
+        **kwargs,
+    )
+
+
+def acquire_sources(scratch, slug, wanted, source):
+    # Fetch only blob IDs from the pinned tree into a fresh object store.
+    # No repository checkout, hooks, submodules, or LFS smudge filters.
+    objects = scratch / "objects.git"
+    run_git("init", "--quiet", "--bare", "--template=", str(objects))
+    request = [blob for _, (blob, _, _) in sorted(wanted.items())]
+    unique = "".join(f"{blob}\n" for blob in sorted(set(request))).encode()
+    run_git("-C", str(objects), "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
+            "--no-write-fetch-head", "--no-auto-maintenance", "--stdin",
+            f"https://github.com/{slug}.git", input=unique)
+    with tempfile.TemporaryFile(dir=scratch) as batch:
+        run_git("-C", str(objects), "cat-file", "--batch",
+                input="".join(f"{blob}\n" for blob in request).encode(), stdout=batch)
+        batch.seek(0)
+        stage_blobs(batch, source, wanted)
 
 
 def load_published_map(map_path, symbol_files):
@@ -187,11 +207,6 @@ def snapshot_path(workspace, slug):
     return workspace / "snapshots" / path.parent / (path.name + ".json")
 
 
-def remove_snapshot(workspace, slug):
-    invalidate_site(workspace)
-    snapshot_path(workspace, slug).unlink(missing_ok=True)
-
-
 def invalidate_site(workspace):
     path = workspace / "site"
     if path.exists():
@@ -213,9 +228,10 @@ def verified_snapshot(snapshot, approval, head):
     commit = sha(snapshot["commit"])
     require(snapshot["repository_id"] == approval["id"]
             and snapshot["languages"] == approval["languages"], "stored map approval differs")
-    if commit != head:
-        old = api(f"{snapshot['slug']}/git/commits/{commit}")
-        require(old["sha"] == commit, "pinned commit is no longer available")
+    tree, commit_date = ((head.tree, head.date) if commit == head.commit
+                         else commit_metadata(snapshot["slug"], commit))
+    require(snapshot["tree"] == tree and snapshot["date"] == commit_date,
+            "stored map pin differs from GitHub")
     return snapshot
 
 
@@ -358,7 +374,7 @@ def revoke(workspace, slug, allowlist):
     if site.exists():
         detached_dir.mkdir(parents=True, exist_ok=True)
         detached = site.rename(detached_dir / str(denied[slug] or 0))
-    write_json(exclusions, denied)
+    write_json(exclusions, denied, MIB)
     if not resolved:
         raise Refused(f"{slug}: cannot resolve the repository ID for revocation")
     path.unlink(missing_ok=True)
@@ -366,8 +382,7 @@ def revoke(workspace, slug, allowlist):
         shutil.rmtree(detached)
 
 
-def stage(workspace, assets, allowlist):
-    invalidate_site(workspace)
+def recover_opt_outs(workspace):
     exclusions = workspace / "opt-outs.json"
     denied = read_ids(exclusions)
     detached_sites = sorted((workspace / "detached-sites").glob("*/*/*"))
@@ -376,13 +391,84 @@ def stage(workspace, assets, allowlist):
         if not valid_repository_id(denied.get(slug)):
             denied[slug] = detached_site_id(detached)
     require(all(valid_repository_id(value) for value in denied.values()),
-            "resolve repository IDs for pending opt-outs before staging")
+            "resolve repository IDs for pending opt-outs")
     if detached_sites:
-        write_json(exclusions, denied)
+        write_json(exclusions, denied, MIB)
         for detached in detached_sites:
             shutil.rmtree(detached)
-    records = workspace / "withdrawn-repository-ids.json"
-    prior_ids = read_ids(records)
+    return denied
+
+
+def withdraw(workspace, slug, repository_id):
+    invalidate_site(workspace)
+    if repository_id is not None:
+        records = workspace / "withdrawn-repository-ids.json"
+        prior_ids = read_ids(records)
+        if prior_ids.get(slug) != repository_id:
+            prior_ids[slug] = repository_id
+            write_json(records, prior_ids, MIB)
+    snapshot_path(workspace, slug).unlink(missing_ok=True)
+
+
+def refresh_state(workspace, slug):
+    repository_id = None
+    current = snapshot_path(workspace, slug)
+    denied = recover_opt_outs(workspace)
+    try:
+        snapshot = read_json(current) if current.exists() else None
+        if snapshot is not None:
+            repository_id = snapshot_repository_id(snapshot, slug)
+        approval = approved(slug, load_allowlist(), denied)
+        require(approval, "no current production approval")
+        head = eligible(slug, approval)
+        if snapshot is not None:
+            verified_snapshot(snapshot, approval, head)
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        if current.exists() or (workspace / "site" / slug).exists():
+            withdraw(workspace, slug, repository_id)
+        raise Refused(f"{slug} withdrawn locally: {error}") from error
+    return approval, head, snapshot
+
+
+def reserve_job(workspace, repository_id):
+    path = workspace / "runs.json"
+    today = dt.datetime.now(dt.UTC).date().isoformat()
+    jobs = (read_json(path, MIB) if path.exists() else {}).get(today, [])
+    require(repository_id not in jobs, "this repository already had a remap attempt today (UTC)")
+    require(len(jobs) < MAX_JOBS_PER_DAY, "daily curator job limit reached")
+    write_json(path, {today: [*jobs, repository_id]}, MIB)
+
+
+def refresh(workspace, slug, binary, libraries):
+    approval, head, snapshot = refresh_state(workspace, slug)
+    if snapshot is not None and snapshot["commit"] == head.commit:
+        print(f"{slug} is already mapped at {head.commit}")
+        return
+    binary, libraries = binary.resolve(strict=True), libraries.resolve(strict=True)
+    reserve_job(workspace, approval["id"])
+    with tempfile.TemporaryDirectory(dir=workspace) as directory:
+        scratch = Path(directory)
+        source = scratch / "source"
+        source.mkdir()
+        try:
+            acquire_sources(scratch, slug, head.files, source)
+            data = snapshot_from_build(map_offline(binary, libraries, source, approval["languages"]))
+        finally:
+            confirmed_approval, confirmed_head, _ = refresh_state(workspace, slug)
+    require(confirmed_approval == approval, "approval changed while building")
+    require(confirmed_head == head, "source pin changed while building; previous map retained")
+    current = snapshot_path(workspace, slug)
+    current.parent.mkdir(parents=True, exist_ok=True)
+    write_json(current, {
+        "slug": slug, "repository_id": approval["id"], "languages": approval["languages"],
+        "commit": head.commit, "tree": head.tree, "date": head.date, **data,
+    })
+    print(f"{slug} mapped at {head.commit}")
+
+
+def stage(workspace, assets, allowlist):
+    invalidate_site(workspace)
+    denied = recover_opt_outs(workspace)
     snapshots = []
     withdrawn = False
     for path in sorted((workspace / "snapshots").glob("*/*.json")):
@@ -393,13 +479,10 @@ def stage(workspace, assets, allowlist):
             snapshot = read_json(path)
             repository_id = snapshot_repository_id(snapshot, slug)
             require(approval, "no current approval")
-            head, _, _ = eligible(slug, approval["id"])
+            head = eligible(slug, approval)
             snapshots.append(verified_snapshot(snapshot, approval, head))
         except (OSError, KeyError, TypeError, ValueError) as error:
-            if repository_id is not None and prior_ids.get(slug) != repository_id:
-                prior_ids[slug] = repository_id
-                write_json(records, prior_ids)
-            remove_snapshot(workspace, slug)
+            withdraw(workspace, slug, repository_id)
             withdrawn = True
             print(f"{slug} withdrawn locally: {error}", file=sys.stderr)
     write_site(workspace / "site", assets, snapshots)
@@ -407,12 +490,12 @@ def stage(workspace, assets, allowlist):
 
 
 @contextlib.contextmanager
-def locked_workspace(path):
+def locked_workspace(path, *, wait=False):
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     require(stat.S_IMODE(path.stat().st_mode) & 0o077 == 0,
             "curator workspace must be private (chmod 700)")
     with (path / ".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
 
 
@@ -421,6 +504,10 @@ def main():
     cmds = parser.add_subparsers(dest="command", required=True)
     production = argparse.ArgumentParser(add_help=False)
     production.add_argument("--workspace", type=Path, required=True)
+    cmd = cmds.add_parser("refresh", parents=[production])
+    cmd.add_argument("slug")
+    cmd.add_argument("--mapper", type=Path, required=True)
+    cmd.add_argument("--libraries", type=Path, required=True)
     cmd = cmds.add_parser("revoke", parents=[production])
     cmd.add_argument("slug")
     cmd = cmds.add_parser("stage", parents=[production])
@@ -435,7 +522,10 @@ def main():
         return 0
 
     workspace = args.workspace.resolve()
-    with locked_workspace(workspace):
+    with locked_workspace(workspace, wait=args.command == "revoke"):
+        if args.command == "refresh":
+            refresh(workspace, args.slug, args.mapper, args.libraries)
+            return 0
         if args.command == "stage":
             invalidate_site(workspace)
         allowlist = load_allowlist()
@@ -451,5 +541,5 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as error:
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, tarfile.TarError) as error:
         sys.exit(f"Curator refused: {error}")

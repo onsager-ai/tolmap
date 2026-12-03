@@ -9,7 +9,7 @@ on:
       - "data/fixtures.toml"
       - "data/flask.json"
   push:
-    branches: [main]
+    branches: [main, "t3/integrate-curator-*"]
     paths:
       - ".github/workflows/curated-maps.yml"
       - "scripts/curated-maps/**"
