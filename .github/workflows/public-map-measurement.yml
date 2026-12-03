@@ -1,0 +1,63 @@
+name: Public map measurement
+
+on:
+  push:
+    branches: [t3/public-ci-map-measurement]
+    paths: [.github/workflows/public-map-measurement.yml, .github/measurement/**]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 5739128f2bbf57174a1dff974688bcaeba8f35be
+          path: reviewed-mapper
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 4ff9bf7b5ab4da3715a76bff868b2dbc0d0d762e
+          path: reviewed-viewer
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.21.0"
+      - name: Build the reviewed Tolmap mapper
+        working-directory: reviewed-mapper
+        run: |
+          export LEIDEN_PREFIX="$RUNNER_TEMP/leiden"
+          bash scripts/install-leiden.sh "$LEIDEN_PREFIX" >"$RUNNER_TEMP/leiden-build.log" 2>&1 || {
+            tail -60 "$RUNNER_TEMP/leiden-build.log"
+            exit 1
+          }
+          cargo build --locked --release --bin tolmap
+      - name: Install the reviewed Bubblewrap launcher configuration
+        run: |
+          sudo apt-get install -y apparmor bubblewrap
+          if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1 ]; then
+            sudo apparmor_parser -r <<'PROFILE'
+          abi <abi/4.0>,
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          fi
+      - name: Build the reviewed static viewer and install Chromium
+        working-directory: reviewed-viewer/web
+        run: |
+          corepack enable
+          corepack prepare pnpm@9.15.9 --activate
+          pnpm install --frozen-lockfile
+          pnpm exec vite build --config curated/vite.config.ts --outDir "$RUNNER_TEMP/curated-assets"
+          pnpm exec playwright install --with-deps --only-shell chromium
+          cp ../../.github/measurement/browser.mjs curated/measurement.mjs
+      - name: Measure Magpie, then T3 Code, then conditional Orca
+        run: bash .github/measurement/run.sh
