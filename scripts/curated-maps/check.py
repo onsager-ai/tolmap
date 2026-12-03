@@ -104,14 +104,52 @@ def check_site(root, assets):
     assert not cache.exists() and not (site / "onsager-ai/tolmap").exists()
     refuses(lambda: curate.slug_path("repo/../private"))
 
-    # A recorded opt-out persists by slug and repository ID and invalidates the
-    # entire previously staged tree before a replacement can be built.
-    curate.write_json(cache, fixture)
-    curate.revoke(workspace, fixture["slug"], allowlist, {})
+
+def check_revocation(root, assets):
+    slug, renamed = "test/map", "new-owner/map"
+    rename_approval = {renamed: {"id": 7, "languages": ["py"]}}
+    for withdraw_first in (False, True):
+        workspace = root / f"revoke-{withdraw_first}"
+        cache = curate.snapshot_path(workspace, slug)
+        cache.parent.mkdir(parents=True)
+        curate.write_json(cache, {"slug": slug, "repository_id": 7})
+        site = workspace / "site"
+        site.mkdir()
+        # Approval has been removed. Staging may already have withdrawn the map.
+        if withdraw_first:
+            assert curate.stage(workspace, assets, {}, {}) == 2
+            assert not cache.exists() and not (site / slug).exists()
+        curate.revoke(workspace, slug, {}, {})
+        denied = curate.read_json(workspace / "opt-outs.json")
+        assert denied == {slug: 7}
+        assert not cache.exists() and not site.exists()
+        assert curate.approved(renamed, rename_approval, denied) is None
+        curate.revoke(workspace, slug, {}, denied)
+        assert curate.read_json(workspace / "opt-outs.json") == {slug: 7}
+        renamed_cache = curate.snapshot_path(workspace, renamed)
+        renamed_cache.parent.mkdir()
+        curate.write_json(renamed_cache, {"slug": renamed, "repository_id": 7})
+        with patch.object(curate, "eligible") as eligible:
+            assert curate.stage(workspace, assets, rename_approval, denied) == 2
+            eligible.assert_not_called()
+        assert not renamed_cache.exists() and not (site / renamed).exists()
+
+    workspace = root / "unresolved"
+    cache = curate.snapshot_path(workspace, slug)
+    cache.parent.mkdir(parents=True)
+    curate.write_json(cache, {"slug": renamed, "repository_id": 7})
+    site = workspace / "site"
+    site.mkdir()
+    refuses(lambda: curate.revoke(workspace, slug, {}, {}))
+    assert cache.exists() and not site.exists()
     denied = curate.read_json(workspace / "opt-outs.json")
-    assert denied == {fixture["slug"]: 1}
-    assert not cache.exists() and not site.exists()
-    assert curate.approved("new-owner/tolmap", {"new-owner/tolmap": {"id": 1}}, denied) is None
+    assert denied == {slug: None}
+    refuses(lambda: curate.stage(workspace, assets, rename_approval, denied))
+    assert not site.exists()
+    curate.write_json(cache, {"slug": slug, "repository_id": 7})
+    curate.revoke(workspace, slug, {}, denied)
+    assert curate.read_json(workspace / "opt-outs.json") == {slug: 7}
+    assert not cache.exists()
 
 
 if __name__ == "__main__":
@@ -123,4 +161,5 @@ if __name__ == "__main__":
         check_input()
         check_eligibility()
         check_site(Path(directory), args.assets)
+        check_revocation(Path(directory), args.assets)
     print("Curated maps checks passed")

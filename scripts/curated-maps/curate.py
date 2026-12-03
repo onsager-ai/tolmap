@@ -176,7 +176,7 @@ def load_allowlist():
     for slug, entry in entries.items():
         slug_path(slug)
         languages = entry["languages"]
-        require(type(entry["id"]) is int and entry["id"] > 0 and isinstance(languages, list)
+        require(valid_repository_id(entry["id"]) and isinstance(languages, list)
                 and languages and len(languages) == len(set(languages))
                 and set(languages) <= set(EXTENSIONS.values()), "invalid production approval")
     return entries
@@ -188,8 +188,8 @@ def snapshot_path(workspace, slug):
 
 
 def remove_snapshot(workspace, slug):
-    snapshot_path(workspace, slug).unlink(missing_ok=True)
     invalidate_site(workspace)
+    snapshot_path(workspace, slug).unlink(missing_ok=True)
 
 
 def invalidate_site(workspace):
@@ -198,13 +198,23 @@ def invalidate_site(workspace):
         shutil.rmtree(path)
 
 
-def verified_snapshot(path, slug, approval, head):
-    snapshot = read_json(path)
+def valid_repository_id(value):
+    return type(value) is int and value > 0
+
+
+def snapshot_repository_id(snapshot, slug):
+    repository_id = snapshot["repository_id"]
+    require(snapshot["slug"] == slug and valid_repository_id(repository_id),
+            "stored map has no matching repository identity")
+    return repository_id
+
+
+def verified_snapshot(snapshot, approval, head):
     commit = sha(snapshot["commit"])
-    require(snapshot["slug"] == slug and snapshot["repository_id"] == approval["id"]
+    require(snapshot["repository_id"] == approval["id"]
             and snapshot["languages"] == approval["languages"], "stored map approval differs")
     if commit != head:
-        old = api(f"{slug}/git/commits/{commit}")
+        old = api(f"{snapshot['slug']}/git/commits/{commit}")
         require(old["sha"] == commit, "pinned commit is no longer available")
     return snapshot
 
@@ -315,29 +325,53 @@ def approved(slug, allowlist, denied):
     return entry if entry and slug not in denied and entry["id"] not in denied.values() else None
 
 
+def withdrawn_ids(path):
+    return read_json(path, MIB) if path.exists() else {}
+
+
 def revoke(workspace, slug, allowlist, denied):
-    slug_path(slug)
-    denied.setdefault(slug, allowlist.get(slug, {}).get("id"))
+    path = snapshot_path(workspace, slug)
+    repository_id = denied.get(slug)
+    if not valid_repository_id(repository_id):
+        try:
+            if path.exists():
+                repository_id = snapshot_repository_id(read_json(path), slug)
+            else:
+                prior_ids = withdrawn_ids(workspace / "withdrawn-repository-ids.json")
+                repository_id = prior_ids.get(slug, allowlist.get(slug, {}).get("id"))
+        except (OSError, KeyError, TypeError, ValueError):
+            repository_id = None
+    resolved = valid_repository_id(repository_id)
+    denied[slug] = repository_id if resolved else None
     write_json(workspace / "opt-outs.json", denied)
+    if not resolved:
+        invalidate_site(workspace)
+        raise Refused(f"{slug}: cannot resolve the repository ID for revocation")
     remove_snapshot(workspace, slug)
 
 
 def stage(workspace, assets, allowlist, denied):
     invalidate_site(workspace)
+    require(all(valid_repository_id(value) for value in denied.values()),
+            "resolve repository IDs for pending opt-outs before staging")
+    records = workspace / "withdrawn-repository-ids.json"
+    prior_ids = withdrawn_ids(records)
     snapshots = []
     withdrawn = False
     for path in sorted((workspace / "snapshots").glob("*/*.json")):
         slug = f"{path.parent.name}/{path.name.removesuffix('.json')}"
-        approval = approved(slug, allowlist, denied)
-        if not approval:
-            path.unlink()
-            withdrawn = True
-            print(f"{slug} withdrawn locally: no current approval", file=sys.stderr)
-            continue
+        repository_id = None
         try:
+            approval = approved(slug, allowlist, denied)
+            snapshot = read_json(path)
+            repository_id = snapshot_repository_id(snapshot, slug)
+            require(approval, "no current approval")
             head, _, _ = eligible(slug, approval["id"])
-            snapshots.append(verified_snapshot(path, slug, approval, head))
+            snapshots.append(verified_snapshot(snapshot, approval, head))
         except (OSError, KeyError, TypeError, ValueError) as error:
+            if repository_id is not None and prior_ids.get(slug) != repository_id:
+                prior_ids[slug] = repository_id
+                write_json(records, prior_ids)
             remove_snapshot(workspace, slug)
             withdrawn = True
             print(f"{slug} withdrawn locally: {error}", file=sys.stderr)
