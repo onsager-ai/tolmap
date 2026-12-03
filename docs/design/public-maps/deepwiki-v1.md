@@ -10,7 +10,7 @@
 
 ## Scope and delivery
 
-**Pilot queue.** Start with Tolmap, Aider and ripgrep under the routine source intake limits, alongside the separate measured pins for Magpie (8,141 mapped files and 5,742 tests) and T3 Code (7,899 mapped files and 2,525 tests). Of 20 pinned candidates, 12 fit the routine intake limits on paper, two use the separately approved pinned release intake, and six exceed routine intake and remain on hold. The routine allowlist starts empty. Orca stays on hold. Its tests-included export reached at least 64.94 MiB before refusal at the approved 64 MiB cap. [Twenty pinned candidates and size estimates][evidence] · [Orca CI][orca] · [Curator intake][curator] · [Pinned release][release]
+**Pilot queue.** Start with Tolmap, Aider and ripgrep under the routine source intake limits, alongside the separate measured pins for Magpie (8,141 mapped files and 5,742 tests) and T3 Code (7,899 mapped files and 2,525 tests). Of 20 pinned candidates, 12 fit the routine intake limits on paper, two use the separately approved pinned release intake, and six exceed routine intake and remain on hold. The routine allowlist starts empty. Orca stays on hold under every design. Its receiver refused the export at ≥68,097,188 bytes (68.10 MB, 64.94 MiB) and ≥71 parts. The 169.68 s run ended at refusal and audit. None of the serving options changes the 64 MiB export limit. [Twenty pinned candidates and size estimates][evidence] · [Orca CI][orca] · [Curator intake][curator] · [Pinned release][release]
 
 **Refresh.** Use standard public GitHub runners for **$0** in runner fees. Check pins and eligibility daily (for example 03:41 UTC). Queue changed pins oldest first in one persistent ledger. Unchanged pins use zero map jobs. Each stable repository ID gets one attempt per UTC day and the curator gets four globally, including failures. Four 300 s receivers allow up to 20 minutes of receiver time per day, plus acquisition, validation and CI overhead. All 20 changed pins would take at least five quota days even after clearing intake limits. The two-map job took 17m10s including build and browser. Its guarded block took 197 s, and cold acquisition to preview took 103.276 s and 76.294 s per map. [Curator procedure][curator] · [Measured CI][ci] · [GitHub billing][billing] · [Schedule behavior][schedule]
 
@@ -18,11 +18,13 @@
 
 **Recommend private R2 behind the edge Worker.** Send district shapes first, then fetch search and district slices on demand. A fresh admission lookup before cached data adds latency, but avoids an origin trip and keeps map data outside historical frontend releases. Start within shared free allowances. Paid and overages require owner approval. [Design, cost and withdrawal evidence][evidence]
 
-| Frontend always Workers Static Assets | Cold phone first usable, estimated | Monthly USD at 1k / 100k / 1M map views |
+| Frontend always Workers Static Assets | Cold phone first usable, estimated | Monthly USD at 1k / 100k / 1M views |
 | --- | --- | --- |
-| Edge Worker + private R2 | ~1–2.4 s with a slim first view | $0 / $0 / $5 where allowances are available |
-| Own-host API behind Cloudflare | ~1.2–3 s with the same slim view | $0 on confirmed spare capacity or ~$6 fixed at each volume |
-| Static maps + search-only Worker | Existing overview transfer remains on the critical path | $0 / $0 / $0 within daily limits, $5 if Paid is needed |
+| Edge Worker + private R2 | ~1–2.4 s with a slim first view. A future larger map could use bounded slices. | $0 / $0 / $5 where allowances are available |
+| Own-host API behind Cloudflare | ~1.2–3 s with a slim view. A larger map would also need origin capacity. | $0 on confirmed spare capacity or ~$6 fixed at each volume |
+| Static maps + search-only Worker | The full static overview still transfers. A larger map needs a smaller or lazy-loaded overview. | $0 / $0 / $0 within daily limits, $5 if Paid is needed |
+
+For Orca, all three need a validated export and an owner decision on admission. Judge visitor fit by first-view, search and district bytes plus browser CPU and memory. Judge corpus fit separately by storage, index size, retention and successful bounded refresh. [Orca by design][evidence]
 
 **Visitor targets.** Use p75 at 390 px on slow 4G for cold navigation to a usable map **<1.5 s**, last keystroke to a selectable file result **<200 ms**, and district tap to readable details **<300 ms**. Record 1280 px broadband, warm browser and edge hit/miss cohorts separately. A 150 ms RTT plus 10 KB on 1.6 Mb/s already takes ~200 ms. Targets for remote-only search and cold districts need real evidence. Visitor transfer matrix pending. [Timing definitions and baselines][evidence]
 

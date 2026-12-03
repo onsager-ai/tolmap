@@ -52,7 +52,7 @@ Files counts regular tracked blobs. Source gives supported paths before → afte
 | [colbymchenry/codegraph](https://github.com/colbymchenry/codegraph/commit/73cd6e48847850ede14554b9b84e04e9f2d4dc2f) | 2,184 | 1,571 → 1,569 | ~3.7–6.3 / 17–42 | Hold, intake |
 | [simonw/llm](https://github.com/simonw/llm/commit/46f0461d9b1ea9e898cac8a1d7333ab9bc6c8f7f) | 126 | 61 → 61 | ~0.15–0.24 / 5–21 | Next |
 
-¹ Orca's tests-included run received 67,048,612 bytes in 70 parts. The next 1 MiB part implied ≥68,097,188 bytes (64.94 MiB) and at least 71 parts. The receiver stopped before full validation. [Approved Orca CI][orca]
+¹ Orca's tests-included run received 67,048,612 bytes in 70 parts. The next 1 MiB part implied ≥68,097,188 bytes (68.10 decimal MB, 64.94 MiB) and at least 71 parts. The receiver stopped before full validation. [Approved Orca CI][orca]
 
 ## Reproduce the counts
 
@@ -160,6 +160,18 @@ The request path serves only validated outputs from the curator. Daily checks an
 
 **C. Static maps with a search-only Worker.** Serve the current versioned overview and district parts asset-first. Call a Worker only for path lookup when the browser lacks the needed data. It uses a private R2 index and the same active-pin gate on search. This has the fewest code invocations, with the current full overview transfer still on the critical path. On withdrawal, disable the search route for the map and redeploy the static site without its map route, aliases or chunks. Retire historical versions and purge stale public responses. Each static deployment can retain publishable map bytes until its access paths are closed. It is the least attractive fit for both the cold phone target and withdrawal. [Workers static asset delivery][worker-static] · [Worker version URLs][worker-version-urls]
 
+### Orca under each design
+
+The receiver stopped Orca’s current tests-included export at the 64 MiB aggregate cap. Moving the same export behind a backend leaves the refusal in place. A future admission needs a representation that can be fully exported and validated within approved bounds, or an explicit owner decision to change those bounds, plus approval for Orca’s pin and intake. Treat that as separate architecture and policy work. The observed lower bound and 169.68 s to refusal and audit give no successful refresh, stored total, index overhead or visitor timing. [Approved Orca CI][orca] · [Pinned release guard][curator-release]
+
+| Design | Orca today | Conditions for a larger corpus |
+| --- | --- | --- |
+| A. Edge Worker + private R2 | Hold. R2 placement does not affect the export cap. | A compact overview, bounded search and district responses and lazy symbol slices keep the full map off the critical path. Validate index correctness and the complete build, object and write counts, retained storage and withdrawal across generations. Worker memory is 128 MB and Free CPU is 10 ms per invocation. Avoid decoding a full corpus in the Worker or browser. |
+| B. Own-host API behind Cloudflare | Hold. A larger disk does not produce an accepted map. | The same response budgets apply, plus origin index memory, storage and backups, disk-read latency, bandwidth and concurrent load. Cap requested pages and response slices. Origin capacity and completed public CI refresh time need evidence. |
+| C. Static + search-only Worker | Hold. Search offload leaves overview and district payloads in the static release. | The host might accept a larger aggregate bundle split into files of ≤25 MiB with ≤20,000 assets per Free Worker version. Visitor first view still downloads the full existing overview, and later district selection still fetches its static parts. A larger corpus would need a smaller or progressively fetched overview, bounded district parts, and a plan for file count, retained releases and withdrawal. |
+
+No global limit on every byte a visitor might eventually request is proposed. Budget bytes and request count before first interaction and for each search or district action. Keep browser parsing, rendering, heap growth and repeated exploration bounded by the slices the user actually requests. An aggregate serving-store budget still matters for current and retained versions, derived search indexes, object/write limits and curator time. The 64 MiB export limit and the 300 s receiver deadline are separate from these visitor and storage budgets. Actual Orca response bytes, browser CPU/memory, cold and warm timing, complete export size, index overhead and successful refresh time are unverified. [Worker limits][worker-limits] · [R2 pricing and operations][r2-price]
+
 ### Latency by action
 
 First usable is elapsed from navigation start to painted district outlines and enabled pan, zoom, district selection and file search control. Search is from final keystroke (debounce included) to a selectable exact or prefix path with repo and district context. District open is from a tap to a visible named district with the first clickable files. The first-usability p75 target is <1.5 s on a 390 px viewport with an empty browser cache on slow 4G. File search <200 ms and district open <300 ms apply to p75 of ordinary interactions on that phone, with client-memory hits, edge hits and misses labeled. Measure 1280 px broadband separately. Keep browser cold/warm independent of edge location cold/warm and preserve the observed interaction mix. Each target specifies a user-visible event, rather than request completion alone.
@@ -231,3 +243,4 @@ Public list prices checked December 3 UTC, before taxes, using the same already-
 [curator-runbook]: https://github.com/onsager-ai/tolmap/blob/1a83dff5500469b3186cdc35d312917927db9df3/docs/design/public-maps/curation.md
 [pages-redirect]: https://developers.cloudflare.com/pages/how-to/redirect-to-custom-domain/
 [orca]: https://github.com/onsager-ai/tolmap/actions/runs/47221531283/job/144664743224
+[curator-release]: https://github.com/onsager-ai/tolmap/blob/e05c01a92a62d056558b546d6b6bf617a6819b3d/docs/design/public-maps/curation.md#pinned-v1-publish-preparation
