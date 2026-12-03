@@ -61,5 +61,5 @@ jobs:
           }
           PROFILE
           fi
-      - name: Check source limits and compare two offline maps
+      - name: Check source limits, local imports, and deterministic offline maps
         run: python3 -B scripts/curated-maps/check_mapper.py --mapper target/release/tolmap --libraries "$LEIDEN_PREFIX/lib"

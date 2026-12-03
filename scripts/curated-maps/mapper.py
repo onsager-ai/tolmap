@@ -14,6 +14,7 @@ MIB = 1024 * 1024
 MAX_FILES = 1000
 MAX_SOURCE = 25 * MIB
 MAX_PAGE = 20 * MIB
+MAX_SCRATCH = 32 * MIB
 MARKER = ".tolmap-opt-out"
 EXTENSIONS = {".py": "py", ".go": "go", ".ts": "ts", ".tsx": "ts", ".rs": "rs"}
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -33,17 +34,6 @@ def sha(value):
     return value
 
 
-def read_bytes(path, limit):
-    with path.open("rb") as stream:
-        data = stream.read(limit + 1)
-    require(len(data) <= limit, f"{path.name} exceeds its size limit")
-    return data
-
-
-def read_json(path, limit=MAX_PAGE):
-    return json.loads(read_bytes(path, limit))
-
-
 def safe_source_path(value):
     require(
         len(value.encode()) <= 512
@@ -52,6 +42,14 @@ def safe_source_path(value):
         and "\\" not in value and all(ord(char) >= 32 and ord(char) != 127 for char in value),
         "unsafe eligible source path",
     )
+
+
+def metadata_language(basename):
+    if basename == "go.mod":
+        return "go"
+    if basename.startswith("tsconfig") and basename.endswith(".json"):
+        return "ts"
+    return None
 
 
 def source_files(tree):
@@ -63,7 +61,8 @@ def source_files(tree):
         require(path != MARKER, "repository has opted out")
         if entry["type"] != "blob" or entry["mode"] not in ("100644", "100755"):
             continue
-        language = EXTENSIONS.get(Path(path).suffix)
+        entry_path = Path(path)
+        language = EXTENSIONS.get(entry_path.suffix) or metadata_language(entry_path.name)
         if language is None:
             continue
         size = entry["size"]
@@ -71,7 +70,8 @@ def source_files(tree):
         files[path] = (sha(entry["sha"]), size, language)
         total += size
         require(len(files) <= MAX_FILES and total <= MAX_SOURCE, "repository exceeds source limits")
-    require(files, "repository has no supported source files")
+    require(any(Path(path).suffix in EXTENSIONS for path in files),
+            "repository has no supported source files")
     return files
 
 
@@ -83,7 +83,8 @@ def approved_sources(files, languages):
                 and basename != "setup.py" and ".config." not in basename):
             safe_source_path(path)
             wanted[path] = entry
-    require(wanted, "no approved languages have source files")
+    require(any(Path(path).suffix in EXTENSIONS for path in wanted),
+            "no approved languages have source files")
     return wanted
 
 
@@ -111,8 +112,8 @@ def mapping_limits():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
-def map_offline(binary, libraries, source, output, languages):
-    """Run the trusted mapper on staged source with an empty output directory."""
+def map_offline(binary, libraries, source, languages):
+    """Run the trusted mapper and return its bounded artifact stream."""
     require(sys.platform == "linux" and os.geteuid() != 0, "a non-root Linux sandbox is required")
     require(binary.is_file() and libraries.is_dir(), "trusted mapper and library directory required")
     command = [
@@ -123,41 +124,35 @@ def map_offline(binary, libraries, source, output, languages):
         "--ro-bind", "/usr/lib", "/usr/lib", "--ro-bind", "/lib", "/lib",
         "--ro-bind", "/lib64", "/lib64", "--ro-bind", str(libraries), "/runtime",
         "--ro-bind", str(binary), "/mapper", "--ro-bind", str(source), "/source",
-        "--bind", str(output), "/out", "--size", str(32 * MIB), "--tmpfs", "/tmp",
+        "--size", str(MAX_SCRATCH), "--tmpfs", "/tmp", "--dir", "/tmp/out",
+        "--remount-ro", "/",
         "--chdir", "/source",
-        "/mapper", "build-curated", "/source", "--out", "/out",
+        "/mapper", "build-curated", "/source", "--out", "/tmp/out",
     ]
     for language in languages:
         command += ["--lang", language]
-    # The mapper has no source-controlled config, command search path, network,
-    # Git objects, credentials or writable mounts outside its fresh scratch.
-    # RLIMIT_CPU measures mapper CPU while the timeout also bounds wall time.
-    subprocess.run(command, check=True, timeout=60, preexec_fn=mapping_limits,
-                   stdin=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"})
+    # The writable filesystem is one bounded tmpfs, including build outputs
+    # and temporary files. Stdout goes to an anonymous in-memory file, also
+    # subject to RLIMIT_FSIZE. Discard it if the process fails.
+    with os.fdopen(os.memfd_create("curated-map", os.MFD_CLOEXEC), "rb") as exported:
+        subprocess.run(command, check=True, timeout=60, preexec_fn=mapping_limits,
+                       stdin=subprocess.DEVNULL, stdout=exported, env={"PATH": "/usr/bin:/bin"})
+        exported.seek(0)
+        data = exported.read(MAX_PAGE + 1)
+    require(len(data) <= MAX_PAGE, "map and symbols exceed page size limit")
+    return data
 
 
-def load_published_map(map_path, symbol_files):
-    map_doc = read_json(map_path)
-    require(0 < len(map_doc["F"]) <= MAX_FILES, "map exceeds file limit or is empty")
-    symbols = {}
-    size = map_path.stat().st_size
-    for name, data in symbol_files:
-        size += len(data)
-        require(size <= MAX_PAGE, "map and symbols exceed page size limit")
-        district = name.removesuffix(".json")
-        symbol_doc = json.loads(data)
-        require(name == district + ".json" and district in map_doc["districts"]
-                and str(symbol_doc["district"]) == district and district not in symbols,
-                "symbols do not match map districts")
-        symbols[district] = symbol_doc
-    return {"map": map_doc, "symbols": symbols}
-
-
-def snapshot_from_build(output):
-    symbol_dir = output / "map.symbols"
-    data = load_published_map(
-        output / "map.json",
-        ((path.name, read_bytes(path, MAX_PAGE)) for path in sorted(symbol_dir.iterdir())),
-    )
-    require(data["map"]["districts"].keys() == data["symbols"].keys(), "missing district symbols")
+def snapshot_from_build(payload):
+    require(len(payload) <= MAX_PAGE, "map and symbols exceed page size limit")
+    data = json.loads(payload)
+    require(type(data) is dict and data.keys() == {"map", "symbols"}, "invalid mapper output")
+    map_doc, symbols = data["map"], data["symbols"]
+    require(type(map_doc) is dict and type(symbols) is dict
+            and type(map_doc.get("F")) is list and 0 < len(map_doc["F"]) <= MAX_FILES
+            and type(map_doc.get("districts")) is dict, "map exceeds file limit or is invalid")
+    require(map_doc["districts"].keys() == symbols.keys(), "missing or unexpected district symbols")
+    for district, symbol_doc in symbols.items():
+        require(type(symbol_doc) is dict and type(symbol_doc.get("district")) is int
+                and str(symbol_doc["district"]) == district, "symbols do not match map districts")
     return data

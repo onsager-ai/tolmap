@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod curated;
 mod mcp;
 
 use std::io::{IsTerminal, Write};
@@ -187,6 +189,7 @@ enum Command {
         install: tolmap::extract::InstallMode,
     },
     /// Internal offline mapper for curator-staged source.
+    #[cfg(target_os = "linux")]
     #[command(hide = true)]
     BuildCurated {
         source: PathBuf,
@@ -934,12 +937,13 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let data = cli.data.as_deref();
     match cli.command {
+        #[cfg(target_os = "linux")]
         Command::BuildCurated { source, lang, out } => {
             let languages = lang
                 .iter()
                 .map(|language| tolmap::extract::LanguageKind::parse(language))
                 .collect::<Result<Vec<_>>>()?;
-            tolmap::geometry::build_curated(&source, &languages, &out).map(|_| ())
+            curated::build_and_export(&source, &languages, &out)
         }
         Command::PersonalGithubCredential { operation } => {
             tolmap::personal_github::credential(&operation)

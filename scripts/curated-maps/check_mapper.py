@@ -45,7 +45,7 @@ def check_input(root):
         {"path": "nested", "type": "commit", "mode": "160000"},
     ])
     files = mapper.source_files(tree)
-    assert len(files) == 3  # count all supported source blobs, even skipped paths
+    assert len(files) == 4  # count all supported source and metadata blobs, even skipped paths
     source = root / "source"
     source.mkdir()
     wanted = mapper.approved_sources(files, ["py"])
@@ -63,12 +63,30 @@ def check_input(root):
     tree = source_tree({"large.py": b""})
     tree["tree"][0]["size"] = mapper.MAX_SOURCE + 1
     refuses(lambda: mapper.source_files(tree))
+    tree = source_tree({"main.go": b"package main\n", "go.mod": b"module example.com/local\n"})
+    tree["tree"][1]["size"] = mapper.MAX_SOURCE
+    refuses(lambda: mapper.source_files(tree))
+    refuses(lambda: mapper.source_files(source_tree({
+        "main.ts": b"", **{f"pkg{i}/tsconfig.json": b"{}" for i in range(mapper.MAX_FILES)},
+    })))
 
 
 def check_mapping(root, binary, libraries):
     source = root / "synthetic"
     source.mkdir()
-    blobs = {}
+    blobs = {
+        "services/core/go.mod": b"module example.com/curated\n",
+        "services/core/cmd/main.go": (
+            b'package main\nimport "example.com/curated/lib"\nfunc main() { lib.Measure() }\n'
+        ),
+        "services/core/lib/measure.go": b"package lib\nfunc Measure() int { return 1 }\n",
+        "frontend/tsconfig.app.json": b'{"compilerOptions":{"paths":{"@local/*":["src/*"]}}}',
+        "frontend/src/main.ts": (
+            b'import { target } from "@local/target";\nexport const result = target + 1;\n'
+        ),
+        "frontend/src/target.ts": b"export const target = 1;\n",
+        "frontend/package.json": b"{}",
+    }
     for index in range(12):
         next_file = (index + 1) % 12
         blobs[f"unit{index}.py"] = (
@@ -76,23 +94,20 @@ def check_mapping(root, binary, libraries):
             f"def measure{index}(value):\n"
             f"    return value if value > {index} else measure{next_file}(value + 1)\n"
         ).encode()
-    wanted = mapper.approved_sources(mapper.source_files(source_tree(blobs)), ["py"])
+    languages = ["py", "go", "ts"]
+    wanted = mapper.approved_sources(mapper.source_files(source_tree(blobs)), languages)
+    assert set(wanted) == blobs.keys() - {"frontend/package.json"}
+    altered = {**blobs, "services/core/go.mod": b"module example.com/altered\n"}
+    refuses(lambda: mapper.stage_blobs(blob_stream(wanted, altered), source, wanted))
     mapper.stage_blobs(blob_stream(wanted, blobs), source, wanted)
-    outputs = []
-    output_dirs = []
-    for index in range(2):
-        output = root / f"out{index}"
-        output.mkdir()
-        mapper.map_offline(binary, libraries, source, output, ["py"])
-        outputs.append(mapper.snapshot_from_build(output))
-        output_dirs.append(output)
-    assert outputs[0] == outputs[1]
-    assert len(outputs[0]["map"]["F"]) == 12 and outputs[0]["symbols"]
-    first, second = output_dirs
-    artifacts = [Path("map.json"), *(Path("map.symbols", f"{district}.json")
-                                   for district in outputs[0]["symbols"])]
-    for artifact in artifacts:
-        assert (first / artifact).read_bytes() == (second / artifact).read_bytes(), artifact
+    first, second = (mapper.map_offline(binary, libraries, source, languages) for _ in range(2))
+    assert first == second
+    snapshot = mapper.snapshot_from_build(first)
+    files = snapshot["map"]["F"]
+    assert len(files) == 16 and snapshot["symbols"]
+    imports = {(files[a], files[b]) for a, b in snapshot["map"]["E"]}
+    assert ("services/core/cmd/main.go", "services/core/lib/measure.go") in imports
+    assert ("frontend/src/main.ts", "frontend/src/target.ts") in imports
 
 
 if __name__ == "__main__":
@@ -105,4 +120,4 @@ if __name__ == "__main__":
         check_input(root)
         print("Source limits and blob verification passed", flush=True)
         check_mapping(root, args.mapper.resolve(strict=True), args.libraries.resolve(strict=True))
-    print("Two sandboxed builds produced byte-identical maps and district symbols")
+    print("Two sandboxed builds produced byte-identical artifacts with Go and TS local imports")
