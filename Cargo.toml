@@ -110,6 +110,10 @@ tower = { version = "=0.5.3", features = ["util"] }
 lto = "thin"
 codegen-units = 1
 
+# Match the pinned measurement baseline's optimization on the CI runner.
+[profile.measurement]
+inherits = "release"
+
 [[bin]]
 name = "tolmap"
 path = "src/main.rs"

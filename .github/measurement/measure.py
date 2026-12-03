@@ -29,7 +29,6 @@ import mapper
 CASES = {
     "magpie": ("yetone/magpie", 1383809012, "7c6d09f5c39baec0f49bf0eb518afc6824315456", 12_000, 96),
     "t3code": ("pingdotgg/t3code", 1153130349, "4b8199987cb63f82912b8f3dbe9de6a96cdb057b", 36_000, 300),
-    "orca": ("stablyai/orca", 1183888342, "5c10df158dcaec633db63dac91eca93439369bca", 40_000, 250),
 }
 GIT_ENV = {
     "PATH": "/usr/bin:/bin",
@@ -95,11 +94,12 @@ def preflight(runner):
     token = os.environ.pop("MEASUREMENT_API_TOKEN", "")
     mapper.require(bool(token), "measurement eligibility token is missing")
     api = partial(curate.api, token=token)
-    slug, repo_id, commit, _, _ = CASES["orca"]
-    tree, date = check_eligibility(slug, repo_id, commit, api)
-    report(eligible=slug, commit=commit, tree=tree, date=date)
-    curate.write_json(runner / "measurement-pins.json",
-                      {"orca": {"commit": commit, "tree": tree, "date": date}})
+    pins = {}
+    for name, (slug, repo_id, commit, _, _) in CASES.items():
+        tree, date = check_eligibility(slug, repo_id, commit, api)
+        report(eligible=slug, commit=commit, tree=tree, date=date)
+        pins[name] = {"commit": commit, "tree": tree, "date": date}
+    curate.write_json(runner / "measurement-pins.json", pins)
     return 0
 
 
@@ -233,8 +233,9 @@ def mapper_diagnostics(error_path):
                 rb"TOLMAP_COVERAGE language=(go|py|rs|ts) enumerated=[0-9]{1,10} "
                 rb"parsed=[0-9]{1,10} resolved=[0-9]{1,10}|"
                 rb"TOLMAP_CURATED phase=extracted scratch_used=[0-9]{1,12} "
-                rb"spool_bytes=[0-9]{1,12} segments=[0-9]{1,10} graph_files=[0-9]{1,10}|"
-                rb"TOLMAP_CURATED phase=layout scratch_used=[0-9]{1,12} mapped_files=[0-9]{1,10}",
+                rb"spool_bytes=[0-9]{1,12} segments=[0-9]{1,10} graph_files=[0-9]{1,10} graph_tests=[0-9]{1,10}|"
+                rb"TOLMAP_CURATED phase=layout scratch_used=[0-9]{1,12} "
+                rb"mapped_files=[0-9]{1,10} mapped_tests=[0-9]{1,10}",
                 line,
             ):
                 fields = dict(item.decode().split("=", 1) for item in line.split()[1:])
@@ -255,9 +256,10 @@ def mapper_diagnostics(error_path):
 
 
 def aggregate_scratch_exhausted(status, phases, failures):
-    if (status != 1 or phases[-2:] != ["language=ts step=parse status=started",
-                                       "language=ts step=parse status=storage_full"]
-            or len(failures) != 1):
+    if status != 1 or len(phases) < 2 or len(failures) != 1:
+        return False
+    failed = re.fullmatch(r"(language=(?:go|py|rs|ts) step=parse) status=storage_full", phases[-1])
+    if not failed or phases[-2] != failed[1] + " status=started":
         return False
     row = failures[0]
     return (row["operation"] == "write" and row["errno"] == errno.ENOSPC
@@ -267,7 +269,7 @@ def aggregate_scratch_exhausted(status, phases, failures):
             and row["offset"] + row["requested"] < mapper.MAX_PAGE)
 
 
-def measure_mapper(work, binary, libraries, source, languages, *, orca):
+def measure_mapper(work, binary, libraries, source, languages):
     def limits():
         # Keep the reviewed measurement launcher limits and cgroup envelope.
         # Production uses mapper.mapping_limits through the default launcher.
@@ -275,6 +277,7 @@ def measure_mapper(work, binary, libraries, source, languages, *, orca):
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
     error_path = work / "mapper.stderr"
+
     def attempt(scratch_bytes, time_file):
         report(mapper_scratch_bytes=scratch_bytes)
         with error_path.open("wb") as stderr:
@@ -287,19 +290,24 @@ def measure_mapper(work, binary, libraries, source, languages, *, orca):
                 )
 
             return mapper.map_offline(binary, libraries, source, languages, launch=timed,
-                                      scratch_bytes=scratch_bytes)
+                                      scratch_bytes=scratch_bytes, include_tests=True)
 
     try:
         bundle = attempt(mapper.MAX_SCRATCH, "mapper.time")
     except subprocess.CalledProcessError as error:
         phases, _, failures = mapper_diagnostics(error_path)
-        if not orca or not aggregate_scratch_exhausted(error.returncode, phases, failures):
+        if not aggregate_scratch_exhausted(error.returncode, phases, failures):
             raise
-        phase(work, "retry Orca after aggregate tmpfs exhaustion")
+        phase(work, "retry after verified aggregate tmpfs exhaustion")
         try:
             bundle = attempt(64 * mapper.MIB, "mapper-retry.time")
+        except mapper.ExportLimit as error:
+            bundle = error
         finally:
             _, reports, _ = mapper_diagnostics(error_path)
+    except mapper.ExportLimit as error:
+        bundle = error
+        _, reports, _ = mapper_diagnostics(error_path)
     except Exception:
         mapper_diagnostics(error_path)
         raise
@@ -332,16 +340,18 @@ def collection_reason(path, language):
     return None
 
 
-def verify_coverage(name, source, wanted, doc, diagnostics):
+def verify_coverage(source, wanted, doc, diagnostics):
     mapped = set(doc["F"])
     counts, selected, generated, code_free = Counter(), Counter(), set(), set()
-    enumerated = set()
+    enumerated, tests = set(), set()
     for path, (_, size, language) in wanted.items():
         if Path(path).suffix not in mapper.EXTENSIONS:
             counts["resolver_metadata"] += 1
             continue
         reason = collection_reason(path, language)
-        if reason is not None:
+        if reason == "tests":
+            tests.add(path)
+        elif reason is not None:
             counts[reason] += 1
             mapper.require(path not in mapped, "map contains an intentionally excluded path")
             continue
@@ -380,15 +390,15 @@ def verify_coverage(name, source, wanted, doc, diagnostics):
     mapper.require(all(doc["C"][i] == 0 for i, path in enumerate(doc["F"]) if path in code_free),
                    "blank sources acquired code lines")
     counts["represented"] = len(mapped)
-    mapper.require(sum(counts.values()) == len(wanted) and counts["tests"] == doc["excluded_tests"],
+    mapper.require(sum(counts.values()) == len(wanted) and doc["excluded_tests"] == 0,
                    "staged accounting does not reconcile")
-    if name == "magpie":
-        mapper.require((counts["tests"], counts["directory:third_party"], counts["directory:testdata"],
-                        counts["represented"]) == (5742, 28, 1, 2399),
-                       "Magpie staged accounting differs from the pinned inventory")
+    mapped_tests = {doc["F"][index] for index in doc["test_files"]}
+    mapper.require(mapped_tests == tests.intersection(mapped), "mapped test labels do not match collector rules")
     report(staged_to_map=dict(sorted(counts.items())), represented_zero_code_lines=doc["C"].count(0),
-           represented_blank_files=len(code_free), exact_partition_of_staged_paths=True)
-    return counts
+           represented_blank_files=len(code_free), exact_partition_of_staged_paths=True,
+           mapped_tests=len(mapped_tests), staged_collectable_tests=len(tests),
+           omitted_test_paths_by_reason={"generated": len(tests & generated), "python_parse_errors": len(tests & remaining)})
+    return counts, mapped_tests
 
 
 def report_bundle(bundle):
@@ -458,11 +468,24 @@ def main():
     phase(work, "verified source and metadata staging")
     stage(repo, source, wanted)
     report(staged_verified=coverage(wanted), mapper_languages=languages)
+    report(staged_collectable_tests_by_language=dict(Counter(
+        language for path, (_, _, language) in wanted.items()
+        if Path(path).suffix in mapper.EXTENSIONS and collection_reason(path, language) == "tests"
+    )))
 
     phase(work, "reviewed offline mapper")
-    binary = ROOT / "target/release/tolmap"
+    binary = ROOT / "target/measurement/tolmap"
     libraries = runner / "leiden/lib"
-    bundle, diagnostics = measure_mapper(work, binary, libraries, source, languages, orca=name == "orca")
+    bundle, diagnostics = measure_mapper(work, binary, libraries, source, languages)
+    limit = bundle if isinstance(bundle, mapper.ExportLimit) else None
+    if limit:
+        bundle = limit.parts
+        report(export_cap_bytes=mapper.MAX_SCRATCH, accepted_payload_bytes=limit.requested_total - limit.rejected_bytes,
+               accepted_parts=sum(map(len, bundle.values())), rejected_component=limit.component,
+               rejected_part_bytes=limit.rejected_bytes, requested_payload_lower_bound=limit.requested_total)
+        if limit.component == 0:
+            raise limit
+        mapper.validate_bundle({0: bundle[0]}, overview_only=True)
     phase(work, "map export validation")
     doc = json.loads(b"".join(bundle[0]))
     mapped = doc["F"]
@@ -475,7 +498,9 @@ def main():
            districts=len(doc["districts"]), map_lang=doc["lang"], excluded_tests=doc.get("excluded_tests"),
            extracted_by_language=(doc.get("coverage") or {}).get("by_language"),
            landmarks=len(doc["L"]), modularity=doc["q"])
-    omissions = verify_coverage(name, source, wanted, doc, diagnostics)
+    omissions, mapped_tests = verify_coverage(source, wanted, doc, diagnostics)
+    if limit:
+        raise limit
     report_bundle(bundle)
     phase(work, "private static preview generation")
     entry = {"slug": slug, "commit": commit, "date": date, "bundle": bundle,
@@ -486,16 +511,17 @@ def main():
            static_assets=sizes(sorted(path for path in (site / "assets").rglob("*") if path.is_file())),
            static_site_bytes=sum(path.stat().st_size for path in site.rglob("*") if path.is_file()))
     landmarks = {index for index, *_ in doc["L"]}
-    # Keep a real, unique named target and a distinct non-landmark at both
-    # widths. The quick path uses the exact staged route in T3 Code.
-    regular = route if name == "t3code" and doc["F"].index(route) not in landmarks else next(
-        path for index, path in enumerate(mapped)
-        if index not in landmarks and doc["C"][index] > 0 and path.endswith((".go", ".ts", ".rs"))
-    )
+    # Use the same actual test with code at both widths.
+    test_file = next(index for index, path in enumerate(mapped) if path in mapped_tests
+                     and index not in landmarks and doc["C"][index] > 0)
+    test_district = doc["N"][test_file][0]
     (work / "navigation.json").write_text(json.dumps({
-        "landmarks": [{"district": f"d:{doc['N'][index][0]}", "file": doc["F"][index]}
+        "landmarks": [{"district": f"d:{doc['N'][index][0]}", "file": doc["F"][index],
+                       "test": doc["F"][index] in mapped_tests}
                       for index, *_ in doc["L"]],
-        "regular": regular,
+        "test_file": mapped[test_file],
+        "test_district": doc["names"][str(test_district)],
+        "district_tests": sum(doc["N"][index][0] == test_district for index in doc["test_files"]),
         "overview_parts": len(bundle[0]),
         "mapped_files": len(mapped),
         "omissions": {

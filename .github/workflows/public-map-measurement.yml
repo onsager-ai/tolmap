@@ -2,7 +2,7 @@ name: Public map measurement
 
 on:
   push:
-    branches: [t3/orca-scratch-measurement]
+    branches: [t3/measure-pinned-tests]
     paths:
       - .github/workflows/public-map-measurement.yml
       - .github/measurement/**
@@ -41,7 +41,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24.21.0"
-      - name: Run the core Rust gates and build the Tolmap mapper
+      - name: Run Rust gates and build the CI measurement mapper
         run: |
           export LEIDEN_PREFIX="$RUNNER_TEMP/leiden"
           cargo fmt --all -- --check
@@ -49,17 +49,17 @@ jobs:
             tail -60 "$RUNNER_TEMP/leiden-build.log"
             exit 1
           }
-          cargo clippy --locked --release --all-targets
-          cargo test --locked --release
-          cargo build --locked --release --bin tolmap
-          cargo run --release --bin generate-types -- --check
+          cargo clippy --locked --profile measurement --all-targets
+          cargo test --locked --profile measurement
+          cargo build --locked --profile measurement --bin tolmap
+          cargo run --profile measurement --bin generate-types -- --check
           # Match the offline parity gate in ci.yml. Keep all generated maps
           # on this disposable runner, including the parity outputs.
           mkdir -p "$RUNNER_TEMP/offline-parity"
           for name in flask httpx; do
-            ./target/release/tolmap build --graph "data/ci/${name}.graph.json" \
+            ./target/measurement/tolmap build --graph "data/ci/${name}.graph.json" \
               --name "$name" --out "$RUNNER_TEMP/offline-parity" --refs hand --resolution 1.1
-            ./target/release/tolmap parity "data/${name}.json" "$RUNNER_TEMP/offline-parity/${name}.json"
+            ./target/measurement/tolmap parity "data/${name}.json" "$RUNNER_TEMP/offline-parity/${name}.json"
           done
       - name: Install the reviewed Bubblewrap launcher configuration
         run: |
@@ -73,9 +73,9 @@ jobs:
           PROFILE
           fi
       - name: Check staging, failure recovery, and byte-identical sandbox builds
-        run: python3 -I -B -c 'import runpy, sys; sys.path.insert(0, "scripts/curated-maps"); runpy.run_path("scripts/curated-maps/check_mapper.py", run_name="__main__")' --mapper target/release/tolmap --libraries "$RUNNER_TEMP/leiden/lib"
+        run: python3 -I -B -c 'import runpy, sys; sys.path.insert(0, "scripts/curated-maps"); runpy.run_path("scripts/curated-maps/check_mapper.py", run_name="__main__")' --mapper target/measurement/tolmap --libraries "$RUNNER_TEMP/leiden/lib"
       - name: Check same-pin migration and withdrawal
-        run: python3 -B scripts/curated-maps/check_refresh.py --mapper target/release/tolmap --libraries "$RUNNER_TEMP/leiden/lib"
+        run: python3 -B scripts/curated-maps/check_refresh.py --mapper target/measurement/tolmap --libraries "$RUNNER_TEMP/leiden/lib"
       - name: Build the integrated static viewer and install Chromium
         id: browser-build
         env:
@@ -92,7 +92,7 @@ jobs:
         env:
           MEASUREMENT_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: exec /usr/bin/python3 -I -B .github/measurement/measure.py --eligibility "$RUNNER_TEMP"
-      - name: Diagnose Orca at 32 MiB and retry only on verified scratch exhaustion
+      - name: Measure tests in Magpie and T3 Code at 32 MiB with a diagnostic scratch retry
         run: bash .github/measurement/run.sh
       - name: Verify atomic publication and both viewer generations on loopback
         if: ${{ !cancelled() && steps.browser-build.outcome == 'success' }}

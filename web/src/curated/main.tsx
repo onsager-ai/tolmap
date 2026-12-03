@@ -18,7 +18,11 @@ interface MapIndex {
   version: number;
 }
 
-type CuratedOverview = MapDocument & { bundle_version: number; symbol_edge_kinds: string[] };
+type CuratedOverview = MapDocument & {
+  bundle_version: number;
+  symbol_edge_kinds: string[];
+  test_files?: number[];
+};
 
 const PART_BYTES = 1024 * 1024;
 const MAX_PARTS = 32;
@@ -69,6 +73,15 @@ function CuratedMap({ doc, index }: { doc: CuratedOverview; index: MapIndex }) {
   const [query, setQuery] = useState("");
   const layout = useMemo(() => buildPackageLayout(doc), [doc]);
   const districts = useMemo(() => districtIndexDistrictIds(doc), [doc]);
+  const testFiles = useMemo(() => new Set(doc.test_files), [doc]);
+  const testsByDistrict = useMemo(() => {
+    const counts = new Map<number, number>();
+    for (const file of testFiles) {
+      const district = D_(doc, file);
+      counts.set(district, (counts.get(district) ?? 0) + 1);
+    }
+    return counts;
+  }, [doc, testFiles]);
   const matches = useMemo(() => {
     const term = query.trim().toLowerCase();
     if (!term) return [];
@@ -93,11 +106,20 @@ function CuratedMap({ doc, index }: { doc: CuratedOverview; index: MapIndex }) {
   const symbolName = hierSymbol?.[1] ?? legacySymbol?.[0];
   const visibleDistrict = selectedDistrict == null ? null : doc.districts[String(selectedDistrict)];
   const landmarks = doc.L.filter(([index]) => selectedDistrict == null || D_(doc, index) === selectedDistrict);
+  const districtTests = selectedDistrict == null ? 0 : testsByDistrict.get(selectedDistrict) ?? 0;
 
   function selectFile(index: number) {
     setSelected({ file: index });
     setQuery("");
     canvas.current?.panTo(index);
+  }
+
+  function fileButton(index: number) {
+    return (
+      <button type="button" onClick={() => selectFile(index)}>
+        {doc.F[index]}{testFiles.has(index) && <> <span className="curated-test">Test</span></>}
+      </button>
+    );
   }
 
   async function loadDistrict(district: number) {
@@ -159,7 +181,7 @@ function CuratedMap({ doc, index }: { doc: CuratedOverview; index: MapIndex }) {
       <ul className="curated-items curated-landmarks" aria-labelledby="curated-landmarks">
         {landmarks.map(([index]) => (
           <li key={index}>
-            <button type="button" onClick={() => selectFile(index)}>{doc.F[index]}</button>
+            {fileButton(index)}
           </li>
         ))}
       </ul>
@@ -172,6 +194,7 @@ function CuratedMap({ doc, index }: { doc: CuratedOverview; index: MapIndex }) {
         <MapCanvas
           handleRef={canvas}
           doc={doc}
+          testFiles={testFiles}
           geo={index.hierarchical ? "r" : "p"}
           layer="d"
           sel={file}
@@ -212,7 +235,7 @@ function CuratedMap({ doc, index }: { doc: CuratedOverview; index: MapIndex }) {
         {query.trim() && (matches.length > 0 ? (
           <ul className="curated-items" aria-label="Matching files">
             {matches.map((id) => (
-              <li key={id}><button type="button" onClick={() => selectFile(id)}>{doc.F[id]}</button></li>
+              <li key={id}>{fileButton(id)}</li>
             ))}
           </ul>
         ) : <p role="status">No matching files</p>)}
@@ -237,6 +260,7 @@ function CuratedMap({ doc, index }: { doc: CuratedOverview; index: MapIndex }) {
         {file != null ? (
           <article aria-label={symbolName == null ? "File details" : "Symbol details"}>
             <h2>{symbolName ?? doc.F[file]}</h2>
+            {testFiles.has(file) && <p className="curated-test">Test file</p>}
             {symbolName != null ? (
               <p>{hierSymbol ? KIND_NAMES[hierSymbol[2]] : legacySymbol ? KIND[legacySymbol[1]] : null} · {doc.F[file]}</p>
             ) : (
@@ -247,6 +271,7 @@ function CuratedMap({ doc, index }: { doc: CuratedOverview; index: MapIndex }) {
           <article aria-label="District details">
             <h2>{doc.names[String(district)]}</h2>
             <p>{visibleDistrict.size} mapped files</p>
+            {districtTests > 0 && <p className="curated-test">{districtTests} test {districtTests === 1 ? "file" : "files"}</p>}
             <button type="button" onClick={() => canvas.current?.zoomDistrict(district)}>Zoom to district</button>
             {landmarkList}
           </article>

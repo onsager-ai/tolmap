@@ -180,6 +180,7 @@ export interface MapRenderState {
   impactFiles?: readonly string[];
   impactDistricts?: readonly number[];
   doc: MapDocument;
+  testFiles?: ReadonlySet<number>;
   geo: Geo;
   layer: Layer;
   sel: number | null;
@@ -4303,6 +4304,7 @@ export class MapRenderer {
         // footprint is actually on screen, hiding labels for no reason.
         if (!this.hasFootprints && geo !== "t" && !alwaysDrawn.has(i) && this.dotFactor(i) <= 0) continue;
         const basename = this.fileBasenames[i];
+        const label = this.state!.testFiles?.has(i) ? `${basename} · Test` : basename;
         const repeatKey = `${D_(doc, i)}\0${basename}`;
         if (this.repeatedBasenames.has(repeatKey) && shownRepeated.has(repeatKey)) continue;
         const p = this.anchor(i);
@@ -4312,10 +4314,10 @@ export class MapRenderer {
         // The anchor test above lets a long name run off the map's edge;
         // drop it rather than clip it on every profile.
         if (reserveMarkers) {
-          const halfWidth = (basename.length * MONO_LABEL_PX * 0.62) / 2;
+          const halfWidth = (label.length * MONO_LABEL_PX * 0.62) / 2;
           if (x - halfWidth < 0 || x + halfWidth > this.VW || y - 9 - MONO_LABEL_PX * 1.25 < 0) continue;
         }
-        if (put(x, y - 9, basename, MONO_LABEL_PX, 0.82, undefined, undefined, i)) {
+        if (put(x, y - 9, label, MONO_LABEL_PX, 0.82, undefined, undefined, i)) {
           n++;
           if (this.repeatedBasenames.has(repeatKey)) shownRepeated.add(repeatKey);
         }

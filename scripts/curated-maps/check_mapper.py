@@ -134,12 +134,18 @@ def check_mapping(root, binary, libraries):
     assert len(files) == 19 and len(first) > 1 and WELL_KNOWN in files
     assert doc["S"] == doc["U"] == {}
     assert doc["excluded_tests"] == 1 and "frontend/src/fixture.test.ts" not in files
+    assert "test_files" not in doc
     assert not any(path.startswith(".repos/") for path in files)
     for path in ("frontend/src/comment-only.ts", "frontend/src/empty.ts"):
         assert doc["C"][files.index(path)] == 0
     imports = {(files[a], files[b]) for a, b in doc["E"]}
     assert ("services/core/cmd/main.go", "services/core/lib/measure.go") in imports
     assert ("frontend/src/main.ts", "frontend/src/target.ts") in imports
+    with_tests = mapper.map_offline(binary, libraries, source, languages, include_tests=True)
+    test_doc = json.loads(b"".join(with_tests[0]))
+    assert test_doc["excluded_tests"] == 0
+    assert [test_doc["F"][index] for index in test_doc["test_files"]] == ["frontend/src/fixture.test.ts"]
+    assert set(test_doc["F"]) == {*files, "frontend/src/fixture.test.ts"}
 
 
 def symbol_edge_documents():

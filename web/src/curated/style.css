@@ -132,6 +132,10 @@ body:has(.curated-directory, .curated-heading) {
   font-weight: 600;
 }
 
+.curated-test {
+  font-weight: 700;
+}
+
 .curated-search {
   display: grid;
   gap: 0.35rem;

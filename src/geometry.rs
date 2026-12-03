@@ -495,28 +495,35 @@ pub fn build_curated(
     repo: &Path,
     languages: &[LanguageKind],
     out: &Path,
-) -> Result<(MapDocument, crate::schema::SymbolsDocument)> {
+    include_tests: bool,
+) -> Result<(MapDocument, crate::schema::SymbolsDocument, Vec<usize>)> {
     let sources = languages
         .iter()
         .map(|language| (".".to_owned(), *language))
         .collect::<Vec<_>>();
     let progress = crate::progress::Progress::silent();
-    let (graph, symbols) = extract::build_curated_with_symbols(repo, &sources, &progress)?;
+    let (graph, symbols) =
+        extract::build_curated_with_symbols(repo, &sources, include_tests, &progress)?;
+    let tests = extract::test_paths(repo, &sources, true)?;
     #[cfg(target_os = "linux")]
     {
         let (spool_bytes, segments) = symbols.storage_size();
         let stats = rustix::fs::statvfs("/tmp")?;
         let scratch_used = (stats.f_blocks - stats.f_bfree) * stats.f_frsize;
+        let graph_tests = graph
+            .nodes
+            .iter()
+            .filter(|node| tests.contains(&node.file))
+            .count();
         eprintln!(
-            "TOLMAP_CURATED phase=extracted scratch_used={scratch_used} spool_bytes={spool_bytes} segments={segments} graph_files={}",
-            graph.nodes.len()
+            "TOLMAP_CURATED phase=extracted scratch_used={scratch_used} spool_bytes={spool_bytes} segments={segments} graph_files={} graph_tests={graph_tests}",
+            graph.nodes.len(),
         );
     }
-    let excluded_tests = extract::excluded_tests_with_hidden(repo, &sources, true)?;
     let nodes = graph.nodes.clone();
     let map = prepare_map(
         graph,
-        Some(excluded_tests),
+        Some(if include_tests { 0 } else { tests.len() }),
         "map".to_owned(),
         out,
         1.1,
@@ -531,17 +538,27 @@ pub fn build_curated(
         None,
         &progress,
     )?;
+    let test_files = if include_tests {
+        map.files
+            .iter()
+            .enumerate()
+            .filter_map(|(index, file)| tests.contains(file).then_some(index))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     #[cfg(target_os = "linux")]
     {
         let stats = rustix::fs::statvfs("/tmp")?;
         let scratch_used = (stats.f_blocks - stats.f_bfree) * stats.f_frsize;
         eprintln!(
-            "TOLMAP_CURATED phase=layout scratch_used={scratch_used} mapped_files={}",
-            map.files.len()
+            "TOLMAP_CURATED phase=layout scratch_used={scratch_used} mapped_files={} mapped_tests={}",
+            map.files.len(),
+            test_files.len()
         );
     }
     let symbols = crate::symbols::mapped_symbols(repo, &nodes, &map, symbols, &progress)?;
-    Ok((map, symbols))
+    Ok((map, symbols, test_files))
 }
 
 /// Runs the pipeline (partition, naming, geometry, parcels) against an

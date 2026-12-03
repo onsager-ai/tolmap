@@ -41,6 +41,7 @@ export interface MapCanvasHandle {
 
 interface MapCanvasProps {
   doc: MapDocument;
+  testFiles?: ReadonlySet<number>;
   lens?: LensReport;
   lensRoads?: readonly CutRoad[];
   lensComparison?: LensComparison;
@@ -78,6 +79,7 @@ interface MapCanvasProps {
  * pan frame is the thing this split avoids. */
 export function MapCanvas({
   doc,
+  testFiles,
   lens,
   lensRoads,
   lensComparison,
@@ -190,6 +192,7 @@ export function MapCanvas({
     renderer.setInsets(insetsRef.current);
     const state: MapRenderState = {
       doc,
+      testFiles,
       lens,
       lensRoads,
       lensComparison,
@@ -236,6 +239,7 @@ export function MapCanvas({
     }
     const state: MapRenderState = {
       doc,
+      testFiles,
       lens,
       lensRoads,
       lensComparison,
@@ -258,7 +262,7 @@ export function MapCanvas({
       selHSym,
     };
     renderer.render(state);
-  }, [doc, lens, lensRoads, lensComparison, impactFiles, impactDistricts, geo, layer, sel, selSym, selD, route, packageGrouping, districtPaths, folderFiles, folderOnlyIslands, folderLabels, activeDirectory, districtSymbols, districtReferences, selHSym]);
+  }, [doc, testFiles, lens, lensRoads, lensComparison, impactFiles, impactDistricts, geo, layer, sel, selSym, selD, route, packageGrouping, districtPaths, folderFiles, folderOnlyIslands, folderLabels, activeDirectory, districtSymbols, districtReferences, selHSym]);
 
   // docs/UX.md §3.3: new chrome insets (a sheet detent, a resize) reach the
   // renderer without moving the camera -- MapView decides when a move is

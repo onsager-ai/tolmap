@@ -575,7 +575,7 @@ pub struct CochangeHistory {
 }
 
 enum HistorySource<'a> {
-    Curated,
+    Curated { include_tests: bool },
     Checkout,
     Revision(&'a CochangeHistory),
     Capture(&'a mut String),
@@ -699,6 +699,7 @@ pub(crate) fn build_multi_source_with_symbols_progress(
 pub(crate) fn build_curated_with_symbols(
     repo: &Path,
     sources: &[(String, LanguageKind)],
+    include_tests: bool,
     progress: &crate::progress::Progress,
 ) -> Result<(GraphData, crate::symbols::SymbolSpool)> {
     let (graph, spool) = build_multi_source_inner(
@@ -707,7 +708,7 @@ pub(crate) fn build_curated_with_symbols(
         true,
         RefsMode::Hand,
         &InstallMode::Off,
-        HistorySource::Curated,
+        HistorySource::Curated { include_tests },
         progress,
     )?;
     Ok((graph, spool.expect("symbol collection requested")))
@@ -871,7 +872,13 @@ fn build_selected_sources(
     // for the whole union rather than re-walking the tree for every source.
     // The curator has already filtered paths in its verified source tree.
     // Ordinary checkout walks retain their existing dot-directory rules.
-    let curated = matches!(history, HistorySource::Curated);
+    let curated = matches!(history, HistorySource::Curated { .. });
+    let include_tests = matches!(
+        history,
+        HistorySource::Curated {
+            include_tests: true
+        }
+    );
     let modules = sorted_sources
         .iter()
         .any(|(_, language)| matches!(language, LanguageKind::Go | LanguageKind::TypeScript))
@@ -887,7 +894,7 @@ fn build_selected_sources(
         // these records and therefore stay out of their provenance keys.
         let files = curated_phase(curated, *language, "enumerate", || match selected {
             Some(files) => Ok(files[language.as_str()].clone()),
-            None => source_files_with_hidden(repo, pkg, *language, curated),
+            None => selected_source_files(repo, pkg, *language, include_tests, curated),
         })?;
         let enumerated = files.len();
         let (parsed, raw, collection_time, steps) =
@@ -2038,13 +2045,14 @@ fn install_typescript_dependencies(
 // than a second file-matching implementation keeps the detector's file
 // counts identical to what `build` would actually index.
 pub(crate) fn source_files(repo: &Path, pkg: &str, language: LanguageKind) -> Result<Vec<String>> {
-    source_files_with_hidden(repo, pkg, language, false)
+    selected_source_files(repo, pkg, language, false, false)
 }
 
-fn source_files_with_hidden(
+fn selected_source_files(
     repo: &Path,
     pkg: &str,
     language: LanguageKind,
+    include_tests: bool,
     include_hidden: bool,
 ) -> Result<Vec<String>> {
     let root = repo.join(pkg);
@@ -2054,7 +2062,14 @@ fn source_files_with_hidden(
         root.display()
     );
     let mut result = Vec::new();
-    collect_source_files(repo, &root, language, &mut result, false, include_hidden)?;
+    collect_source_files(
+        repo,
+        &root,
+        language,
+        &mut result,
+        include_tests,
+        include_hidden,
+    )?;
     result.sort();
     Ok(result)
 }
@@ -2062,21 +2077,22 @@ fn source_files_with_hidden(
 /// Count only files omitted by the collector's test rules, within selected
 /// source roots. Other exclusions (vendor, generated, declarations) still apply.
 pub(crate) fn excluded_tests(repo: &Path, sources: &[(String, LanguageKind)]) -> Result<usize> {
-    excluded_tests_with_hidden(repo, sources, false)
+    Ok(test_paths(repo, sources, false)?.len())
 }
 
-pub(crate) fn excluded_tests_with_hidden(
+pub(crate) fn test_paths(
     repo: &Path,
     sources: &[(String, LanguageKind)],
     include_hidden: bool,
-) -> Result<usize> {
+) -> Result<BTreeSet<String>> {
     let mut excluded = BTreeSet::new();
     let mut included = BTreeSet::new();
     for (pkg, language) in sources {
-        included.extend(source_files_with_hidden(
+        included.extend(selected_source_files(
             repo,
             pkg,
             *language,
+            false,
             include_hidden,
         )?);
         let mut candidates = Vec::new();
@@ -2090,7 +2106,8 @@ pub(crate) fn excluded_tests_with_hidden(
         )?;
         excluded.extend(candidates);
     }
-    Ok(excluded.difference(&included).count())
+    excluded.retain(|path| !included.contains(path));
+    Ok(excluded)
 }
 
 pub const TEST_EXCLUSION_RULE: &str = "within selected source roots: test/ and tests/ directories; also __tests__/ for Go, TypeScript and Rust; Go *_test.go; TypeScript .test. and .spec. filenames (.ts/.tsx). Other collection exclusions still apply; inline tests are not counted";
@@ -7160,7 +7177,7 @@ fn git_history(
     progress: &crate::progress::StageCounter,
 ) -> Result<GitHistory> {
     let (source, capture) = match history {
-        HistorySource::Curated => return Ok(GitHistory::default()),
+        HistorySource::Curated { .. } => return Ok(GitHistory::default()),
         HistorySource::Checkout => (None, None),
         HistorySource::Revision(source) => (Some(source), None),
         HistorySource::Capture(log) => (None, Some(log)),

@@ -19,6 +19,8 @@ const END: u32 = u32::MAX;
 struct Overview<'a> {
     bundle_version: u32,
     symbol_edge_kinds: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    test_files: Option<&'a [usize]>,
     #[serde(flatten)]
     map: &'a MapDocument,
 }
@@ -31,8 +33,14 @@ struct DistrictPart {
     symbols: DistrictSymbols,
 }
 
-pub fn build_and_export(source: &Path, languages: &[LanguageKind], out: &Path) -> Result<()> {
-    let (mut map, symbols) = tolmap::geometry::build_curated(source, languages, out)?;
+pub fn build_and_export(
+    source: &Path,
+    languages: &[LanguageKind],
+    out: &Path,
+    include_tests: bool,
+) -> Result<()> {
+    let (mut map, symbols, test_files) =
+        tolmap::geometry::build_curated(source, languages, out, include_tests)?;
     // The curated renderer uses the hierarchical district documents.
     // Legacy rooms and their references would duplicate symbols at startup.
     map.symbols.clear();
@@ -45,6 +53,7 @@ pub fn build_and_export(source: &Path, languages: &[LanguageKind], out: &Path) -
         &Overview {
             bundle_version: BUNDLE_VERSION,
             symbol_edge_kinds: &symbols.kinds,
+            test_files: include_tests.then_some(test_files.as_slice()),
             map: &map,
         },
     )?;

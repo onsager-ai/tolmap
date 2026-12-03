@@ -35,6 +35,15 @@ class Refused(ValueError):
     pass
 
 
+class ExportLimit(Refused):
+    def __init__(self, parts, component, rejected_bytes, requested_total):
+        super().__init__("map export exceeds total byte limit")
+        self.parts = parts
+        self.component = component
+        self.rejected_bytes = rejected_bytes
+        self.requested_total = requested_total
+
+
 def require(condition, message):
     if not condition:
         raise Refused(message)
@@ -132,7 +141,7 @@ def mapping_limits():
 
 
 def map_offline(binary, libraries, source, languages, *, launch=subprocess.Popen,
-                scratch_bytes=MAX_SCRATCH):
+                scratch_bytes=MAX_SCRATCH, include_tests=False):
     """Run the trusted mapper and return its bounded artifact stream."""
     require(sys.platform == "linux" and os.geteuid() != 0, "a non-root Linux sandbox is required")
     require(binary.is_file() and libraries.is_dir(), "trusted mapper and library directory required")
@@ -151,6 +160,8 @@ def map_offline(binary, libraries, source, languages, *, launch=subprocess.Popen
     ]
     for language in languages:
         command += ["--lang", language]
+    if include_tests:
+        command.append("--include-tests")
     # No writable host filesystem is mounted. A pipe transports individual
     # frames, each smaller than RLIMIT_FSIZE, with independent receiver bounds.
     with launch(command, preexec_fn=mapping_limits, stdin=subprocess.DEVNULL,
@@ -207,16 +218,16 @@ def receive_bundle(read):
             break
         require(component >= previous and 0 < size <= PART_BYTES,
                 "invalid mapper frame order or size")
-        if component != previous:
-            require(len(parts) <= MAX_FILES, "too many map components")
-            parts[component] = []
-        else:
+        if component == previous:
             require(len(parts[component][-1]) == PART_BYTES, "short non-final mapper frame")
+        else:
+            require(len(parts) <= MAX_FILES, "too many map components")
         total += size
-        require(total <= MAX_SCRATCH, "map export exceeds total byte limit")
+        if total > MAX_SCRATCH:
+            raise ExportLimit(parts, component, size, total)
         chunk = read(size)
         require(len(chunk) == size, "incomplete mapper frame")
-        parts[component].append(chunk)
+        parts.setdefault(component, []).append(chunk)
         previous = component
     return validate_bundle(parts)
 
@@ -335,6 +346,10 @@ def validate_bundle(parts, *, overview_only=False):
             and type(doc.get("districts")) is dict, "map exceeds file limit or is invalid")
     require(type(doc.get("bundle_version")) is int and doc["bundle_version"] == BUNDLE_VERSION
             and doc.get("symbol_edge_kinds") == EDGE_KINDS, "invalid bundle version or symbol edge legend")
+    test_files = doc.get("test_files", [])
+    require(type(test_files) is list
+            and all(type(index) is int and 0 <= index < len(doc["F"]) for index in test_files)
+            and test_files == sorted(set(test_files)), "invalid test file indices")
     files = set()
     district_files = {}
     file_districts = []

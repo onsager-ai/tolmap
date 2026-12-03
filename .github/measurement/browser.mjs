@@ -113,22 +113,23 @@ try {
       await districtCard.getByRole("heading", { name: districtName, exact: true }).waitFor();
 
       phase = "select a named landmark from district details";
-      const { file } = landmarkRoutes.find((route) => route.district === district.key);
+      const { file, test } = landmarkRoutes.find((route) => route.district === district.key);
       namedFile = file;
       const button = districtCard.getByRole("list", { name: "Landmarks" })
-        .getByRole("button", { name: file, exact: true });
+        .getByRole("button", { name: test ? `${file} Test` : file, exact: true });
       const namedStart = performance.now();
       if (phone) await button.tap();
       else await button.click();
       await page.getByRole("article", { name: "File details" })
         .getByRole("heading", { name: file, exact: true }).waitFor();
       console.log(JSON.stringify({
-        slug, width, route: "Map district, district landmark list", actions: 2, [phone ? "taps" : "clicks"]: 2,
+        slug, width, file, district: districtName, route: "Map district, district landmark list",
+        actions: 2, [phone ? "taps" : "clicks"]: 2,
         landmark_to_details_ms: Math.round(performance.now() - namedStart),
         interaction_ms: Math.round(performance.now() - interactionStart),
       }));
-      phase = "find a named non-landmark";
-      namedFile = navigationData.regular;
+      phase = "find the named non-landmark test";
+      namedFile = navigationData.test_file;
       assert(!landmarkRoutes.some(({ file }) => file === namedFile));
       const search = page.getByRole("searchbox", { name: "Find a file" });
       const searchStart = performance.now();
@@ -136,24 +137,35 @@ try {
       else await search.click();
       await page.keyboard.insertText(namedFile);
       const match = page.getByRole("list", { name: "Matching files" })
-        .getByRole("button", { name: namedFile, exact: true });
-      await match.waitFor();
+        .getByRole("button", { name: `${namedFile} Test`, exact: true });
+      await match.getByText("Test", { exact: true }).waitFor();
       const matchReady = performance.now();
       if (phone) await match.tap();
       else await match.click();
-      await page.getByRole("article", { name: "File details" })
-        .getByRole("heading", { name: namedFile, exact: true }).waitFor();
+      const fileCard = page.getByRole("article", { name: "File details" });
+      await fileCard.getByRole("heading", { name: namedFile, exact: true }).waitFor();
+      await fileCard.getByText("Test file", { exact: true }).waitFor();
       console.log(JSON.stringify({
-        slug, width, route: "Find a file, exact result", landmark: false,
+        slug, width, file: namedFile, route: "Find a file, exact test result", landmark: false,
         actions: 3, [phone ? "taps" : "clicks"]: 2, text_entries: 1,
         result_ms: Math.round(matchReady - searchStart),
         action_to_details_ms: Math.round(performance.now() - matchReady),
         interaction_ms: Math.round(performance.now() - searchStart),
       }));
+      phase = "verify the test's current district";
+      const districtCrumb = page.getByRole("navigation", { name: "Map selection" })
+        .getByRole("button", { name: "District", exact: true });
+      if (phone) await districtCrumb.tap();
+      else await districtCrumb.click();
+      await districtCard.getByRole("heading", { name: navigationData.test_district, exact: true }).waitFor();
+      const testCount = navigationData.district_tests;
+      await districtCard.getByText(`${testCount} test ${testCount === 1 ? "file" : "files"}`, { exact: true }).waitFor();
+      console.log(JSON.stringify({ slug, width, file: namedFile, test_badge: true,
+        district: navigationData.test_district, district_test_files: testCount }));
       assert.deepEqual(errors, []);
     } catch (error) {
       console.log(JSON.stringify({
-        slug, width, browser_failure_phase: phase, error_type: error.name, page_error_count: errors.length,
+        slug, width, file: namedFile, browser_failure_phase: phase, error_type: error.name, page_error_count: errors.length,
       }));
       process.exitCode = 1;
     } finally {
