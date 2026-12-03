@@ -20,20 +20,30 @@ on:
         required: true
         default: true
         type: boolean
+      offline_rehearsal:
+        description: With dry_run, exercise the candidate without registry, public source asset or OIDC checks
+        required: true
+        default: false
+        type: boolean
 
 permissions: {}
 
 jobs:
   guard:
-    name: validate dispatch and release version
+    name: verify the exact release candidate with Duhem
     runs-on: ubuntu-22.04
+    timeout-minutes: 15
     permissions:
       contents: read
       actions: read
+    outputs:
+      artifact_id: ${{ steps.artifact.outputs.id }}
+      sha256: ${{ steps.duhem.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v4.2.2
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v4.4.0
         with:
           node-version: '24.21.0'
@@ -41,14 +51,21 @@ jobs:
         with:
           python-version: '3.12'
       - name: Check event, SHA, version and confirmation
+        id: release
         env:
           RELEASE_SHA: ${{ inputs.sha }}
           RELEASE_CONFIRM: ${{ inputs.confirm }}
+          OFFLINE_REHEARSAL: ${{ inputs.offline_rehearsal }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || { echo 'only workflow_dispatch may publish' >&2; exit 1; }
           [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'sha must be exactly 40 lowercase hex characters' >&2; exit 1; }
           [[ "$RELEASE_SHA" == "$GITHUB_SHA" ]] || { echo 'sha must equal the selected ref HEAD (github.sha)' >&2; exit 1; }
+          if [[ "$OFFLINE_REHEARSAL" == true && "$DRY_RUN" != true ]]; then
+            echo 'offline_rehearsal requires dry_run' >&2
+            exit 1
+          fi
           npm_version=$(node -p "require('./npm/tolmap/package.json').version")
           cargo_version=$(python3 - <<'PY'
           import tomllib
@@ -59,7 +76,9 @@ jobs:
           [[ "$npm_version" == "$cargo_version" ]] || { echo "npm version $npm_version does not match Cargo.toml $cargo_version" >&2; exit 1; }
           expected="publish tolmap@$npm_version"
           [[ "$RELEASE_CONFIRM" == "$expected" ]] || { echo "confirmation must equal: $expected" >&2; exit 1; }
-      - name: Require the successful exact-SHA packaging run
+          echo "version=$npm_version" >> "$GITHUB_OUTPUT"
+      - name: Resolve the artifact from the successful exact-SHA packaging run
+        id: artifact
         env:
           GH_TOKEN: ${{ github.token }}
           PACKAGE_RUN_ID: ${{ inputs.package_run_id }}
@@ -77,23 +96,113 @@ jobs:
           assert run['event'] in ('push', 'workflow_dispatch'), 'require a branch packaging run'
           assert run['status'] == 'completed' and run['conclusion'] == 'success', 'packaging run must pass all checks'
           PY
+          artifact_id=$(gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$PACKAGE_RUN_ID/artifacts?name=tolmap-npm-$GITHUB_SHA" \
+            | jq -er --arg name "tolmap-npm-$GITHUB_SHA" '
+                [.[].artifacts[] | select(.name == $name and .expired == false)]
+                | if length == 1 then .[0].id else error("require one exact-SHA artifact") end')
+          [[ "$artifact_id" =~ ^[0-9]+$ ]]
+          echo "id=$artifact_id" >> "$GITHUB_OUTPUT"
       - name: Reject a version already on the registry
+        if: ${{ !inputs.offline_rehearsal }}
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
         run: |
           set -euo pipefail
-          version=$(node -p "require('./npm/tolmap/package.json').version")
-          if output=$(npm view "tolmap@$version" version --json 2>&1); then
-            echo "tolmap@$version is already on the npm registry: $output" >&2
+          if output=$(npm view "tolmap@$VERSION" version --json 2>&1); then
+            echo "tolmap@$VERSION is already on the npm registry: $output" >&2
             exit 1
           fi
           if [[ "$output" != *E404* ]]; then
-            echo "could not establish that tolmap@$version is absent from the registry:" >&2
+            echo "could not establish that tolmap@$VERSION is absent from the registry:" >&2
             printf '%s\n' "$output" >&2
             exit 1
           fi
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          artifact-ids: ${{ steps.artifact.outputs.id }}
+          # Download by ID otherwise creates an artifact-name subdirectory.
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-artifact
+          run-id: ${{ inputs.package_run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify package identity, source archive and checksums
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          artifact="$RUNNER_TEMP/release-artifact"
+          python3 scripts/npm-source-metadata.py "$artifact" "$GITHUB_SHA"
+          tar -xOf "$artifact/tolmap-$VERSION.tgz" package/package.json > "$RUNNER_TEMP/packed-package.json"
+          node - "$RUNNER_TEMP/packed-package.json" <<'JS'
+          const assert = require('node:assert/strict');
+          const packed = require(process.argv[2]);
+          const source = require('./npm/tolmap/package.json');
+          assert.equal(packed.name, 'tolmap');
+          assert.equal(packed.version, process.env.VERSION);
+          assert.deepEqual(packed.repository, source.repository);
+          JS
+      - name: Download and verify Duhem v0.9.7
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/duhem-0.9.7-linux-x64.tar.gz"
+          curl -fsSL -o "$archive" https://github.com/onsager-ai/duhem/releases/download/v0.9.7/duhem-0.9.7-linux-x64.tar.gz
+          printf '%s  %s\n' '17917df93f0a7eccdba393de32e9114a44a854851f7ae0c0b735c4d41b21095a' "$archive" | sha256sum -c
+          tar -xzf "$archive" -C "$RUNNER_TEMP" ./duhem
+          "$RUNNER_TEMP/duhem" --version
+      - name: Install and verify the candidate with Duhem
+        id: duhem
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          PACKAGE_RUN_ID: ${{ inputs.package_run_id }}
+          ARTIFACT_ID: ${{ steps.artifact.outputs.id }}
+        run: |
+          set -euo pipefail
+          tarball="$RUNNER_TEMP/release-artifact/tolmap-$VERSION.tgz"
+          sha256=$(sha256sum "$tarball" | cut -d' ' -f1)
+          consumer=$(mktemp -d)
+          trap 'rm -rf -- "$consumer"' EXIT
+          (
+            cd "$consumer"
+            printf '{"private":true}\n' > package.json
+            npm install --no-audit --no-fund --no-save --ignore-scripts --offline --cache "$consumer/cache" "$tarball"
+          )
+          db="$RUNNER_TEMP/duhem.db"
+          report="$RUNNER_TEMP/duhem-report.json"
+          "$RUNNER_TEMP/duhem" run .github/packed-tolmap.yml --db "$db" --reporter json \
+            --no-env-file --no-scores --inputs "consumer=$consumer" --inputs "version=$VERSION" \
+            --inputs "repo=$GITHUB_WORKSPACE" | tee "$report"
+          run_id=$(jq -er 'select(.verdict == "pass") | .run_id' "$report")
+          "$RUNNER_TEMP/duhem" export "$run_id" --db "$db" --out "$RUNNER_TEMP/duhem-evidence"
+          printf '%s  %s\n' "$sha256" "$tarball" | sha256sum -c
+          printf 'revision=%s\npackage_run=%s\nartifact=%s\nversion=%s\nsha256=%s\nduhem_run=%s\n' \
+            "$GITHUB_SHA" "$PACKAGE_RUN_ID" "$ARTIFACT_ID" "$VERSION" "$sha256" "$run_id" \
+            | tee "$RUNNER_TEMP/duhem-evidence/candidate.txt"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: tolmap-duhem-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/duhem-evidence
+          if-no-files-found: error
+          retention-days: 14
+      - name: Rehearse npm publish offline with the Duhem-verified tarball
+        if: ${{ inputs.offline_rehearsal && inputs.dry_run }}
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          VERIFIED_SHA256: ${{ steps.duhem.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          npm install --global npm@11.5.1
+          npm --version
+          tarball="$RUNNER_TEMP/release-artifact/tolmap-$VERSION.tgz"
+          printf '%s  %s\n' "$VERIFIED_SHA256" "$tarball" | sha256sum -c
+          npm publish "$tarball" --ignore-scripts --access public --dry-run --offline --cache "$RUNNER_TEMP/npm-dry-run-cache"
+          echo "PASS offline npm publish dry run for tolmap@$VERSION SHA-256 $VERIFIED_SHA256"
 
   publish:
     name: publish verified tarball with npm OIDC
     needs: guard
+    if: ${{ !inputs.offline_rehearsal }}
     runs-on: ubuntu-22.04
     # Ordinary OIDC environment binding; no reviewer approval is required.
     environment:
@@ -107,9 +216,13 @@ jobs:
       - uses: actions/checkout@v4.2.2
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v4.4.0
         with:
           node-version: '24.21.0'
+      - uses: actions/setup-python@v5.6.0
+        with:
+          python-version: '3.12'
       - name: Install the trusted-publisher-compatible npm CLI
         run: |
           npm install --global npm@11.5.1
@@ -117,30 +230,23 @@ jobs:
           npm --version
       - uses: actions/download-artifact@v4.3.0
         with:
-          name: tolmap-npm-${{ github.sha }}
+          artifact-ids: ${{ needs.guard.outputs.artifact_id }}
+          merge-multiple: true
           path: release-artifact
           run-id: ${{ inputs.package_run_id }}
           github-token: ${{ github.token }}
-      - name: Verify the artifact built and accepted for this SHA
-        run: |
-          set -euo pipefail
-          cd release-artifact
-          sha256sum -c SHA256SUMS
-          grep -Fx -- "- Source commit: $GITHUB_SHA" BUILD_INFO.md
-          version=$(node -p "require('../npm/tolmap/package.json').version")
-          tarball="tolmap-$version.tgz"
-          tar -xOf "$tarball" package/BUILD_INFO.md > /tmp/tolmap-build-info.md
-          cmp BUILD_INFO.md /tmp/tolmap-build-info.md
-          packaged_version=$(tar -xOf "$tarball" package/package.json | node -e 'let input=""; process.stdin.on("data", chunk => input += chunk); process.stdin.on("end", () => process.stdout.write(JSON.parse(input).version));')
-          [[ "$packaged_version" == "$version" ]]
       - name: Require the immutable public source asset before any publish or dry run
         run: python3 scripts/npm-source-metadata.py release-artifact "$GITHUB_SHA" --release
       - name: Publish with provenance
         env:
           DRY_RUN: ${{ inputs.dry_run }}
+          VERIFIED_SHA256: ${{ needs.guard.outputs.sha256 }}
         run: |
           set -euo pipefail
           version=$(node -p "require('./npm/tolmap/package.json').version")
-          args=(publish "./release-artifact/tolmap-$version.tgz" --access public --provenance)
+          tarball="./release-artifact/tolmap-$version.tgz"
+          [[ "$VERIFIED_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$VERIFIED_SHA256" "$tarball" | sha256sum -c
+          args=(publish "$tarball" --access public --provenance)
           if [[ "$DRY_RUN" == true ]]; then args+=(--dry-run); fi
           npm "${args[@]}"

@@ -115,8 +115,7 @@ for override in TOLMAP_TEST_PLATFORM=darwin TOLMAP_TEST_ARCH=arm64 TOLMAP_TEST_G
 done
 passed unsupported-platform
 for name in flask httpx; do
-  "$cli" build --graph "/repo/data/ci/${name}.graph.json" --name "$name" --out parity-out --refs hand --resolution 1.1
-  "$cli" parity "/repo/data/${name}.json" "parity-out/${name}.json"
+  bash /repo/scripts/npm-offline-parity.sh "$cli" /repo "$name"
 done
 passed offline-parity
 mkdir -p tests/fixtures scripts

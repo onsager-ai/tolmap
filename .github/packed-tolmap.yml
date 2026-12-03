@@ -1,0 +1,44 @@
+verification: Packed Tolmap installation
+
+inputs:
+  consumer: { type: string }
+  version: { type: string }
+  repo: { type: string }
+
+criteria:
+  - id: AC-1
+    description: The installed npm launcher runs the packaged native CLI and reproduces the accepted offline maps.
+    checks:
+      - id: AC-1.1
+        description: The installed launcher reports the candidate version.
+        steps:
+          - id: version
+            uses: cli/invoke
+            with:
+              command: [bash, -ec, 'actual=$(./node_modules/.bin/tolmap --version); printf "%s\n" "$actual"; test "$actual" = "tolmap $1"', --, $inputs.version]
+              cwd: $inputs.consumer
+              timeout: 15s
+        assertions:
+          - $steps.version.outputs.exit_code == 0
+      - id: AC-1.2
+        description: Flask passes the district placement and modularity gates.
+        steps:
+          - id: flask
+            uses: cli/invoke
+            with:
+              command: [bash, -ec, 'exec bash "$1/scripts/npm-offline-parity.sh" ./node_modules/.bin/tolmap "$1" flask', --, $inputs.repo]
+              cwd: $inputs.consumer
+              timeout: 90s
+        assertions:
+          - $steps.flask.outputs.exit_code == 0
+      - id: AC-1.3
+        description: HTTPX passes the district placement and modularity gates.
+        steps:
+          - id: httpx
+            uses: cli/invoke
+            with:
+              command: [bash, -ec, 'exec bash "$1/scripts/npm-offline-parity.sh" ./node_modules/.bin/tolmap "$1" httpx', --, $inputs.repo]
+              cwd: $inputs.consumer
+              timeout: 90s
+        assertions:
+          - $steps.httpx.outputs.exit_code == 0
