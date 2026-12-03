@@ -14,7 +14,6 @@
 // own cards, which the prototype never had to draw separately.
 import type { DistrictSymbols, HierSymbolRow, MapDocument } from "@/types";
 import { polygonArea } from "./geometry";
-import { inRings } from "./roads";
 
 /** Per-file world-space footprint area, computed once per document
  * (MapRenderer.loadDocument, the same "per-document work never repeats per
@@ -106,29 +105,6 @@ export function ringBounds(ring: WorldRing): [number, number, number, number] {
     if (y > y1) y1 = y;
   }
   return [x0, y0, x1, y1];
-}
-
-/** Test the contour itself so a rectangle can occupy empty space in its bounds. */
-export function ringOverlapsRect(ring: WorldRing, [left, top, right, bottom]: readonly [number, number, number, number]): boolean {
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const [x0, y0] = ring[j];
-    const [x1, y1] = ring[i];
-    if (Math.max(x0, x1) < left || Math.min(x0, x1) > right ||
-        Math.max(y0, y1) < top || Math.min(y0, y1) > bottom) continue;
-    if (x0 === x1) return true;
-
-    // Clip the edge to the rectangle's x range, then check the y range of
-    // the clipped segment. This includes vertices inside the rectangle.
-    const dx = x1 - x0;
-    const dy = y1 - y0;
-    const a = (left - x0) / dx;
-    const b = (right - x0) / dx;
-    const ya = y0 + dy * Math.max(0, Math.min(a, b));
-    const yb = y0 + dy * Math.min(1, Math.max(a, b));
-    if (Math.max(ya, yb) >= top && Math.min(ya, yb) <= bottom) return true;
-  }
-  // Without an edge intersection the rectangle may be wholly inside the ring.
-  return inRings([left, top], [ring]);
 }
 
 /** Bounding box across every ring of a multi-ring contour set (a module-

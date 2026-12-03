@@ -250,6 +250,7 @@ export function DistrictBody({
   onToggleFiles(): void;
 }) {
   const files = [...doc.N.keys()].filter((i) => D_(doc, i) === d);
+  const landmarks = doc.L.filter(([i]) => D_(doc, i) === d);
   const top = files
     .slice()
     .sort((a, b) => FI(doc, b) + LOC(doc, b) / 60 - (FI(doc, a) + LOC(doc, a) / 60))
@@ -348,6 +349,24 @@ export function DistrictBody({
           </button>
         ))}
       </div>
+      {landmarks.length > 0 && (
+        <div>
+          <p className="px-1 pt-1 text-[var(--dim)]">Landmarks</p>
+          <ul aria-label="Landmarks">
+            {landmarks.map(([i]) => (
+              <li key={i}>
+                <button
+                  type="button"
+                  onClick={() => onSelectFile(i)}
+                  className="w-full break-all rounded-[8px] px-1 py-1 text-left font-mono text-[var(--on)] hover:bg-[var(--chrome-hover)] touch:min-h-[44px]"
+                >
+                  {doc.F[i]}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
     </div>
   );
 }

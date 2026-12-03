@@ -86,7 +86,7 @@ export function computeHubs(doc: MapDocument): HubSet {
 /** Ring radius in on-screen px, `(3.5 + 9*sqrt(FI/maxFI))` (spec), scaled
  * 0.72x on narrow (phone) screens -- the same physical-size-on-a-small-
  * screen adjustment other fixed-px UI in this renderer makes (see
- * pins.ts/constants.ts's own narrow-screen ratios). Radius alone; callers
+ * the renderer's narrow-screen ratios). Radius alone; callers
  * set an explicit stroke-width in px themselves (spec: "an unset
  * stroke-width on a circle bit the prototype" -- SVG's default is 1
  * user-unit, not 1px, and this renderer's user units ARE world units before
