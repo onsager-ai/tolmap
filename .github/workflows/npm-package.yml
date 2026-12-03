@@ -35,7 +35,7 @@ jobs:
           echo 'Checking npm-package.yml and npm-publish.yml with actionlint and shellcheck'
           shellcheck --version
           "$RUNNER_TEMP/actionlint" .github/workflows/npm-package.yml .github/workflows/npm-publish.yml
-          shellcheck scripts/package-npm.sh scripts/verify-npm-artifact.sh scripts/npm-consumer-check.sh scripts/npm-corresponding-source.sh scripts/install-leiden.sh
+          shellcheck scripts/package-npm.sh scripts/verify-npm-artifact.sh scripts/npm-consumer-check.sh scripts/npm-offline-parity.sh scripts/npm-corresponding-source.sh scripts/install-leiden.sh
       - name: Verify source-offer refusal conditions with small fixtures
         run: python3 scripts/npm-source-metadata-test.py
 
