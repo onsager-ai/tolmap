@@ -45,7 +45,32 @@ Decision `3cbc4675:1687` classifies the **20,404 supported source paths under T3
 
 The spool now writes deterministic 19 MiB segments. The curated path uses fast DEFLATE on each internal record, reclaims the spool after the last read, and omits the duplicate combined symbols file because the offline exporter uses the district files. The guarded run measures actual tmpfs allocation with the spool present, after it is reclaimed, and with the complete output. The aggregate 32 MiB tmpfs and 20 MiB export limits still apply.
 
-For integration, the code uses reviewed mapper B `c588b6e` and leaves viewer C `3dd4e95` pinned in the measurement workflow. Pick up the fix commit on the reviewed integration base. The branch also includes the temporary diagnostic workflow descended from `192c2bb`.
+For integration on the reviewed B + C base, pick up mapper commits `0587cdcb8673a87629b31e169cbc6c169be339c1` and `f2c133a2bb632052a9b4f312a49c1fadff77ec27`. The branch also carries the temporary measurement workflow descended from `192c2bb`, with viewer C `3dd4e95` pinned.
+
+### Guarded CI result
+
+The [public Actions job][fix-job] ran one cold refresh for each pinned input, with no prior naming cache, fixed seed 7, resolution 1.1, hand resolution, and the same Bubblewrap limits for scratch and export. The guarded cases use the experimental enrollment bounds of the measurement harness and the same one-CPU, 598-second, 2 GiB, no-swap cgroup as the baseline. CI passed both spool tests, source checks, and a sandbox regression in which an empty-source build failed between two byte-identical builds of the fixture. The fixture stages and maps the exact `.well-known` path and excludes a `.repos/` copy. The previous CI run stopped before measurement on a missing test-only import, corrected in `f2c133a`. [First CI run][compile-run]
+
+| Quantity | Magpie, `7c6d09f` | T3 Code, `4b81999` |
+| --- | ---: | ---: |
+| Tracked paths | 12,655 | 34,090 |
+| Verified staged source paths | 8,170 (8,167 Go, 1 Python, 2 TypeScript) | 8,137 (5 Python, 11 Rust, 8,121 TypeScript) |
+| Verified staged source bytes | 62,897,020 | 97,601,519 |
+| Resolver metadata | 3 files, 6,250 bytes | 45 files, 13,736 bytes |
+| Stored spool | 4,943,696 bytes, 1 segment | 14,997,764 bytes, 1 segment |
+| Allocated scratch just after map generation | 7,536,640 B | 21,508,096 B |
+| Allocated scratch after spool release | 2,592,768 B | 6,508,544 B |
+| Highest observed tmpfs allocation, after district files | 12,197,888 B | 25,833,472 B |
+| Mapper elapsed wall time | 25.34 s | 42.30 s, stopped at export |
+| Acquisition through staging and mapper, plus preview when available | 34.99 s | 53.60 s |
+| Cgroup CPU for that case, including acquisition | 29.575 s | 46.747 s |
+| Cgroup peak charged memory for that case | 526,491,648 B | 634,658,816 B |
+
+Magpie validated **2,399 mapped files**, 29 districts and 38 landmarks. The map JSON was **2,586,481 bytes**, the export **12,132,434 bytes** (4,696,456 gzip bytes), and the rendered HTML 12,133,347 bytes. A real tap or click on the district label followed by the exact `build/assetpack/main.go` landmark reached its file details at both sizes. Chromium's loopback map was ready in 717 ms at 390 px and 706 ms at 1280 px. The two actions took 241 ms and 192 ms respectively, with 117 ms and 111 ms from the landmark action to the file details. The page exposed 38 distinct landmark paths across 29 districts and zero search controls. The browser exercised one landmark path per width. The remaining mapped paths had no verification in this run.
+
+T3 Code staged the pinned `.well-known` route. Its staging counts reconcile as **28,557 supported source candidates − 20,420 exclusions = 8,137 staged**, including three paths restored by the tighter rule. The intentional `.repos/` exclusion accounts for 20,404 sources and 357 resolver metadata files. The other 16 source exclusions match the existing config basename rule. T3 Code finished writing the map and district files within the scratch guard. During bounded export validation, after accounting for **19,380,715 bytes** of map and earlier district files, `/tmp/out/map.symbols/3.json` required **1,653,435 bytes**. The sum **21,034,150 bytes** crossed the **20,971,520-byte** cap by **62,630 bytes** at that district. This is a lower bound on the full export size. The mapper discarded its **19,380,868** bytes of partial stdout. Final map coverage and browser navigation, including the real route in the map, remain unverified. Orca was skipped by the gate.
+
+The standard public Ubuntu 24.04 runner had four vCPUs. Its one-minute host load was 1.19 before Magpie, 0.97 before T3 Code, and 0.92 at the end. The guarded block used 79.705 CPU-seconds in 95 seconds, peaked at 679,907,328 bytes of charged memory and recorded zero OOM kills. Outer `time` reported the Bubblewrap launcher (2,240 KiB RSS, 0.00 CPU seconds for each mapper). Mapper-process CPU and RSS therefore remain unmeasured. The experiment cost **$0** on standard public Actions and used a runner-only loopback preview. Pages had **$0** incurred, with no deployment. Git repositories, map exports, and the preview tree stayed on the disposable runner. [CI evidence][fix-job]
 
 [baseline]: https://github.com/onsager-ai/tolmap/tree/3d5b1b944f89558f969ffc246106ca50a78ccbf4
 [original]: https://github.com/onsager-ai/tolmap/actions/runs/47143035621/job/144383434356
@@ -58,3 +83,5 @@ For integration, the code uses reviewed mapper B `c588b6e` and leaves viewer C `
 [filter]: https://github.com/onsager-ai/tolmap/blob/c588b6ee783b4ab97b24f0485a8a152e3ac5de9b/scripts/curated-maps/mapper.py#L78-L88
 [magpie]: https://github.com/yetone/magpie/commit/7c6d09f5c39baec0f49bf0eb518afc6824315456
 [t3code]: https://github.com/pingdotgg/t3code/commit/4b8199987cb63f82912b8f3dbe9de6a96cdb057b
+[fix-job]: https://github.com/onsager-ai/tolmap/actions/runs/47153429527/job/144420841451
+[compile-run]: https://github.com/onsager-ai/tolmap/actions/runs/47152631585
