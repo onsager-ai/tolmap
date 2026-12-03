@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import io
 from pathlib import Path
+import subprocess
 import tempfile
 
 import mapper
@@ -74,6 +75,7 @@ def check_input(root):
 def check_mapping(root, binary, libraries):
     source = root / "synthetic"
     source.mkdir()
+    well_known = "apps/marketing/src/pages/.well-known/security.txt.ts"
     blobs = {
         "services/core/go.mod": b"module example.com/curated\n",
         "services/core/cmd/main.go": (
@@ -82,10 +84,14 @@ def check_mapping(root, binary, libraries):
         "services/core/lib/measure.go": b"package lib\nfunc Measure() int { return 1 }\n",
         "frontend/tsconfig.app.json": b'{"compilerOptions":{"paths":{"@local/*":["src/*"]}}}',
         "frontend/src/main.ts": (
-            b'import { target } from "@local/target";\nexport const result = target + 1;\n'
+            b'import { target } from "@local/target";\n'
+            b'import { security } from "../../apps/marketing/src/pages/.well-known/security.txt";\n'
+            b'export const result = target + security;\n'
         ),
         "frontend/src/target.ts": b"export const target = 1;\n",
         "frontend/package.json": b"{}",
+        well_known: b"export const security = 1;\n",
+        ".repos/mirror/copied.ts": b"export const copied = 1;\n",
     }
     for index in range(12):
         next_file = (index + 1) % 12
@@ -96,15 +102,24 @@ def check_mapping(root, binary, libraries):
         ).encode()
     languages = ["py", "go", "ts"]
     wanted = mapper.approved_sources(mapper.source_files(source_tree(blobs)), languages)
-    assert set(wanted) == blobs.keys() - {"frontend/package.json"}
+    assert set(wanted) == blobs.keys() - {"frontend/package.json", ".repos/mirror/copied.ts"}
     altered = {**blobs, "services/core/go.mod": b"module example.com/altered\n"}
     refuses(lambda: mapper.stage_blobs(blob_stream(wanted, altered), source, wanted))
     mapper.stage_blobs(blob_stream(wanted, blobs), source, wanted)
-    first, second = (mapper.map_offline(binary, libraries, source, languages) for _ in range(2))
+    assert (source / well_known).is_file() and not (source / ".repos").exists()
+    first = mapper.map_offline(binary, libraries, source, languages)
+    try:
+        mapper.map_offline(binary, libraries, root, ["rs"])
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise AssertionError("mapper accepted a tree without Rust source")
+    second = mapper.map_offline(binary, libraries, source, languages)
     assert first == second
     snapshot = mapper.snapshot_from_build(first)
     files = snapshot["map"]["F"]
-    assert len(files) == 16 and snapshot["symbols"]
+    assert len(files) == 17 and snapshot["symbols"] and well_known in files
+    assert not any(path.startswith(".repos/") for path in files)
     imports = {(files[a], files[b]) for a, b in snapshot["map"]["E"]}
     assert ("services/core/cmd/main.go", "services/core/lib/measure.go") in imports
     assert ("frontend/src/main.ts", "frontend/src/target.ts") in imports

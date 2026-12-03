@@ -4,13 +4,13 @@
 //! is known. It never changes `GraphData.symbols` or `uses`.
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
+use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
 use serde::{Deserialize, Serialize};
 use tree_sitter::Node;
 
@@ -163,13 +163,18 @@ impl CollectTimings {
     }
 }
 
-/// A file-backed index keeps collected records out of the graph and geometry
-/// high-water marks. Only the current file's record is materialized at either
-/// end; Drop removes the temporary stream on success and on error.
+// Leave room below the offline mapper's 20 MiB per-file limit.
+const SPOOL_SEGMENT_BYTES: u64 = 19 * 1024 * 1024;
+
+/// An indexed byte stream of anonymous temporary files. Only one source's
+/// record is encoded or decoded at a time. Closing the files reclaims them
+/// on success and error.
 pub(crate) struct SymbolSpool {
-    path: PathBuf,
-    file: File,
-    index: BTreeMap<String, (u64, u64)>,
+    segments: Vec<File>,
+    segment_bytes: u64,
+    len: u64,
+    compressed: bool,
+    index: BTreeMap<String, (u64, usize)>,
     /// `--refs scip` reference data for the languages that took the SCIP
     /// path, set by extraction once the fallback gate has run.
     pub(crate) scip: Option<ScipSymbolRefs>,
@@ -190,24 +195,15 @@ pub(crate) struct ScipSymbolRefs {
 }
 
 impl SymbolSpool {
-    pub(crate) fn new() -> Result<Self> {
-        let path = std::env::temp_dir().join(format!(
-            "tolmap-symbols-{}-{}.spool",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .with_context(|| format!("create symbol spool {}", path.display()))?;
-        Ok(Self {
-            path,
-            file,
+    pub(crate) fn new(compressed: bool) -> Self {
+        Self {
+            segments: Vec::new(),
+            segment_bytes: SPOOL_SEGMENT_BYTES,
+            len: 0,
+            compressed,
             index: BTreeMap::new(),
             scip: None,
-        })
+        }
     }
 
     #[cfg(test)]
@@ -227,36 +223,66 @@ impl SymbolSpool {
         // One write per file avoids a syscall for every JSON token. The
         // temporary byte buffer drops before the next source file is parsed.
         let started = Instant::now();
-        let bytes = serde_json::to_vec(record)?;
+        let mut bytes = serde_json::to_vec(record)?;
+        if self.compressed {
+            // Field names and repeated identifiers dominate large JSON spool
+            // records. Compress only under the curated tmpfs budget.
+            let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(&bytes)?;
+            bytes = encoder.finish()?;
+        }
         timings.encode += started.elapsed();
         let started = Instant::now();
-        let start = self.file.stream_position()?;
-        self.file.write_all(&bytes)?;
-        self.index
-            .insert(name.to_owned(), (start, bytes.len() as u64));
+        let start = self.len;
+        let mut remaining = bytes.as_slice();
+        while !remaining.is_empty() {
+            let offset = self.len % self.segment_bytes;
+            if offset == 0 {
+                self.segments
+                    .push(tempfile::tempfile().context("create symbol spool segment")?);
+            }
+            let count = remaining.len().min((self.segment_bytes - offset) as usize);
+            let segment = self.segments.len() - 1;
+            self.segments[segment]
+                .write_all(&remaining[..count])
+                .with_context(|| {
+                    format!("write symbol spool segment {segment} at {offset} ({count} bytes)")
+                })?;
+            remaining = &remaining[count..];
+            self.len += count as u64;
+        }
+        self.index.insert(name.to_owned(), (start, bytes.len()));
         timings.write += started.elapsed();
         Ok(())
     }
 
     fn take(&mut self, name: &str) -> Result<Option<ParsedSymbols>> {
-        let Some((start, len)) = self.index.remove(name) else {
+        let Some((mut start, len)) = self.index.remove(name) else {
             return Ok(None);
         };
-        self.file.seek(SeekFrom::Start(start))?;
         // serde_json's stream parser asks the File for many tiny reads.
         // Reading one indexed record into a short-lived buffer first avoids
         // that cost while keeping the full record set off the heap.
-        let mut bytes = vec![0; usize::try_from(len).context("symbol record too large")?];
-        self.file.read_exact(&mut bytes)?;
+        let mut bytes = vec![0; len];
+        let mut remaining = bytes.as_mut_slice();
+        while !remaining.is_empty() {
+            let segment = (start / self.segment_bytes) as usize;
+            let offset = start % self.segment_bytes;
+            let count = remaining.len().min((self.segment_bytes - offset) as usize);
+            let file = &mut self.segments[segment];
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut remaining[..count])?;
+            remaining = &mut remaining[count..];
+            start += count as u64;
+        }
+        if self.compressed {
+            let mut decoded = Vec::new();
+            DeflateDecoder::new(bytes.as_slice()).read_to_end(&mut decoded)?;
+            bytes = decoded;
+        }
         Ok(Some(serde_json::from_slice(&bytes).with_context(|| {
             format!("decode symbol record for {name}")
         })?))
-    }
-}
-
-impl Drop for SymbolSpool {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -1752,6 +1778,8 @@ pub(crate) fn build_with_progress(
             progress.advance(1);
         }
     }
+    let scip = spool.scip.take();
+    drop(spool);
     let mut go_types: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
     for (i, span) in spans.iter().enumerate() {
         if nodes[span.file].lang == "go" && matches!(span.kind, CLASS | INTERFACE | TYPE) {
@@ -2016,7 +2044,7 @@ pub(crate) fn build_with_progress(
         .map(|((a, b, kind), count)| ((index[a], index[b], kind), count))
         .collect::<BTreeMap<_, _>>();
     let mut kinds = symbol_edge_kinds();
-    if let Some(scip) = spool.scip.take().filter(|scip| !scip.languages.is_empty()) {
+    if let Some(scip) = scip.filter(|scip| !scip.languages.is_empty()) {
         apply_scip(&symbols, nodes, &scip, &mut edges);
         coverage.possible_implementations = edges
             .keys()
@@ -2258,6 +2286,17 @@ pub(crate) fn write_sibling_with_progress(
     spool: SymbolSpool,
     progress: &crate::progress::Progress,
 ) -> Result<()> {
+    write_symbol_outputs(repo, nodes, map_path, spool, progress, true)
+}
+
+pub(crate) fn write_symbol_outputs(
+    repo: &Path,
+    nodes: &[SourceNode],
+    map_path: &Path,
+    spool: SymbolSpool,
+    progress: &crate::progress::Progress,
+    write_combined: bool,
+) -> Result<()> {
     let map: MapDocument = serde_json::from_slice(&fs::read(map_path)?)?;
     // The map pipeline removes generated files after extraction has spooled
     // symbols. Build the sibling against exactly the surviving map order;
@@ -2310,14 +2349,17 @@ pub(crate) fn write_sibling_with_progress(
             .with_context(|| format!("missing district {id}"))?;
         let bytes = serde_json::to_vec(&response)?;
         let byte_count = bytes.len() as u64;
-        fs::write(temporary_dir.join(format!("{id}.json")), bytes)?;
+        let file = temporary_dir.join(format!("{id}.json"));
+        fs::write(&file, bytes).with_context(|| format!("write {}", file.display()))?;
         write_stage.advance(byte_count);
     }
-    let bytes = serde_json::to_vec(&document)?;
-    let byte_count = bytes.len() as u64;
-    fs::write(&temporary, bytes)?;
-    write_stage.advance(byte_count);
-    fs::rename(&temporary, &output)?;
+    if write_combined {
+        let bytes = serde_json::to_vec(&document)?;
+        let byte_count = bytes.len() as u64;
+        fs::write(&temporary, bytes)?;
+        write_stage.advance(byte_count);
+        fs::rename(&temporary, &output)?;
+    }
     if district_dir.exists() {
         fs::remove_dir_all(&district_dir)?;
     }
@@ -2636,7 +2678,14 @@ mod tests {
     }
 
     fn build_fixture(repo: &Path, nodes: &[SourceNode]) -> SymbolsDocument {
-        let mut spool = SymbolSpool::new().unwrap();
+        build_fixture_with_spool(repo, nodes, SymbolSpool::new(false))
+    }
+
+    fn build_fixture_with_spool(
+        repo: &Path,
+        nodes: &[SourceNode],
+        mut spool: SymbolSpool,
+    ) -> SymbolsDocument {
         let mut parser = Parser::new();
         for node in nodes {
             let lang = LanguageKind::parse(&node.lang).unwrap();
@@ -2659,6 +2708,64 @@ mod tests {
                 .unwrap();
         }
         build(repo, nodes, spool).unwrap()
+    }
+
+    #[test]
+    fn symbol_spool_reads_records_across_segments_in_index_order() {
+        let mut spool = SymbolSpool::new(false);
+        let make_record = |outside| ParsedSymbols {
+            spans: Vec::new(),
+            receivers: Vec::new(),
+            candidates: Vec::new(),
+            shadowed: BTreeMap::new(),
+            imports: RawImports::Rust(Vec::new()),
+            outside,
+        };
+        let first = make_record(1);
+        let expected = serde_json::to_vec(&first).unwrap();
+        spool.segment_bytes = expected.len() as u64;
+        spool.insert("b.rs", &first).unwrap();
+        spool.insert("b.rs", &make_record(9)).unwrap();
+        assert_eq!(spool.segments.len(), 1);
+
+        let second = make_record(20);
+        spool.insert("a.rs", &second).unwrap();
+        assert_eq!(spool.segments.len(), 3);
+        assert_eq!(
+            spool.segments[0].metadata().unwrap().len(),
+            spool.segment_bytes
+        );
+        assert_eq!(
+            spool.segments[1].metadata().unwrap().len(),
+            spool.segment_bytes
+        );
+        assert_eq!(spool.segments[2].metadata().unwrap().len(), 1);
+        assert_eq!(spool.take("a.rs").unwrap().unwrap().outside, 20);
+        assert_eq!(
+            serde_json::to_vec(&spool.take("b.rs").unwrap().unwrap()).unwrap(),
+            expected
+        );
+        assert!(spool.take("a.rs").unwrap().is_none());
+    }
+
+    #[test]
+    fn compressed_segmented_spool_keeps_symbol_document_bytes() {
+        let (repo, nodes) = fixture(&[
+            (
+                "a.py",
+                "a",
+                "from b import function\ndef run():\n    return function()\n",
+            ),
+            ("b.py", "b", "def function():\n    return 5\n"),
+        ]);
+        let expected = build_fixture(repo.path(), &nodes);
+        let mut spool = SymbolSpool::new(true);
+        spool.segment_bytes = 32;
+        let actual = build_fixture_with_spool(repo.path(), &nodes, spool);
+        assert_eq!(
+            serde_json::to_vec(&actual).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
     }
 
     #[test]

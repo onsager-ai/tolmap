@@ -575,7 +575,7 @@ pub struct CochangeHistory {
 }
 
 enum HistorySource<'a> {
-    None,
+    Curated,
     Checkout,
     Revision(&'a CochangeHistory),
     Capture(&'a mut String),
@@ -707,7 +707,7 @@ pub(crate) fn build_curated_with_symbols(
         true,
         RefsMode::Hand,
         &InstallMode::Off,
-        HistorySource::None,
+        HistorySource::Curated,
         progress,
     )?;
     Ok((graph, spool.expect("symbol collection requested")))
@@ -839,16 +839,17 @@ fn build_selected_sources(
 
     // Go and TypeScript share one repository-metadata index. Build it once
     // for the whole union rather than re-walking the tree for every source.
+    // The curator has already filtered paths in its verified source tree.
+    // Ordinary checkout walks retain their existing dot-directory rules.
+    let curated = matches!(history, HistorySource::Curated);
     let modules = sorted_sources
         .iter()
         .any(|(_, language)| matches!(language, LanguageKind::Go | LanguageKind::TypeScript))
-        .then(|| module_index(repo))
+        .then(|| module_index_with_hidden(repo, curated))
         .transpose()?;
 
     let mut intermediates = Vec::with_capacity(sorted_sources.len());
-    let mut spool = collect_symbols
-        .then(crate::symbols::SymbolSpool::new)
-        .transpose()?;
+    let mut spool = collect_symbols.then(|| crate::symbols::SymbolSpool::new(curated));
     for (pkg, language) in &sorted_sources {
         // The cache below stores only per-file parser and symbol records.
         // RefsMode and InstallMode are consumed later, after raw parsing and
@@ -863,7 +864,14 @@ fn build_selected_sources(
                 spool.as_mut(),
                 progress,
             )?,
-            None => parse_files_inner(repo, pkg, *language, spool.as_mut(), progress)?,
+            None => parse_selected_files(
+                repo,
+                pkg,
+                *language,
+                source_files_with_hidden(repo, pkg, *language, curated)?,
+                spool.as_mut(),
+                progress,
+            )?,
         };
         symbol_collection += collection_time;
         collect_steps.add(&steps);
@@ -1006,30 +1014,15 @@ fn parse_files(
     pkg: &str,
     language: LanguageKind,
 ) -> Result<(BTreeMap<String, ParsedFile>, BTreeMap<String, FileRaw>)> {
-    let (parsed, raw, _, _) = parse_files_inner(
+    let (parsed, raw, _, _) = parse_selected_files(
         repo,
         pkg,
         language,
+        source_files(repo, pkg, language)?,
         None,
         &crate::progress::Progress::silent(),
     )?;
     Ok((parsed, raw))
-}
-
-fn parse_files_inner(
-    repo: &Path,
-    pkg: &str,
-    language: LanguageKind,
-    spool: Option<&mut crate::symbols::SymbolSpool>,
-    progress: &crate::progress::Progress,
-) -> Result<(
-    BTreeMap<String, ParsedFile>,
-    BTreeMap<String, FileRaw>,
-    Duration,
-    crate::symbols::CollectTimings,
-)> {
-    let files = source_files(repo, pkg, language)?;
-    parse_selected_files(repo, pkg, language, files, spool, progress)
 }
 
 fn parse_selected_files(
@@ -2016,6 +2009,15 @@ fn install_typescript_dependencies(
 // than a second file-matching implementation keeps the detector's file
 // counts identical to what `build` would actually index.
 pub(crate) fn source_files(repo: &Path, pkg: &str, language: LanguageKind) -> Result<Vec<String>> {
+    source_files_with_hidden(repo, pkg, language, false)
+}
+
+fn source_files_with_hidden(
+    repo: &Path,
+    pkg: &str,
+    language: LanguageKind,
+    include_hidden: bool,
+) -> Result<Vec<String>> {
     let root = repo.join(pkg);
     ensure!(
         root.is_dir(),
@@ -2023,7 +2025,7 @@ pub(crate) fn source_files(repo: &Path, pkg: &str, language: LanguageKind) -> Re
         root.display()
     );
     let mut result = Vec::new();
-    collect_source_files(repo, &root, language, &mut result, false)?;
+    collect_source_files(repo, &root, language, &mut result, false, include_hidden)?;
     result.sort();
     Ok(result)
 }
@@ -2031,12 +2033,32 @@ pub(crate) fn source_files(repo: &Path, pkg: &str, language: LanguageKind) -> Re
 /// Count only files omitted by the collector's test rules, within selected
 /// source roots. Other exclusions (vendor, generated, declarations) still apply.
 pub(crate) fn excluded_tests(repo: &Path, sources: &[(String, LanguageKind)]) -> Result<usize> {
+    excluded_tests_with_hidden(repo, sources, false)
+}
+
+pub(crate) fn excluded_tests_with_hidden(
+    repo: &Path,
+    sources: &[(String, LanguageKind)],
+    include_hidden: bool,
+) -> Result<usize> {
     let mut excluded = BTreeSet::new();
     let mut included = BTreeSet::new();
     for (pkg, language) in sources {
-        included.extend(source_files(repo, pkg, *language)?);
+        included.extend(source_files_with_hidden(
+            repo,
+            pkg,
+            *language,
+            include_hidden,
+        )?);
         let mut candidates = Vec::new();
-        collect_source_files(repo, &repo.join(pkg), *language, &mut candidates, true)?;
+        collect_source_files(
+            repo,
+            &repo.join(pkg),
+            *language,
+            &mut candidates,
+            true,
+            include_hidden,
+        )?;
         excluded.extend(candidates);
     }
     Ok(excluded.difference(&included).count())
@@ -2050,6 +2072,7 @@ fn collect_source_files(
     language: LanguageKind,
     result: &mut Vec<String>,
     include_tests: bool,
+    include_hidden: bool,
 ) -> Result<()> {
     let mut entries = fs::read_dir(directory)
         .with_context(|| format!("read directory {}", directory.display()))?
@@ -2060,17 +2083,19 @@ fn collect_source_files(
         let file_type = entry.file_type()?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if file_type.is_dir() {
-            let skip = match language {
+            let excluded = match language {
                 LanguageKind::Python => PY_SKIP_DIR.contains(&name.as_str()),
-                LanguageKind::Go | LanguageKind::TypeScript => {
-                    MULTI_SKIP_DIR.contains(&name.as_str()) || name.starts_with('.')
+                _ => {
+                    MULTI_SKIP_DIR.contains(&name.as_str())
+                        || (language == LanguageKind::Rust
+                            && rust::RUST_SKIP_DIR.contains(&name.as_str()))
+                        || (!include_hidden && name.starts_with('.'))
                 }
-                LanguageKind::Rust => rust::skip_dir(&name),
             };
             let test_directory = matches!(name.as_str(), "test" | "tests")
                 || (language != LanguageKind::Python && name == "__tests__");
-            if !skip || (include_tests && test_directory) {
-                collect_source_files(repo, &path, language, result, include_tests)?;
+            if !excluded || (include_tests && test_directory) {
+                collect_source_files(repo, &path, language, result, include_tests, include_hidden)?;
             }
             continue;
         }
@@ -5008,9 +5033,8 @@ impl ModuleIndex {
 }
 
 /// Walk `repo` once, collecting `go.mod`, `tsconfig*.json` and
-/// `package.json`. The walk skips exactly the directories the Go/TypeScript
-/// source walk skips, plus dot-directories, so vendored metadata cannot add
-/// a prefix.
+/// `package.json`. The walk uses the Go/TypeScript directory exclusions so
+/// vendored metadata cannot add a prefix.
 ///
 /// A nested `package.json` only contributes a workspace-package prefix when
 /// its directory is a declared workspace member (`workspace_globs_from_root`)
@@ -5022,6 +5046,10 @@ impl ModuleIndex {
 /// no edge) argues for scoping to what the package manager itself would
 /// resolve locally.
 fn module_index(repo: &Path) -> Result<ModuleIndex> {
+    module_index_with_hidden(repo, false)
+}
+
+fn module_index_with_hidden(repo: &Path, include_hidden: bool) -> Result<ModuleIndex> {
     let workspace_globs = workspace_globs_from_root(repo);
     let mut go = Vec::new();
     let mut ts = Vec::new();
@@ -5037,7 +5065,9 @@ fn module_index(repo: &Path) -> Result<ModuleIndex> {
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = entry.path();
             if entry.file_type()?.is_dir() {
-                if !MULTI_SKIP_DIR.contains(&name.as_str()) && !name.starts_with('.') {
+                if !MULTI_SKIP_DIR.contains(&name.as_str())
+                    && (include_hidden || !name.starts_with('.'))
+                {
                     stack.push(path);
                 }
                 continue;
@@ -7101,7 +7131,7 @@ fn git_history(
     progress: &crate::progress::StageCounter,
 ) -> Result<GitHistory> {
     let (source, capture) = match history {
-        HistorySource::None => return Ok(GitHistory::default()),
+        HistorySource::Curated => return Ok(GitHistory::default()),
         HistorySource::Checkout => (None, None),
         HistorySource::Revision(source) => (Some(source), None),
         HistorySource::Capture(log) => (None, Some(log)),

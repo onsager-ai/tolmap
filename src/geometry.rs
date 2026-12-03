@@ -498,7 +498,7 @@ pub fn build_curated(repo: &Path, languages: &[LanguageKind], out: &Path) -> Res
         .collect::<Vec<_>>();
     let progress = crate::progress::Progress::silent();
     let (graph, symbols) = extract::build_curated_with_symbols(repo, &sources, &progress)?;
-    let excluded_tests = extract::excluded_tests(repo, &sources)?;
+    let excluded_tests = extract::excluded_tests_with_hidden(repo, &sources, true)?;
     let nodes = graph.nodes.clone();
     let output = build_from_graph_with_exclusions(
         graph,
@@ -517,7 +517,9 @@ pub fn build_curated(repo: &Path, languages: &[LanguageKind], out: &Path) -> Res
         None,
         &progress,
     )?;
-    crate::symbols::write_sibling_with_progress(repo, &nodes, &output, symbols, &progress)?;
+    // The sandbox exporter reads only per-district files. Keep the shared
+    // tmpfs available for those files by skipping the combined sibling.
+    crate::symbols::write_symbol_outputs(repo, &nodes, &output, symbols, &progress, false)?;
     Ok(output)
 }
 

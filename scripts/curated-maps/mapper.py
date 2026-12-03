@@ -37,8 +37,7 @@ def sha(value):
 def safe_source_path(value):
     require(
         len(value.encode()) <= 512
-        and all(part not in ("", ".", "..") and not part.startswith(".")
-                for part in value.split("/"))
+        and all(part not in ("", ".", "..", ".git") for part in value.split("/"))
         and "\\" not in value and all(ord(char) >= 32 and ord(char) != 127 for char in value),
         "unsafe eligible source path",
     )
@@ -75,12 +74,21 @@ def source_files(tree):
     return files
 
 
+def source_path_exclusions(path):
+    parts = path.split("/")
+    basename = parts[-1]
+    return tuple(rule for rule, matched in (
+        (".repos", len(parts) > 1 and parts[0] == ".repos"),
+        (".git", ".git" in parts[:-1]),
+        ("setup", basename == "setup.py"),
+        ("config", ".config." in basename),
+    ) if matched)
+
+
 def approved_sources(files, languages):
     wanted = {}
     for path, entry in files.items():
-        basename = path.rsplit("/", 1)[-1]
-        if (entry[2] in languages and not any(part.startswith(".") for part in path.split("/"))
-                and basename != "setup.py" and ".config." not in basename):
+        if entry[2] in languages and not source_path_exclusions(path):
             safe_source_path(path)
             wanted[path] = entry
     require(any(Path(path).suffix in EXTENSIONS for path in wanted),
