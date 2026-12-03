@@ -1332,10 +1332,9 @@ async function checkDifyDistrictSummary(browser, base, profile) {
 }
 
 // A mixed mainland/island folder must not become an island-fade exception.
-// Compare the opening pin ranks before and after applying api/: the folder
-// outline and dim are allowed to change, but no previously hidden pin may
-// appear. (An all-island folder is intentionally exempted in MapRenderer so
-// a legitimate highlight cannot produce an empty view.)
+// Compare visible island outlines before and after applying api/. An
+// all-island folder is intentionally exempted in MapRenderer so
+// a legitimate highlight can be visible.
 async function checkFolderIslandFade(browser, base, profile) {
   const label = `folder highlight preserves island fade (dify) / ${profile.name}`;
   console.log(`\n${label}`);
@@ -1346,9 +1345,6 @@ async function checkFolderIslandFade(browser, base, profile) {
     deviceScaleFactor: profile.deviceScaleFactor ?? 1,
   });
   const page = await context.newPage();
-  const visiblePinRanks = () =>
-    page.locator('svg.map-svg g.hit[data-k^="f:"] > text').evaluateAll((elements) => elements.map((element) => element.textContent));
-
   await page.goto(`${base}/langgenius/dify?geo=r&layer=p`, { waitUntil: "domcontentloaded" });
   await page.waitForSelector("svg.map-svg path.hit");
   await page.waitForTimeout(2200);
@@ -1360,22 +1356,27 @@ async function checkFolderIslandFade(browser, base, profile) {
     `${label}: repository-root package uses the explicit legend label`,
     legendText,
   );
-  const before = await visiblePinRanks();
+  const { folderClasses, islandIds } = await page.evaluate(async () => {
+    const doc = await (await fetch("/maps/langgenius/dify.json")).json();
+    const classes = doc.F.flatMap((path, i) => path.startsWith("api/") ? [doc.districts[doc.N[i][0]].class] : []);
+    const islands = Object.entries(doc.districts).filter(([, district]) => district.class === "island");
+    return { folderClasses: [...new Set(classes)], islandIds: islands.map(([id]) => `d:${id}`) };
+  });
+  const visibleIslands = () => page.locator('svg.map-svg path.hit[data-k^="d:"]')
+    .evaluateAll((outlines, ids) => [...new Set(outlines.map((outline) => outline.getAttribute("data-k"))
+      .filter((key) => ids.includes(key)))], islandIds);
+  const before = await visibleIslands();
   await page.goto(`${base}/langgenius/dify?geo=r&layer=p&dir=api`, { waitUntil: "domcontentloaded" });
   await page.waitForSelector("svg.map-svg [data-folder-highlight]");
   await page.waitForTimeout(2200);
-  const after = await visiblePinRanks();
-  const extra = after.filter((rank) => !before.includes(rank));
-  const folderClasses = await page.evaluate(async () => {
-    const doc = await (await fetch("/maps/langgenius/dify.json")).json();
-    return [...new Set(doc.F.map((path, i) => (path.startsWith("api/") ? doc.districts[String(doc.N[i][0])].class : null)).filter(Boolean))];
-  });
+  const after = await visibleIslands();
+  const extra = after.filter((id) => !before.includes(id));
   report(
     folderClasses.includes("mainland") && folderClasses.includes("island"),
     `${label}: api/ exercises a mixed mainland/island folder`,
     JSON.stringify(folderClasses),
   );
-  report(extra.length === 0, `${label}: folder highlight reveals no extra opening-zoom pins`, JSON.stringify({ before, after, extra }));
+  report(extra.length === 0, `${label}: folder highlight reveals no extra island outlines at opening zoom`, JSON.stringify({ before, after, extra }));
   await context.close();
 }
 
@@ -2062,10 +2063,7 @@ async function checkFolderWinsFileCollision(browser, base) {
   // forces it into `alwaysDrawn` regardless of district size -- this test's
   // whole point is the folder-label/file collision at this exact spot, not
   // the batching threshold, so guaranteeing an individual element here is
-  // the fixture tweak, not a workaround for a real bug. "capital" specifically
-  // (not e.g. "entry"): pins.ts's isRetiredPinKind means a capital lands in
-  // alwaysDrawn WITHOUT also placing a competing pin glyph that could itself
-  // collide with the folder label this test is about.
+  // the fixture tweak, not a workaround for a real bug.
   doc.L = [...doc.L, [probe, "capital", "test fixture", 99999]];
   await page.route("**/maps/langgenius/dify.json", (route) => route.fulfill({ json: doc }));
   await page.goto(`${base}/langgenius/dify?d=${district}`);
@@ -3625,12 +3623,9 @@ async function checkDesktopLabelPlacement(browser, base) {
         const r = el.getBoundingClientRect();
         return { x: r.left, y: r.top, right: r.right, bottom: r.bottom };
       };
-      const markers = [
-        ...svg.querySelectorAll("g[data-landmark-pin]"),
-        ...svg.querySelectorAll("circle[data-hub-ring]"),
-      ].map((el) => ({
+      const markers = [...svg.querySelectorAll("circle[data-hub-ring]")].map((el) => ({
         box: screenBox(el),
-        name: el.hasAttribute("data-landmark-pin") ? "pin " + el.getAttribute("data-landmark-pin") : "hub " + el.getAttribute("data-hub-ring"),
+        name: "hub " + el.getAttribute("data-hub-ring"),
       })).filter(({ box }) => box.x < map.right && box.right > map.left && box.y < map.bottom && box.bottom > map.top);
       const markerOverlaps = [];
       for (const label of boxes) for (const marker of markers) {
@@ -3688,7 +3683,7 @@ async function checkDesktopLabelPlacement(browser, base) {
       zoomClicks = level.clicks;
       const result = await labelsState();
       report(result.markerOverlapCount === 0 && result.chromeOverlapCount === 0,
-        label + ": labels avoid landmark/hub markers and desktop chrome at " + level.name,
+        label + ": labels avoid hub rings and desktop chrome at " + level.name,
         JSON.stringify({
           markerOverlaps: result.markerOverlaps,
           markerOverlapCount: result.markerOverlapCount,
@@ -3744,9 +3739,6 @@ async function checkDesktopLabelPlacement(browser, base) {
  * - File-count priority holds at fit: a district is never unlabelled while a
  *   smaller district it touches keeps its name, unless its own polygon is too
  *   narrow to hold that name at all.
- * - Landmark pins survive at fit. Pins and hub rings are both fixed markers,
- *   and a landmark is often a hub itself, so a pin is never dropped for
- *   sitting on a hub ring.
  * - No map label overlaps a symbol-card tab or symbol label, no map label or
  *   card tab is clipped by the map's edge, and no card tab sits under the
  *   floating chrome (fit and both zoom levels).
@@ -3765,9 +3757,6 @@ async function checkDesktopLabelRules(browser, base) {
     const doc = await (await context.request.get(`${base}/maps/${slug}.json`)).json();
     const names = doc.names;
     const sizes = Object.fromEntries(Object.entries(doc.districts).map(([id, district]) => [id, district.size]));
-    // pins.ts retires capital and hub pins; every other landmark kind can pin.
-    const landmarks = doc.L.filter(([, why]) => why !== "capital" && why !== "hub").map(([i]) => i);
-
     const orphanSubtitles = () => page.evaluate((names) => {
       const svg = document.querySelector("svg.map-svg");
       if (!svg) return null;
@@ -3850,44 +3839,6 @@ async function checkDesktopLabelRules(browser, base) {
       return { districts: polys.size, labelled: labelled.size, violations };
     }, { names, sizes });
 
-    const pinState = () => page.evaluate(({ landmarks, chromeSelector }) => {
-      const svg = document.querySelector("svg.map-svg");
-      if (!svg) return null;
-      const map = svg.getBoundingClientRect();
-      const intersects = (a, b) => a.x < b.right && a.right > b.x && a.y < b.bottom && a.bottom > b.y;
-      const pinGroups = [...svg.querySelectorAll("g[data-landmark-pin]")];
-      const pins = pinGroups.map((group) => Number(group.getAttribute("data-landmark-pin")));
-      const pinBoxes = pinGroups.map((group) => {
-        const r = group.getBoundingClientRect();
-        return { x: r.left, y: r.top, right: r.right, bottom: r.bottom };
-      });
-      const chrome = [...document.querySelectorAll(chromeSelector)]
-        .filter((el) => {
-          const style = getComputedStyle(el);
-          return style.display !== "none" && style.visibility !== "hidden" && el.getAttribute("aria-hidden") !== "true";
-        })
-        .map((el) => {
-          const r = el.getBoundingClientRect();
-          return { x: r.left, y: r.top, right: r.right, bottom: r.bottom };
-        });
-      const droppedOnHubRing = [];
-      for (const i of landmarks) {
-        if (pins.includes(i)) continue;
-        const ring = svg.querySelector(`circle[data-hub-ring="${i}"]`);
-        if (!ring) continue;
-        const r = ring.getBoundingClientRect();
-        const cx = (r.left + r.right) / 2;
-        const cy = (r.top + r.bottom) / 2;
-        // pins.ts's own footprint for a pin whose tip is at (cx, cy).
-        const box = { x: cx - 10, y: cy - 32, right: cx + 10, bottom: cy };
-        if (box.x < map.left || box.right > map.right || box.y < map.top || box.bottom > map.bottom) continue;
-        if (chrome.some((c) => intersects(box, c))) continue;
-        if (pinBoxes.some((p) => intersects(box, p))) continue;
-        droppedOnHubRing.push(i);
-      }
-      return { pins, droppedOnHubRing };
-    }, { landmarks, chromeSelector });
-
     const edgeState = () => page.evaluate((chromeSelector) => {
       const svg = document.querySelector("svg.map-svg");
       if (!svg) return null;
@@ -3950,27 +3901,21 @@ async function checkDesktopLabelRules(browser, base) {
         .filter((box) => box.x < map.left - EPS || box.right > map.right + EPS || box.y < map.top - EPS || box.bottom > map.bottom + EPS)
         .map((box) => box.text);
       const symbolUnderChrome = symbolLabels.filter((box) => chrome.some((c) => overlap(box, c))).map((box) => box.text);
-      // Issue #203: a pin marker is either a landmark pin (g[data-landmark-pin],
-      // the teardrop) or a hub ring (circle[data-hub-ring]); both are fixed
-      // markers a card tab or symbol name must not sit on. Read from the DOM
-      // as drawn, not from the renderer's own reserve boxes, so the check
-      // still fails if the reserve and the drawing drift apart.
-      const markers = [
-        ...[...svg.querySelectorAll("g[data-landmark-pin]")].map((el) => ({ kind: "pin", id: el.getAttribute("data-landmark-pin"), el })),
-        ...[...svg.querySelectorAll("circle[data-hub-ring]")].map((el) => ({ kind: "hub", id: el.getAttribute("data-hub-ring"), el })),
-      ].map(({ kind, id, el }) => {
+      // Issue #203: use the drawn hub rings so the check catches a mismatch
+      // between the renderer's placement bounds and the visible geometry.
+      const markers = [...svg.querySelectorAll("circle[data-hub-ring]")].map((el) => {
         const r = el.getBoundingClientRect();
-        return { kind, id, x: r.left, y: r.top, right: r.right, bottom: r.bottom };
+        return { id: el.getAttribute("data-hub-ring"), x: r.left, y: r.top, right: r.right, bottom: r.bottom };
       });
-      const onMarker = (box) => markers.find((m) => overlap(box, m));
-      const tabsOnPin = tabs.filter((tab) => onMarker(tab)).map((tab) => `${tab.text}@${onMarker(tab).kind}:${onMarker(tab).id}`);
-      const symbolOnPin = symbolLabels.filter((box) => onMarker(box)).map((box) => `${box.text}@${onMarker(box).kind}:${onMarker(box).id}`);
+      const onHub = (box) => markers.find((marker) => overlap(box, marker));
+      const tabsOnHub = tabs.filter((tab) => onHub(tab)).map((tab) => `${tab.text}@hub:${onHub(tab).id}`);
+      const symbolOnHub = symbolLabels.filter((box) => onHub(box)).map((box) => `${box.text}@hub:${onHub(box).id}`);
       return {
         markerCount: markers.length,
-        tabsOnPin: tabsOnPin.slice(0, 6),
-        tabsOnPinCount: tabsOnPin.length,
-        symbolOnPin: symbolOnPin.slice(0, 6),
-        symbolOnPinCount: symbolOnPin.length,
+        tabsOnHub: tabsOnHub.slice(0, 6),
+        tabsOnHubCount: tabsOnHub.length,
+        symbolOnHub: symbolOnHub.slice(0, 6),
+        symbolOnHubCount: symbolOnHub.length,
         symbolLabelCount: symbolLabels.length,
         symbolClipped: symbolClipped.slice(0, 6),
         symbolClippedCount: symbolClipped.length,
@@ -3994,11 +3939,6 @@ async function checkDesktopLabelRules(browser, base) {
     report(!!priority && priority.labelled > 0 && priority.violations.length === 0,
       `${label}: at fit, no district is unlabelled while a smaller district it touches is labelled`,
       JSON.stringify(priority && { ...priority, violations: priority.violations.slice(0, 8) }));
-    const pinsAtFit = await pinState();
-    report(!!pinsAtFit && pinsAtFit.pins.length > 0 && pinsAtFit.droppedOnHubRing.length === 0,
-      `${label}: landmark pins are present at fit, none dropped for sitting on a hub ring`,
-      JSON.stringify(pinsAtFit));
-
     let zoomClicks = 0;
     for (const level of [{ name: "fit", clicks: 0 }, { name: "zoom-in-2", clicks: 2 }, { name: "zoom-in-4", clicks: 4 }]) {
       // Settled per click (#205): a click mid-glide compounds from an
@@ -4026,12 +3966,12 @@ async function checkDesktopLabelRules(browser, base) {
       report(!!edges && edges.symbolUnderChromeCount === 0,
         `${label}: no symbol name inside a card sits under the floating chrome at ${level.name}`,
         JSON.stringify(edges && { symbolUnderChrome: edges.symbolUnderChrome, symbolUnderChromeCount: edges.symbolUnderChromeCount }));
-      report(!!edges && edges.tabsOnPinCount === 0,
-        `${label}: no symbol-card tab overlaps a pin marker at ${level.name}`,
-        JSON.stringify(edges && { markerCount: edges.markerCount, tabsOnPin: edges.tabsOnPin, tabsOnPinCount: edges.tabsOnPinCount }));
-      report(!!edges && edges.symbolOnPinCount === 0,
-        `${label}: no symbol name inside a card overlaps a pin marker at ${level.name}`,
-        JSON.stringify(edges && { markerCount: edges.markerCount, symbolOnPin: edges.symbolOnPin, symbolOnPinCount: edges.symbolOnPinCount }));
+      report(!!edges && edges.tabsOnHubCount === 0,
+        `${label}: no symbol-card tab overlaps a hub ring at ${level.name}`,
+        JSON.stringify(edges && { markerCount: edges.markerCount, tabsOnHub: edges.tabsOnHub, tabsOnHubCount: edges.tabsOnHubCount }));
+      report(!!edges && edges.symbolOnHubCount === 0,
+        `${label}: no symbol name inside a card overlaps a hub ring at ${level.name}`,
+        JSON.stringify(edges && { markerCount: edges.markerCount, symbolOnHub: edges.symbolOnHub, symbolOnHubCount: edges.symbolOnHubCount }));
       // The rule drops a name that does not fit; it must not drop every name.
       if (slug === "django/django" && level.name === "zoom-in-4") {
         report(!!edges && edges.symbolLabelCount > 0,
@@ -4064,7 +4004,7 @@ const PHONE_HUB_RING_CEILING_AT_FIT = {
   "langgenius/dify": { phone: 17, landscape: 17 },
 };
 
-/** Issue #212: the phone shells use the same chrome/pin/hub priority and
+/** Issue #212: the phone shells use the same chrome and hub priority and
  * clipped-label rule as desktop, while keeping their compact label styling. */
 async function checkPhoneLabelRules(browser, base) {
   const profiles = [
@@ -4127,16 +4067,13 @@ async function checkPhoneLabelRules(browser, base) {
         }).filter(({ box }) => !!box);
         const allLabels = [...mapLabels, ...tabs, ...symbolLabels];
         const overlaps = (a, b) => a.x < b.right - EPS && a.right > b.x + EPS && a.y < b.bottom - EPS && a.bottom > b.y + EPS;
-        const markers = [
-          ...[...svg.querySelectorAll("g[data-landmark-pin]")].map((el) => ({ kind: "pin", id: el.getAttribute("data-landmark-pin"), el })),
-          ...[...svg.querySelectorAll("circle[data-hub-ring]")].map((el) => ({ kind: "hub", id: el.getAttribute("data-hub-ring"), el })),
-        ].map(({ kind, id, el }) => {
+        const markers = [...svg.querySelectorAll("circle[data-hub-ring]")].map((el) => {
           const r = el.getBoundingClientRect();
-          return { kind, id, x: r.left, y: r.top, right: r.right, bottom: r.bottom };
+          return { id: el.getAttribute("data-hub-ring"), x: r.left, y: r.top, right: r.right, bottom: r.bottom };
         });
         const markerOverlaps = [];
         for (const labelBox of allLabels) for (const marker of markers) {
-          if (overlaps(labelBox.box, marker)) markerOverlaps.push(`${labelBox.text}@${marker.kind}:${marker.id}`);
+          if (overlaps(labelBox.box, marker)) markerOverlaps.push(`${labelBox.text}@hub:${marker.id}`);
         }
         const chrome = [...document.querySelectorAll(chromeSelector)]
           .filter((el) => {
@@ -4201,7 +4138,7 @@ async function checkPhoneLabelRules(browser, base) {
         const result = await labelsState();
         console.log(`  (info) ${level.name}: ${result?.hubRingCount} hub rings, ${result?.namedMainland} of ${mainlandIds.length} mainland districts named`);
         report(!!result && result.markerOverlapCount === 0,
-          `${label}: district, hub and neighbourhood labels avoid pins and hub rings at ${level.name}`,
+          `${label}: district, hub and neighbourhood labels avoid hub rings at ${level.name}`,
           JSON.stringify(result && { markerCount: result.markerCount, overlaps: result.markerOverlaps, overlapCount: result.markerOverlapCount }));
         report(!!result && result.chromeOverlapCount === 0,
           `${label}: labels avoid phone chrome at ${level.name}`,
@@ -4214,7 +4151,7 @@ async function checkPhoneLabelRules(browser, base) {
       // the map whatever else competes for the room (docs/UX.md 7d).
       const biggest = mainlandIds.reduce((best, id) => (doc.districts[id].size > doc.districts[best].size ? id : best), mainlandIds[0]);
       // dify's workflow district is the hard case: a 900-file district whose
-      // name is far wider than its outline at fit, beside hub rings and pins.
+      // name is far wider than its outline at fit, beside hub rings.
       const workflowFile = doc.F.findIndex((path) => path === "web/app/components/workflow/types.ts");
       const targets = [{ id: biggest, why: "largest" }];
       if (workflowFile >= 0 && String(doc.N[workflowFile][0]) !== biggest) targets.push({ id: String(doc.N[workflowFile][0]), why: "workflow" });
@@ -4228,7 +4165,7 @@ async function checkPhoneLabelRules(browser, base) {
           `${label}: the selected district's own name is drawn (${why}, d=${id}, ${doc.names[id]})`,
           JSON.stringify(selected && { named: selected.namedIds.length, selected: id }));
         report(!!selected && selected.markerOverlapCount === 0 && selected.chromeOverlapCount === 0 && selected.clippedCount === 0,
-          `${label}: with the ${why} district selected, labels avoid pins, hub rings and the settled sheet, and none is clipped`,
+          `${label}: with the ${why} district selected, labels avoid hub rings and the settled sheet, and none is clipped`,
           JSON.stringify(selected && { marker: selected.markerOverlaps, chrome: selected.chromeOverlaps, clipped: selected.clipped }));
       }
       await context.close();

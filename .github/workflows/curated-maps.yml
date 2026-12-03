@@ -54,3 +54,42 @@ jobs:
           path: "${{ runner.temp }}/curated-assets/"
           retention-days: 3
           if-no-files-found: error
+
+  browser:
+    needs: static-site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.21.0"
+      - uses: actions/download-artifact@v4
+        with:
+          name: curated-assets
+          path: ${{ runner.temp }}/curated-assets
+      - run: corepack enable && corepack prepare pnpm@9.15.9 --activate
+      - run: pnpm install --frozen-lockfile
+        working-directory: web
+      - run: pnpm exec playwright install --with-deps --only-shell chromium
+        working-directory: web
+      - name: Verify loopback fixture pages and capture the first-party map
+        run: |
+          python3 -B scripts/curated-maps/curate.py preview --assets "${{ runner.temp }}/curated-assets" --output "${{ runner.temp }}/curated-preview"
+          python3 -m http.server 8876 --bind 127.0.0.1 --directory "${{ runner.temp }}/curated-preview" &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for attempt in 1 2 3 4 5; do
+            curl -fsS -o /dev/null http://127.0.0.1:8876/ && break
+            sleep 1
+          done
+          mkdir -p "${{ runner.temp }}/curated-screenshots"
+          node web/curated/check-browser.mjs http://127.0.0.1:8876 "${{ runner.temp }}/curated-screenshots"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: curated-browser-evidence
+          path: ${{ runner.temp }}/curated-screenshots/
+          retention-days: 3

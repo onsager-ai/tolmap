@@ -58,6 +58,19 @@ function CuratedMap({ map: doc, symbols }: Snapshot) {
     }
   }
 
+  const landmarkList = landmarks.length > 0 && (
+    <>
+      <h3 id="curated-landmarks">Landmarks</h3>
+      <ul className="curated-items curated-landmarks" aria-labelledby="curated-landmarks">
+        {landmarks.map(([index]) => (
+          <li key={index}>
+            <button type="button" onClick={() => selectFile(index)}>{doc.F[index]}</button>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+
   return (
     <>
       <section className="curated-surface" aria-label="Interactive repository map">
@@ -121,6 +134,7 @@ function CuratedMap({ map: doc, symbols }: Snapshot) {
             <h2>{doc.names[String(district)]}</h2>
             <p>{visibleDistrict.size} mapped files</p>
             <button type="button" onClick={() => canvas.current?.zoomDistrict(district)}>Zoom to district</button>
+            {landmarkList}
           </article>
         ) : (
           <>
@@ -135,18 +149,7 @@ function CuratedMap({ map: doc, symbols }: Snapshot) {
                 </li>
               ))}
             </ul>
-          </>
-        )}
-        {file == null && landmarks.length > 0 && (
-          <>
-            <h3>Landmarks</h3>
-            <ul className="curated-items">
-              {landmarks.map(([index]) => (
-                <li key={index}>
-                  <button type="button" onClick={() => selectFile(index)}>{doc.F[index]}</button>
-                </li>
-              ))}
-            </ul>
+            {landmarkList}
           </>
         )}
       </section>

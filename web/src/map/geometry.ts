@@ -43,7 +43,7 @@ export function px(doc: MapDocument, geo: Geo, i: number): [number, number] {
 
 /** B4 (nested footprints, issue #82): the point every DRAWING anchor uses --
  * import lines, hover previews, selection links, blast-radius lines, route
- * lines, hub rings, file labels, pins and search/pan targets. `N`'s own x,y
+ * lines, hub rings, file labels and search/pan targets. `N`'s own x,y
  * (what `px` reads) stays a LAYOUT input -- the warm-start anchor for the
  * next build, per finding 29 -- and is no longer where any of those things
  * are drawn once the document carries `footprint_centroids`: that array is
@@ -174,7 +174,7 @@ export interface Insets {
  * chrome (rail, top bar, inspector) is realigned in docs/UX.md phase 5. */
 export const DESKTOP_INSETS: Insets = { left: 24, top: 12, right: 24, bottom: 38 };
 /** For callers with no chrome to measure -- the offline analysis scripts
- * (pin-counts.ts, no-change-proof.ts) -- the old width-keyed margins, so
+ * (no-change-proof.ts) -- the old width-keyed margins, so
  * their numbers stay comparable with earlier runs. The app never uses this:
  * MapRenderer is always given measured insets (MapCanvas's `insets` prop). */
 export function defaultInsets(vw: number): Insets {

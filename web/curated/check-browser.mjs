@@ -1,0 +1,208 @@
+import assert from "node:assert/strict";
+import { writeFile } from "node:fs/promises";
+import { chromium, errors as playwrightErrors } from "playwright";
+
+const [base, output] = process.argv.slice(2);
+const browser = await chromium.launch();
+const path = "/onsager-ai/tolmap/";
+
+async function logHitTimeout(page, width, selector, keys) {
+  const diagnostic = await page.evaluate(({ selector, keys }) => {
+    const rect = (element) => element?.getBoundingClientRect().toJSON() ?? null;
+    const candidates = [];
+    for (const target of document.querySelectorAll(selector)) {
+      const key = target.getAttribute("data-k");
+      if (keys && !keys.includes(key)) continue;
+      const box = rect(target);
+      const points = [];
+      for (const dy of [0.5, 0.3, 0.7]) {
+        for (const dx of [0.5, 0.3, 0.7]) {
+          const x = box.x + box.width * dx;
+          const y = box.y + box.height * dy;
+          const top = document.elementFromPoint(x, y);
+          points.push({
+            x, y,
+            elementFromPoint: top && {
+              tag: top.localName,
+              id: top.id,
+              class: top.getAttribute("class"),
+            },
+            topKey: top?.closest("[data-k]")?.getAttribute("data-k") ?? null,
+          });
+        }
+      }
+      candidates.push({ key, rect: box, points });
+    }
+    const visual = window.visualViewport;
+    return {
+      selector,
+      keys,
+      viewport: {
+        width: innerWidth, height: innerHeight, scrollX, scrollY,
+        visual: visual && {
+          width: visual.width, height: visual.height,
+          offsetLeft: visual.offsetLeft, offsetTop: visual.offsetTop, scale: visual.scale,
+        },
+      },
+      svgRect: rect(document.querySelector("svg.map-svg")),
+      candidates,
+    };
+  }, { selector, keys });
+  const data = JSON.stringify(diagnostic, null, 2);
+  console.error(`${width}px hit() timeout\n${data}`);
+  await writeFile(`${output}/tolmap-${width}-hit-timeout.json`, data + "\n");
+}
+
+// Use coordinates the SVG actually exposes to browser hit testing. Some
+// footprint and symbol boxes are irregular or overlap a more specific mark.
+async function hit(page, width, selector, keys = null) {
+  const lookup = ({ selector, keys }) => {
+    for (const target of document.querySelectorAll(selector)) {
+      const key = target.getAttribute("data-k");
+      if (keys && !keys.includes(key)) continue;
+      const box = target.getBoundingClientRect();
+      for (const dy of [0.5, 0.3, 0.7]) {
+        for (const dx of [0.5, 0.3, 0.7]) {
+          const x = box.x + box.width * dx;
+          const y = box.y + box.height * dy;
+          if (document.elementFromPoint(x, y)?.closest("[data-k]") === target) {
+            return { key, x, y };
+          }
+        }
+      }
+    }
+    return null;
+  };
+  try {
+    const handle = await page.waitForFunction(lookup, { selector, keys });
+    return handle.jsonValue();
+  } catch (error) {
+    if (error instanceof playwrightErrors.TimeoutError) {
+      await logHitTimeout(page, width, selector, keys).catch(console.error);
+    }
+    throw error;
+  }
+}
+
+try {
+  for (const width of [390, 1280, 728]) {
+    const phone = width === 390;
+    const page = await browser.newPage({
+      viewport: { width, height: phone ? 844 : 820 },
+      isMobile: phone,
+      hasTouch: phone,
+      colorScheme: "light",
+      reducedMotion: "reduce",
+    });
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    page.on("request", (request) => {
+      if (!request.url().startsWith(base + "/") || request.method() !== "GET") {
+        errors.push(`Unexpected request ${request.method()} ${request.url()}`);
+      }
+    });
+
+    try {
+      const open = (route) => page.goto(base + route);
+      const tap = ({ x, y }) => phone ? page.touchscreen.tap(x, y) : page.mouse.click(x, y);
+      const fit = () => page.waitForFunction(() => document.documentElement.scrollWidth <= innerWidth);
+      await open("/");
+      await page.getByRole("link", { name: "onsager-ai/tolmap" }).waitFor();
+      await fit();
+      // The directory includes one third-party fixture. Keep CI screenshots of
+      // the first-party repository page only.
+      await open(path);
+      await page.getByRole("heading", { name: "Landmarks" }).waitFor();
+      await page.locator("svg.map-svg text[data-k^='d:']").first().waitFor();
+      await page.evaluate(() => document.fonts.ready);
+      await fit();
+      assert.equal(await page.locator("svg.map-svg [data-k^='hs:'], svg.map-svg [data-k^='s:']").count(), 0);
+      await page.screenshot({ path: `${output}/tolmap-${width}.png` });
+
+      const mapSvg = page.locator("svg.map-svg");
+      const districtDetails = page.getByRole("article", { name: "District details" });
+      const fileDetails = page.getByRole("article", { name: "File details" });
+      const schemaHeading = fileDetails.getByRole("heading", { name: "src/schema.rs", exact: true });
+      const schemaFootprint = "svg.map-svg path[data-footprint-cell='19']";
+      const solveCard = "svg.map-svg path[data-k='hs:582']";
+      const oldPins = mapSvg.locator("[data-landmark-pin]");
+
+      assert.deepEqual(await page.evaluate(() => [innerWidth, innerHeight]), [width, phone ? 844 : 820]);
+      assert.equal(await oldPins.count(), 0);
+      const district = await hit(page, width, "svg.map-svg text[data-k^='d:']");
+      await tap(district);
+      const districtName = await page.evaluate((key) =>
+        JSON.parse(document.getElementById("curated-data").textContent).map.names[key.slice(2)], district.key);
+      await districtDetails.getByRole("heading", { name: districtName, exact: true }).waitFor();
+
+      // In the pinned bin & partition district, schema.rs neighbors the
+      // parcels.rs symbol solve. Check both paths at the same zoom and use
+      // the district's landmark button to select schema.rs again.
+      await open(path);
+      await page.getByRole("button", { name: "bin & partition", exact: true }).click();
+      await districtDetails.getByRole("button", { name: "Zoom to district" }).click();
+      await mapSvg.scrollIntoViewIfNeeded();
+      const anchor = await hit(page, width, schemaFootprint);
+      await mapSvg.dispatchEvent("wheel", {
+        clientX: anchor.x, clientY: anchor.y, deltaY: -450, ctrlKey: true,
+      });
+      await page.locator("svg.map-svg.previewing").waitFor({ state: "detached" });
+      await tap(await hit(page, width, solveCard));
+      const symbolDetails = page.getByRole("article", { name: "Symbol details" });
+      await symbolDetails.getByRole("heading", { name: "solve", exact: true }).waitFor({ state: "attached" });
+      await symbolDetails.getByText("src/parcels.rs", { exact: false }).waitFor({ state: "attached" });
+      await page.screenshot({ path: `${output}/tolmap-${width}-parcels-solve.png` });
+      await tap(await hit(page, width, schemaFootprint));
+      await schemaHeading.waitFor({ state: "attached" });
+
+      const districtCrumb = page.getByRole("navigation", { name: "Map selection" })
+        .getByRole("button", { name: "District", exact: true });
+      await districtCrumb.click();
+      const landmarks = districtDetails.getByRole("list", { name: "Landmarks" });
+      assert.deepEqual(await landmarks.getByRole("button").allTextContents(), ["src/schema.rs", "src/geometry.rs"]);
+      const schemaLandmark = landmarks.getByRole("button", { name: "src/schema.rs", exact: true });
+      await schemaLandmark.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: `${output}/tolmap-${width}-district-landmarks.png` });
+      if (phone) await schemaLandmark.tap();
+      else await schemaLandmark.click();
+      await schemaHeading.waitFor({ state: "attached" });
+      await page.evaluate(() => window.scrollTo(0, 0));
+
+      const selectedFootprint = mapSvg.locator("[data-selected-footprint='19']");
+      await selectedFootprint.waitFor();
+      assert.equal(await selectedFootprint.getAttribute("d"), await page.locator(schemaFootprint).getAttribute("d"));
+      assert(await selectedFootprint.evaluate((outline) => {
+        const style = getComputedStyle(outline);
+        const box = outline.getBoundingClientRect();
+        const map = outline.ownerSVGElement.getBoundingClientRect();
+        return style.stroke !== "none" && parseFloat(style.strokeWidth) >= 2 &&
+          style.pointerEvents === "none" &&
+          box.width > 0 && box.height > 0 && box.left >= Math.max(0, map.left) &&
+          box.right <= Math.min(innerWidth, map.right) && box.top >= Math.max(0, map.top) &&
+          box.bottom <= Math.min(innerHeight, map.bottom);
+      }), "the selected footprint must have a visible outline inside the viewport");
+      assert.equal(await oldPins.count(), 0);
+      await page.screenshot({ path: `${output}/tolmap-${width}-schema-landmark.png` });
+
+      if (width === 1280) {
+        await districtCrumb.click();
+        await schemaLandmark.focus();
+        await page.keyboard.press("Enter");
+        await schemaHeading.waitFor();
+      }
+
+      assert.deepEqual(errors, []);
+      assert.equal((await open("/unknown/repo/")).status(), 404);
+      assert.equal((await open("/maps/onsager-ai/tolmap.json")).status(), 404);
+      console.log(`${width}px directory, map and district, schema.rs footprint, parcels.rs::solve and landmark button verified`);
+    } catch (error) {
+      console.error(`${width}px browser acceptance failed`, error);
+      process.exitCode = 1;
+      await page.screenshot({ path: `${output}/tolmap-${width}-failure.png` }).catch(console.error);
+    } finally {
+      await page.close();
+    }
+  }
+} finally {
+  await browser.close();
+}
