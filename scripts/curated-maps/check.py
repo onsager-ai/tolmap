@@ -8,6 +8,7 @@ import tempfile
 from unittest.mock import patch
 
 import curate
+from mapper import MARKER, MAX_SOURCE
 
 
 def refuses(action):
@@ -34,17 +35,18 @@ def check_input():
     blobs = {"code.py": b"def run(): pass\n", "setup.py": b"raise SystemExit", "go.mod": b"module unused",
              ".git/hooks/bait.py": b"raise SystemExit"}
     files = curate.source_files(source_tree(blobs))
-    assert len(files) == 3  # count all supported source blobs, even skipped paths
-    refuses(lambda: curate.source_files(source_tree({**blobs, curate.MARKER: b""})))
+    assert len(files) == 4  # count source and metadata blobs before language selection
+    refuses(lambda: curate.source_files(source_tree({**blobs, MARKER: b""})))
     refuses(lambda: curate.source_files({"truncated": True, "tree": []}))
     refuses(lambda: curate.source_files(source_tree({f"{i}.py": b"" for i in range(1001)})))
     tree = source_tree({"large.py": b""})
-    tree["tree"][0]["size"] = curate.MAX_SOURCE + 1
+    tree["tree"][0]["size"] = MAX_SOURCE + 1
     refuses(lambda: curate.source_files(tree))
 
 
 def check_eligibility():
     slug = "test/map"
+    approval = {"id": 7, "languages": ["py"]}
     commit, tree_id = "a" * 40, "b" * 40
     repository = {"id": 7, "private": False, "visibility": "public",
                   "full_name": "Test/Map", "default_branch": "main"}
@@ -53,14 +55,16 @@ def check_eligibility():
                 "committer": {"date": "2026-01-02T01:00:00+02:00"}}
     tree = {"sha": tree_id, **source_tree({"code.py": b"pass\n"})}
     with patch.object(curate, "api", side_effect=[repository, ref, metadata, tree]):
-        assert curate.eligible(slug, 7) == (commit, "2026-01-01", curate.source_files(tree))
+        assert curate.eligible(slug, approval) == curate.Pin(
+            commit, tree_id, "2026-01-01", curate.source_files(tree),
+        )
     for changed in ({"private": True}, {"id": 8}, {"visibility": "internal"}, {"full_name": "test/moved"}):
         with patch.object(curate, "api", return_value={**repository, **changed}) as api:
-            refuses(lambda: curate.eligible(slug, 7))
+            refuses(lambda: curate.eligible(slug, approval))
             api.assert_called_once_with(slug)
-    opted_out = {"sha": tree_id, **source_tree({"code.py": b"pass\n", curate.MARKER: b""})}
+    opted_out = {"sha": tree_id, **source_tree({"code.py": b"pass\n", MARKER: b""})}
     with patch.object(curate, "api", side_effect=[repository, ref, metadata, opted_out]):
-        refuses(lambda: curate.eligible(slug, 7))
+        refuses(lambda: curate.eligible(slug, approval))
 
 
 def check_site(root, assets):
@@ -83,15 +87,18 @@ def check_site(root, assets):
     workspace = root / "workspace"
     cache = curate.snapshot_path(workspace, fixture["slug"])
     cache.parent.mkdir(parents=True)
-    curate.write_json(cache, {**fixture, "repository_id": 1, "languages": ["rs"]})
+    tree = "a" * 40
+    curate.write_json(cache, {**fixture, "repository_id": 1, "languages": ["rs"], "tree": tree})
     allowlist = {fixture["slug"]: {"id": 1, "languages": ["rs"]}}
-    with patch.object(curate, "eligible", return_value=(fixture["commit"], fixture["date"], {})):
+    with patch.object(curate, "eligible", return_value=curate.Pin(fixture["commit"], tree, fixture["date"], {})):
         assert curate.stage(workspace, assets, allowlist) == 0
     site = workspace / "site"
     assert (site / "onsager-ai/tolmap/index.html").exists()
-    next_head = ("b" * 40, fixture["date"], {})
+    next_head = curate.Pin("b" * 40, "c" * 40, fixture["date"], {})
+    metadata = {"sha": fixture["commit"], "tree": {"sha": tree},
+                "committer": {"date": fixture["date"] + "T00:00:00Z"}}
     with (patch.object(curate, "eligible", return_value=next_head),
-          patch.object(curate, "api", return_value={"sha": fixture["commit"]}) as api):
+          patch.object(curate, "api", return_value=metadata) as api):
         assert curate.stage(workspace, assets, allowlist) == 0
         api.assert_called_once_with(f"{fixture['slug']}/git/commits/{fixture['commit']}")
     assert curate.read_json(cache)["commit"] == fixture["commit"]
@@ -171,7 +178,7 @@ def check_interrupted_revocation(root, assets):
     approval = {"id": 7, "languages": ["py"]}
     allowlist = {slug: approval, renamed: approval}
     snapshot = {"slug": slug, "repository_id": 7, "languages": ["py"], "commit": "a" * 40,
-                "date": "2026-01-01", "map": {"F": ["code.py"]}, "symbols": {}}
+                "tree": "b" * 40, "date": "2026-01-01", "map": {"F": ["code.py"]}, "symbols": {}}
     for boundary in ("before-detach", "before-record", "before-unlink", "during-cleanup", "after-cleanup"):
         for recover_with_stage in (False, True):
             workspace = root / f"{boundary}-{recover_with_stage}"
@@ -211,7 +218,8 @@ def check_interrupted_revocation(root, assets):
                 if boundary == "before-detach":
                     assert (site / slug / "index.html").exists() and not exclusions.exists()
                     if recover_with_stage:
-                        with patch.object(curate, "eligible", return_value=(snapshot["commit"], None, {})):
+                        pin = curate.Pin(snapshot["commit"], snapshot["tree"], snapshot["date"], {})
+                        with patch.object(curate, "eligible", return_value=pin):
                             assert curate.stage(workspace, assets, allowlist) == 0
                         assert (site / slug / "index.html").exists()
                         continue
