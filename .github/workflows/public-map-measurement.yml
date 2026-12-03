@@ -21,13 +21,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Identify the baseline and final product sources
+      - name: Check out public sources anonymously and identify the measured revisions
+        env:
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_TERMINAL_PROMPT: "0"
         run: |
           baseline=8dc2ae94666922f503e61f11d28c0b78a2a5855a
-          git fetch --no-tags --depth=1 origin "$baseline"
+          git init --quiet --template=
+          git -c http.followRedirects=false fetch --no-tags --depth=1 \
+            https://github.com/onsager-ai/tolmap.git "$GITHUB_SHA" "$baseline"
+          git checkout --detach "$GITHUB_SHA"
           printf 'Baseline mapper and viewer sources %s\n' "$baseline"
           printf 'Final source and CI checkout %s\n' "$(git rev-parse HEAD)"
           git diff --exit-code "$baseline" HEAD -- \
@@ -35,10 +39,12 @@ jobs:
             ':(exclude)web/curated/check-browser.mjs'
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: actions/setup-node@v4
         with:
           node-version: "24.21.0"
-      - name: Check and build the Tolmap mapper
+      - name: Run the core Rust gates and build the Tolmap mapper
         run: |
           export LEIDEN_PREFIX="$RUNNER_TEMP/leiden"
           cargo fmt --all -- --check
@@ -46,9 +52,18 @@ jobs:
             tail -60 "$RUNNER_TEMP/leiden-build.log"
             exit 1
           }
-          cargo test --locked --release --lib spool
-          cargo test --locked --release --bin tolmap curated
+          cargo clippy --locked --release --all-targets
+          cargo test --locked --release
           cargo build --locked --release --bin tolmap
+          cargo run --release --bin generate-types -- --check
+          # Match the offline parity gate in ci.yml. Keep all generated maps
+          # on this disposable runner, including the parity outputs.
+          mkdir -p "$RUNNER_TEMP/offline-parity"
+          for name in flask httpx; do
+            ./target/release/tolmap build --graph "data/ci/${name}.graph.json" \
+              --name "$name" --out "$RUNNER_TEMP/offline-parity" --refs hand --resolution 1.1
+            ./target/release/tolmap parity "data/${name}.json" "$RUNNER_TEMP/offline-parity/${name}.json"
+          done
       - name: Install the reviewed Bubblewrap launcher configuration
         run: |
           sudo apt-get install -y apparmor bubblewrap
