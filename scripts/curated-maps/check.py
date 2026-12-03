@@ -71,6 +71,11 @@ def check_site(root, assets):
     assert "noindex, nofollow" in (preview / "_headers").read_text()
     assert (preview / "404.html").exists()
     assert not (preview / "api").exists() and not (preview / "maps").exists()
+    specimen = {"slug": "test/map", "commit": "a" * 40, "date": "2026-01-01",
+                "map": {"F": ["</script><script>active</script>"]}, "symbols": {}}
+    curate.write_site(root / "escape", assets, [specimen])
+    escaped = (root / "escape/test/map/index.html").read_text()
+    assert "</script><script>active</script>" not in escaped and r"\u003c/script>" in escaped
 
     workspace = root / "workspace"
     cache = curate.snapshot_path(workspace, fixture["slug"])
@@ -81,6 +86,12 @@ def check_site(root, assets):
         assert curate.stage(workspace, assets, allowlist, {}) == 0
     site = workspace / "site"
     assert (site / "onsager-ai/tolmap/index.html").exists()
+    next_head = ("b" * 40, fixture["date"], {})
+    with (patch.object(curate, "eligible", return_value=next_head),
+          patch.object(curate, "api", return_value={"sha": fixture["commit"]})):
+        refuses(lambda: curate.refresh(workspace, fixture["slug"], allowlist[fixture["slug"]], None, None))
+    assert curate.read_json(cache)["commit"] == fixture["commit"]
+    assert (site / "onsager-ai/tolmap/index.html").exists()
     with patch.object(curate, "eligible", side_effect=curate.Refused("visibility unknown")):
         assert curate.stage(workspace, assets, allowlist, {}) == 2
     assert not cache.exists() and not (site / "onsager-ai/tolmap").exists()
@@ -88,6 +99,11 @@ def check_site(root, assets):
     curate.write_json(cache, fixture)
     assert curate.stage(workspace, assets, allowlist, {fixture["slug"]: 1}) == 2
     assert not cache.exists() and not (site / "onsager-ai/tolmap").exists()
+    refuses(lambda: curate.slug_path("repo/../private"))
+    for index in range(curate.MAX_JOBS_PER_DAY - 1):
+        curate.reserve_job(workspace, f"candidate/repo-{index}")
+    refuses(lambda: curate.reserve_job(workspace, "candidate/repo-0"))
+    refuses(lambda: curate.reserve_job(workspace, "candidate/beyond-budget"))
 
 
 def check_mapping(root, binary, libraries):

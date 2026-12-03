@@ -564,8 +564,7 @@ def main():
             if not approval:
                 remove_snapshot(workspace, slug)
                 raise Refused(f"{slug} has no current production approval")
-            refresh(workspace, slug, approval, args.mapper.resolve(strict=True),
-                    args.libraries.resolve(strict=True))
+            refresh(workspace, slug, approval, args.mapper.resolve(), args.libraries.resolve())
     return 0
 
 
