@@ -123,7 +123,7 @@ try {
       await page.getByRole("article", { name: "File details" })
         .getByRole("heading", { name: file, exact: true }).waitFor();
       console.log(JSON.stringify({
-        slug, width, named_district: districtName, named_file: file, route: "Map district, district landmark list", actions: 2, [phone ? "taps" : "clicks"]: 2,
+        slug, width, route: "Map district, district landmark list", actions: 2, [phone ? "taps" : "clicks"]: 2,
         landmark_to_details_ms: Math.round(performance.now() - namedStart),
         interaction_ms: Math.round(performance.now() - interactionStart),
       }));
@@ -144,7 +144,7 @@ try {
       await page.getByRole("article", { name: "File details" })
         .getByRole("heading", { name: namedFile, exact: true }).waitFor();
       console.log(JSON.stringify({
-        slug, width, named_file: namedFile, route: "Find a file, exact result", landmark: false,
+        slug, width, route: "Find a file, exact result", landmark: false,
         actions: 3, [phone ? "taps" : "clicks"]: 2, text_entries: 1,
         result_ms: Math.round(matchReady - searchStart),
         action_to_details_ms: Math.round(performance.now() - matchReady),
@@ -153,7 +153,7 @@ try {
       assert.deepEqual(errors, []);
     } catch (error) {
       console.log(JSON.stringify({
-        slug, width, browser_failure_phase: phase, named_file: namedFile, error_type: error.name, page_errors: errors,
+        slug, width, browser_failure_phase: phase, error_type: error.name, page_error_count: errors.length,
       }));
       process.exitCode = 1;
     } finally {

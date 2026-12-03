@@ -2,7 +2,7 @@ name: Public map measurement
 
 on:
   push:
-    branches: [t3/curated-atomic-refresh-retry]
+    branches: [t3/orca-scratch-measurement]
     paths:
       - .github/workflows/public-map-measurement.yml
       - .github/measurement/**
@@ -92,7 +92,7 @@ jobs:
         env:
           MEASUREMENT_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: exec /usr/bin/python3 -I -B .github/measurement/measure.py --eligibility "$RUNNER_TEMP"
-      - name: Measure Magpie, then T3 Code, then Orca if both pass
+      - name: Diagnose Orca at 32 MiB and retry only on verified scratch exhaustion
         run: bash .github/measurement/run.sh
       - name: Verify atomic publication and both viewer generations on loopback
         if: ${{ !cancelled() && steps.browser-build.outcome == 'success' }}

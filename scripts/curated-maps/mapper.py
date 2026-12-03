@@ -131,7 +131,8 @@ def mapping_limits():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
-def map_offline(binary, libraries, source, languages, *, launch=subprocess.Popen):
+def map_offline(binary, libraries, source, languages, *, launch=subprocess.Popen,
+                scratch_bytes=MAX_SCRATCH):
     """Run the trusted mapper and return its bounded artifact stream."""
     require(sys.platform == "linux" and os.geteuid() != 0, "a non-root Linux sandbox is required")
     require(binary.is_file() and libraries.is_dir(), "trusted mapper and library directory required")
@@ -143,7 +144,7 @@ def map_offline(binary, libraries, source, languages, *, launch=subprocess.Popen
         "--ro-bind", "/usr/lib", "/usr/lib", "--ro-bind", "/lib", "/lib",
         "--ro-bind", "/lib64", "/lib64", "--ro-bind", str(libraries), "/runtime",
         "--ro-bind", str(binary), "/mapper", "--ro-bind", str(source), "/source",
-        "--size", str(MAX_SCRATCH), "--tmpfs", "/tmp", "--dir", "/tmp/out",
+        "--size", str(scratch_bytes), "--tmpfs", "/tmp", "--dir", "/tmp/out",
         "--remount-ro", "/",
         "--chdir", "/source",
         "/mapper", "build-curated", "/source", "--out", "/tmp/out",

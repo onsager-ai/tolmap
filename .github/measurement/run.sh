@@ -26,7 +26,7 @@ measure() {
   rm -rf -- "$work/objects.git" "$work/source" "$work/objects" "$work/mapper.stderr" || return 1
   if [[ $result == 0 ]]; then
     echo 'loopback browser at 390 and 1280 px' >"$work/phase"
-    /usr/bin/python3 -m http.server 8876 --bind 127.0.0.1 --directory "$work/site" >"$work/http.log" 2>&1 &
+    /usr/bin/python3 -m http.server 8876 --bind 127.0.0.1 --directory "$work/site" >/dev/null 2>&1 &
     server=$!
     for attempt in {1..20}; do
       if curl --disable -fsS -o /dev/null http://127.0.0.1:8876/ 2>/dev/null; then break; fi
@@ -56,16 +56,9 @@ if [[ ${1:-} == --bounded ]]; then
   root=$2 cg=$3 runner=$4 node=$5
   export PLAYWRIGHT_BROWSERS_PATH="$runner/measurement-chromium"
   [[ $(cut -d: -f3 /proc/self/cgroup) == "/${cg##*/}/driver" ]]
-  magpie=0 t3code=0 orca=skipped
-  measure magpie || magpie=$?
-  measure t3code || t3code=$?
-  if [[ $magpie == 0 && $t3code == 0 ]]; then
-    orca=0
-    measure orca || orca=$?
-  fi
-  printf 'Measurement exit codes: magpie=%s t3code=%s orca=%s\n' "$magpie" "$t3code" "$orca"
-  [[ $magpie == 0 && $t3code == 0 && $orca == 0 ]]
-  exit
+  result=0
+  measure orca || result=$?
+  exit "$result"
 fi
 
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
@@ -83,7 +76,7 @@ cleanup() {
   if [[ -d $cg ]]; then
     sudo tee "$cg/cgroup.kill" <<<1 >/dev/null
     for attempt in {1..10}; do
-      for group in driver magpie t3code orca; do
+      for group in driver orca; do
         if [[ -d $cg/$group ]]; then sudo rmdir "$cg/$group" 2>/dev/null || true; fi
       done
       if sudo rmdir "$cg" 2>/dev/null; then break; fi
@@ -107,7 +100,7 @@ sudo tee "$cg/memory.max" <<<2147483648 >/dev/null
 sudo tee "$cg/memory.swap.max" <<<0 >/dev/null
 sudo tee "$cg/memory.oom.group" <<<1 >/dev/null
 sudo tee "$cg/cgroup.subtree_control" <<<'+cpu +memory' >/dev/null
-sudo mkdir "$cg/driver" "$cg/magpie" "$cg/t3code" "$cg/orca"
+sudo mkdir "$cg/driver" "$cg/orca"
 load 'measurement before'
 start=$SECONDS
 result=0
@@ -122,13 +115,13 @@ cat "$cg/cpu.stat"
 printf 'aggregate charged memory peak bytes='; cat "$cg/memory.peak"
 cat "$cg/memory.events"
 load 'measurement after'
-for name in magpie t3code orca; do
+for name in orca; do
   if [[ ! -d "$root/$name" ]]; then continue; fi
   printf '%s archive-to-preview cgroup\n' "$name"
   sed -n '1,3p' "$cg/$name/cpu.stat"
   printf 'charged memory peak bytes='; cat "$cg/$name/memory.peak"
   cat "$cg/$name/memory.events"
-  for file in total.time mapper.time browser.time phase; do
+  for file in total.time mapper.time mapper-retry.time browser.time phase; do
     if [[ -s "$root/$name/$file" ]]; then
       printf '%s %s: ' "$name" "$file"
       cat "$root/$name/$file"

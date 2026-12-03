@@ -166,6 +166,43 @@ impl CollectTimings {
 // Leave room below the offline mapper's 20 MiB per-file limit.
 const SPOOL_SEGMENT_BYTES: u64 = 19 * 1024 * 1024;
 
+#[cfg(target_os = "linux")]
+fn report_spool_failure(error: &std::io::Error, write: Option<(&mut File, u64, usize)>) {
+    let Some(errno) = error.raw_os_error() else {
+        return;
+    };
+    let (operation, offset, file_size, requested, stats) = match write {
+        Some((file, start, count)) => {
+            // write_all can append part of the request before returning ENOSPC.
+            // The descriptor is still open and exclusively owned by the spool.
+            let (Ok(offset), Ok(metadata)) = (file.stream_position(), file.metadata()) else {
+                return;
+            };
+            let (Some(written), Ok(stats)) =
+                (offset.checked_sub(start), rustix::fs::fstatvfs(&*file))
+            else {
+                return;
+            };
+            let Some(requested) = (count as u64).checked_sub(written) else {
+                return;
+            };
+            ("write", offset, metadata.len(), requested, stats)
+        }
+        None => {
+            let Ok(stats) = rustix::fs::statvfs(std::env::temp_dir()) else {
+                return;
+            };
+            ("create", 0, 0, 0, stats)
+        }
+    };
+    let capacity = stats.f_blocks * stats.f_frsize;
+    let available = stats.f_bavail * stats.f_frsize;
+    eprintln!(
+        "TOLMAP_SPOOL_FAILURE operation={operation} errno={errno} requested={requested} offset={offset} file_size={file_size} capacity={capacity} available={available} inodes_available={}",
+        stats.f_favail,
+    );
+}
+
 /// An indexed byte stream of anonymous temporary files. Only one source's
 /// record is encoded or decoded at a time. Closing the files reclaims them
 /// on success and error.
@@ -244,16 +281,29 @@ impl SymbolSpool {
         while !remaining.is_empty() {
             let offset = self.len % self.segment_bytes;
             if offset == 0 {
+                let file = tempfile::tempfile();
+                #[cfg(target_os = "linux")]
+                let file = file.inspect_err(|error| {
+                    if self.compressed {
+                        report_spool_failure(error, None);
+                    }
+                });
                 self.segments
-                    .push(tempfile::tempfile().context("create symbol spool segment")?);
+                    .push(file.context("create symbol spool segment")?);
             }
             let count = remaining.len().min((self.segment_bytes - offset) as usize);
             let segment = self.segments.len() - 1;
-            self.segments[segment]
-                .write_all(&remaining[..count])
-                .with_context(|| {
-                    format!("write symbol spool segment {segment} at {offset} ({count} bytes)")
-                })?;
+            let file = &mut self.segments[segment];
+            let result = file.write_all(&remaining[..count]);
+            #[cfg(target_os = "linux")]
+            let result = result.inspect_err(|error| {
+                if self.compressed {
+                    report_spool_failure(error, Some((file, offset, count)));
+                }
+            });
+            result.with_context(|| {
+                format!("write symbol spool segment {segment} at {offset} ({count} bytes)")
+            })?;
             remaining = &remaining[count..];
             self.len += count as u64;
         }

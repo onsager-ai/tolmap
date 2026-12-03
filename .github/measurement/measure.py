@@ -1,6 +1,7 @@
 """Measure the reviewed mapper without modifying its production inputs or output rules."""
 
 from collections import Counter
+import errno
 from functools import partial
 import hashlib
 import gzip
@@ -94,19 +95,18 @@ def preflight(runner):
     token = os.environ.pop("MEASUREMENT_API_TOKEN", "")
     mapper.require(bool(token), "measurement eligibility token is missing")
     api = partial(curate.api, token=token)
-    pins = {}
-    for name, (slug, repo_id, commit, _, _) in CASES.items():
-        tree, date = check_eligibility(slug, repo_id, commit, api)
-        pins[name] = {"commit": commit, "tree": tree, "date": date}
-        report(eligible=slug, commit=commit, tree=tree, date=date)
-    curate.write_json(runner / "measurement-pins.json", pins)
+    slug, repo_id, commit, _, _ = CASES["orca"]
+    tree, date = check_eligibility(slug, repo_id, commit, api)
+    report(eligible=slug, commit=commit, tree=tree, date=date)
+    curate.write_json(runner / "measurement-pins.json",
+                      {"orca": {"commit": commit, "tree": tree, "date": date}})
     return 0
 
 
 def tree_rows(repo, tree):
     # Git walks each subtree of the verified local object tree. Stream records
     # so neither a GitHub recursive response nor a large listing is buffered.
-    with subprocess.Popen(git(repo, "ls-tree", "-rlz", tree), env=GIT_ENV,
+    with subprocess.Popen(git(repo, "ls-tree", "-rlz", tree), env=GIT_ENV, stderr=subprocess.DEVNULL,
                           stdout=subprocess.PIPE) as proc:
         pending = b""
         while chunk := proc.stdout.read1(64 * 1024):
@@ -165,21 +165,15 @@ def report_exclusions(files, wanted):
     staged = source.intersection(wanted)
     excluded = source - staged
     joint = {"source": Counter(), "resolver_metadata": Counter()}
-    subtrees = Counter()
-    samples = {}
     path_markers = Counter()
-    marker_samples = {}
     for path in sorted(set(files) - wanted.keys()):
         parts = path.split("/")
         rules = "+".join(mapper.source_path_exclusions(path))
         mapper.require(bool(rules), "excluded path has no staging predicate")
-        prefix = parts[0] if len(parts) > 1 else "<root>"
+        in_repo_copy = len(parts) > 1 and parts[0] == ".repos"
         kind = "source" if path in source else "resolver_metadata"
-        joint[kind][prefix, rules] += 1
+        joint[kind][in_repo_copy, rules] += 1
         if kind == "source":
-            key = ("/".join(parts[:min(4, len(parts) - 1)]) or "<root>", rules)
-            subtrees[key] += 1
-            samples.setdefault(key, path)
             directories = set(parts[:-1])
             for marker, present in (
                 ("vendor_directory", bool(directories & {"node_modules", "third_party", "vendor"})),
@@ -189,25 +183,20 @@ def report_exclusions(files, wanted):
                 ("package_src", len(parts) >= 4 and parts[0] == "packages" and parts[2] == "src"),
             ):
                 if present:
-                    key = (prefix, rules, marker)
-                    path_markers[key] += 1
-                    marker_samples.setdefault(key, path)
+                    path_markers[in_repo_copy, rules, marker] += 1
 
     for kind, counts in joint.items():
         report(staging_exclusions=kind,
-               joint=[[prefix, rules, count] for (prefix, rules), count in sorted(counts.items())],
+               joint=[[in_repo_copy, rules, count]
+                      for (in_repo_copy, rules), count in sorted(counts.items())],
                total=sum(counts.values()))
-    report(excluded_source_path_evidence=[
-        [prefix, rules, count, samples[prefix, rules]]
-        for (prefix, rules), count in subtrees.most_common(50)
-    ], source_subtree_groups=len(subtrees))
     report(excluded_source_path_markers=[
-        [prefix, rules, marker, count, marker_samples[prefix, rules, marker]]
-        for (prefix, rules, marker), count in sorted(path_markers.items())
+        [in_repo_copy, rules, marker, count]
+        for (in_repo_copy, rules, marker), count in sorted(path_markers.items())
     ])
     report(source_candidates=len(source), staged_source=len(staged),
            excluded_source=len(excluded))
-    copies = sum(count for (prefix, _), count in joint["source"].items() if prefix == ".repos")
+    copies = sum(count for (in_repo_copy, _), count in joint["source"].items() if in_repo_copy)
     mapper.require(sum(joint["source"].values()) == len(excluded), "staging exclusions do not reconcile")
     return len(source), len(staged), len(excluded), copies
 
@@ -217,7 +206,8 @@ def stage(repo, source, wanted):
     batch = source.parent / "objects"
     batch.write_text("".join(wanted[path][0] + "\n" for path in sorted(wanted)))
     with batch.open("rb") as inp, subprocess.Popen(
-        git(repo, "cat-file", "--batch"), stdin=inp, stdout=subprocess.PIPE, env=GIT_ENV,
+        git(repo, "cat-file", "--batch"), stdin=inp, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, env=GIT_ENV,
     ) as proc:
         try:
             mapper.stage_blobs(proc.stdout, source, wanted)
@@ -226,49 +216,95 @@ def stage(repo, source, wanted):
         mapper.require(proc.wait() == 0, "Git blob stream failed")
 
 
-def measure_mapper(work, binary, libraries, source, languages):
+def mapper_diagnostics(error_path):
+    phases, reports, failures = [], [], []
+    with error_path.open("rb") as log:
+        log.seek(max(0, error_path.stat().st_size - 32 * 1024))
+        for line in log.read(32 * 1024).splitlines():
+            if re.fullmatch(
+                rb"TOLMAP_PHASE language=(go|py|rs|ts) step=(enumerate|parse|resolve) "
+                rb"status=(started|storage_full|file_too_large|out_of_memory|invalid_data|"
+                rb"permission_denied|not_found|io_error|mapper_error)", line
+            ):
+                marker = line.removeprefix(b"TOLMAP_PHASE ").decode("ascii")
+                phases.append(marker)
+                report(mapper_phase=marker)
+            if re.fullmatch(
+                rb"TOLMAP_COVERAGE language=(go|py|rs|ts) enumerated=[0-9]{1,10} "
+                rb"parsed=[0-9]{1,10} resolved=[0-9]{1,10}|"
+                rb"TOLMAP_CURATED phase=extracted scratch_used=[0-9]{1,12} "
+                rb"spool_bytes=[0-9]{1,12} segments=[0-9]{1,10} graph_files=[0-9]{1,10}|"
+                rb"TOLMAP_CURATED phase=layout scratch_used=[0-9]{1,12} mapped_files=[0-9]{1,10}",
+                line,
+            ):
+                fields = dict(item.decode().split("=", 1) for item in line.split()[1:])
+                reports.append(fields)
+                report(mapper_diagnostic=fields)
+            if re.fullmatch(
+                rb"TOLMAP_SPOOL_FAILURE operation=(write|create) errno=[0-9]{1,5} "
+                rb"requested=[0-9]{1,12} offset=[0-9]{1,12} file_size=[0-9]{1,12} "
+                rb"capacity=[0-9]{1,12} available=[0-9]{1,12} inodes_available=[0-9]{1,20}",
+                line,
+            ):
+                fields = dict(item.decode().split("=", 1) for item in line.split()[1:])
+                fields = {key: value if key == "operation" else int(value)
+                          for key, value in fields.items()}
+                failures.append(fields)
+                report(spool_failure=fields)
+    return phases, reports, failures
+
+
+def aggregate_scratch_exhausted(status, phases, failures):
+    if (status != 1 or phases[-2:] != ["language=ts step=parse status=started",
+                                       "language=ts step=parse status=storage_full"]
+            or len(failures) != 1):
+        return False
+    row = failures[0]
+    return (row["operation"] == "write" and row["errno"] == errno.ENOSPC
+            and row["capacity"] == mapper.MAX_SCRATCH == 32 * mapper.MIB
+            and row["available"] == 0 and row["inodes_available"] > 0
+            and row["offset"] == row["file_size"] and row["requested"] > 0
+            and row["offset"] + row["requested"] < mapper.MAX_PAGE)
+
+
+def measure_mapper(work, binary, libraries, source, languages, *, orca):
     def limits():
-        # This experiment retains its existing one-CPU, 2 GiB runner envelope.
-        # Production retains the mapper's per-process CPU and AS limits.
+        # Keep the reviewed measurement launcher limits and cgroup envelope.
+        # Production uses mapper.mapping_limits through the default launcher.
         resource.setrlimit(resource.RLIMIT_FSIZE, (mapper.MAX_PAGE, mapper.MAX_PAGE))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
     error_path = work / "mapper.stderr"
-    with error_path.open("wb") as stderr:
-        def timed(command, **kwargs):
-            kwargs["preexec_fn"] = limits
-            return subprocess.Popen(
-                ["/usr/bin/time", "-o", str(work / "mapper.time"), "-f",
-                 "launcher wall_s=%e user_s=%U sys_s=%S largest_rss_KiB=%M exit=%x", *command],
-                stderr=stderr, **kwargs,
-            )
+    def attempt(scratch_bytes, time_file):
+        report(mapper_scratch_bytes=scratch_bytes)
+        with error_path.open("wb") as stderr:
+            def timed(command, **kwargs):
+                kwargs["preexec_fn"] = limits
+                return subprocess.Popen(
+                    ["/usr/bin/time", "-o", str(work / time_file), "-f",
+                     "launcher wall_s=%e user_s=%U sys_s=%S largest_rss_KiB=%M exit=%x", *command],
+                    stderr=stderr, **kwargs,
+                )
 
+            return mapper.map_offline(binary, libraries, source, languages, launch=timed,
+                                      scratch_bytes=scratch_bytes)
+
+    try:
+        bundle = attempt(mapper.MAX_SCRATCH, "mapper.time")
+    except subprocess.CalledProcessError as error:
+        phases, _, failures = mapper_diagnostics(error_path)
+        if not orca or not aggregate_scratch_exhausted(error.returncode, phases, failures):
+            raise
+        phase(work, "retry Orca after aggregate tmpfs exhaustion")
         try:
-            bundle = mapper.map_offline(binary, libraries, source, languages, launch=timed)
+            bundle = attempt(64 * mapper.MIB, "mapper-retry.time")
         finally:
-            reports = []
-            with error_path.open("rb") as log:
-                log.seek(max(0, error_path.stat().st_size - 32 * 1024))
-                for line in log.read(32 * 1024).splitlines():
-                    if re.fullmatch(
-                        rb"TOLMAP_PHASE language=(go|py|rs|ts) step=(enumerate|parse|resolve) "
-                        rb"status=(started|storage_full|file_too_large|out_of_memory|invalid_data|"
-                        rb"permission_denied|not_found|io_error|mapper_error)", line
-                    ):
-                        report(mapper_phase=line.removeprefix(b"TOLMAP_PHASE ").decode("ascii"))
-                    if re.fullmatch(
-                        rb"TOLMAP_COVERAGE language=(go|py|rs|ts) enumerated=[0-9]{1,10} "
-                        rb"parsed=[0-9]{1,10} resolved=[0-9]{1,10}|"
-                        rb"TOLMAP_CURATED phase=extracted scratch_used=[0-9]{1,12} "
-                        rb"spool_bytes=[0-9]{1,12} segments=[0-9]{1,10} graph_files=[0-9]{1,10}|"
-                        rb"TOLMAP_CURATED phase=layout scratch_used=[0-9]{1,12} mapped_files=[0-9]{1,10}",
-                        line,
-                    ):
-                        fields = dict(item.decode().split("=", 1) for item in line.split()[1:])
-                        reports.append(fields)
-                        report(mapper_diagnostic=fields)
-            if not reports:
-                report(mapper_diagnostic="no counted phases")
+            _, reports, _ = mapper_diagnostics(error_path)
+    except Exception:
+        mapper_diagnostics(error_path)
+        raise
+    else:
+        _, reports, _ = mapper_diagnostics(error_path)
     return bundle, reports
 
 
@@ -396,11 +432,14 @@ def main():
     phase(work, "anonymous pinned Git acquisition")
     repo = work / "objects.git"
     repo.mkdir(mode=0o700)
-    subprocess.run(git(repo, "init", "--bare", "--template="), env=GIT_ENV, check=True)
+    subprocess.run(git(repo, "init", "--bare", "--template="), env=GIT_ENV, check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     subprocess.run(git(repo, "fetch", "--depth=1", "--no-tags", "--no-recurse-submodules",
                        "--no-auto-maintenance", "--no-write-fetch-head",
-                       f"https://github.com/{slug}.git", commit), env=GIT_ENV, check=True)
-    verified = subprocess.check_output(git(repo, "rev-parse", f"{commit}^{{tree}}"), env=GIT_ENV)
+                       f"https://github.com/{slug}.git", commit), env=GIT_ENV, check=True,
+                   stderr=subprocess.DEVNULL)
+    verified = subprocess.check_output(git(repo, "rev-parse", f"{commit}^{{tree}}"), env=GIT_ENV,
+                                       stderr=subprocess.DEVNULL)
     mapper.require(verified.decode().strip() == tree, "downloaded tree does not match pinned commit")
 
     phase(work, "complete subtree inventory and source validation")
@@ -423,7 +462,7 @@ def main():
     phase(work, "reviewed offline mapper")
     binary = ROOT / "target/release/tolmap"
     libraries = runner / "leiden/lib"
-    bundle, diagnostics = measure_mapper(work, binary, libraries, source, languages)
+    bundle, diagnostics = measure_mapper(work, binary, libraries, source, languages, orca=name == "orca")
     phase(work, "map export validation")
     doc = json.loads(b"".join(bundle[0]))
     mapped = doc["F"]
