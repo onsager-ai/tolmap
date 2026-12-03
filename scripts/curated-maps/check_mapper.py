@@ -1,0 +1,123 @@
+"""Exercise the source caps and compare two sandboxed mapper builds."""
+
+import argparse
+import hashlib
+import io
+from pathlib import Path
+import tempfile
+
+import mapper
+
+
+def refuses(action):
+    try:
+        action()
+    except mapper.Refused:
+        return
+    raise AssertionError("expected refusal")
+
+
+def source_tree(blobs):
+    return {
+        "truncated": False,
+        "tree": [
+            {
+                "path": path, "mode": "100644", "type": "blob", "size": len(data),
+                "sha": hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest(),
+            } for path, data in blobs.items()
+        ],
+    }
+
+
+def blob_stream(wanted, blobs):
+    return io.BytesIO(b"".join(
+        f"{blob} blob {size}\n".encode() + blobs[path] + b"\n"
+        for path, (blob, size, _) in sorted(wanted.items())
+    ))
+
+
+def check_input(root):
+    blobs = {"code.py": b"def run(): pass\n", "setup.py": b"raise SystemExit", "go.mod": b"module unused",
+             ".git/hooks/bait.py": b"raise SystemExit"}
+    tree = source_tree(blobs)
+    tree["tree"].extend([
+        {"path": "linked.py", "type": "blob", "mode": "120000"},
+        {"path": "nested", "type": "commit", "mode": "160000"},
+    ])
+    files = mapper.source_files(tree)
+    assert len(files) == 4  # count all supported source and metadata blobs, even skipped paths
+    source = root / "source"
+    source.mkdir()
+    wanted = mapper.approved_sources(files, ["py"])
+    mapper.stage_blobs(blob_stream(wanted, blobs), source, wanted)
+    assert list(source.iterdir()) == [source / "code.py"]
+    refuses(lambda: mapper.stage_blobs(blob_stream(wanted, {"code.py": b"def bad(): pass\n"}), source, wanted))
+    refuses(lambda: mapper.stage_blobs(io.BytesIO(), source, wanted))
+    pointer = {"code.py": b"version https://git-lfs.github.com/spec/v1\n"}
+    wanted_pointer = mapper.source_files(source_tree(pointer))
+    refuses(lambda: mapper.stage_blobs(blob_stream(wanted_pointer, pointer), source, wanted_pointer))
+    refuses(lambda: mapper.approved_sources(mapper.source_files(source_tree({"a/../escape.py": b""})), ["py"]))
+    refuses(lambda: mapper.source_files(source_tree({**blobs, mapper.MARKER: b""})))
+    refuses(lambda: mapper.source_files({"truncated": True, "tree": []}))
+    refuses(lambda: mapper.source_files(source_tree({f"{i}.py": b"" for i in range(1001)})))
+    tree = source_tree({"large.py": b""})
+    tree["tree"][0]["size"] = mapper.MAX_SOURCE + 1
+    refuses(lambda: mapper.source_files(tree))
+    tree = source_tree({"main.go": b"package main\n", "go.mod": b"module example.com/local\n"})
+    tree["tree"][1]["size"] = mapper.MAX_SOURCE
+    refuses(lambda: mapper.source_files(tree))
+    refuses(lambda: mapper.source_files(source_tree({
+        "main.ts": b"", **{f"pkg{i}/tsconfig.json": b"{}" for i in range(mapper.MAX_FILES)},
+    })))
+
+
+def check_mapping(root, binary, libraries):
+    source = root / "synthetic"
+    source.mkdir()
+    blobs = {
+        "services/core/go.mod": b"module example.com/curated\n",
+        "services/core/cmd/main.go": (
+            b'package main\nimport "example.com/curated/lib"\nfunc main() { lib.Measure() }\n'
+        ),
+        "services/core/lib/measure.go": b"package lib\nfunc Measure() int { return 1 }\n",
+        "frontend/tsconfig.app.json": b'{"compilerOptions":{"paths":{"@local/*":["src/*"]}}}',
+        "frontend/src/main.ts": (
+            b'import { target } from "@local/target";\nexport const result = target + 1;\n'
+        ),
+        "frontend/src/target.ts": b"export const target = 1;\n",
+        "frontend/package.json": b"{}",
+    }
+    for index in range(12):
+        next_file = (index + 1) % 12
+        blobs[f"unit{index}.py"] = (
+            f"from unit{next_file} import measure{next_file}\n\n"
+            f"def measure{index}(value):\n"
+            f"    return value if value > {index} else measure{next_file}(value + 1)\n"
+        ).encode()
+    languages = ["py", "go", "ts"]
+    wanted = mapper.approved_sources(mapper.source_files(source_tree(blobs)), languages)
+    assert set(wanted) == blobs.keys() - {"frontend/package.json"}
+    altered = {**blobs, "services/core/go.mod": b"module example.com/altered\n"}
+    refuses(lambda: mapper.stage_blobs(blob_stream(wanted, altered), source, wanted))
+    mapper.stage_blobs(blob_stream(wanted, blobs), source, wanted)
+    first, second = (mapper.map_offline(binary, libraries, source, languages) for _ in range(2))
+    assert first == second
+    snapshot = mapper.snapshot_from_build(first)
+    files = snapshot["map"]["F"]
+    assert len(files) == 16 and snapshot["symbols"]
+    imports = {(files[a], files[b]) for a, b in snapshot["map"]["E"]}
+    assert ("services/core/cmd/main.go", "services/core/lib/measure.go") in imports
+    assert ("frontend/src/main.ts", "frontend/src/target.ts") in imports
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mapper", required=True, type=Path)
+    parser.add_argument("--libraries", required=True, type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        check_input(root)
+        print("Source limits and blob verification passed", flush=True)
+        check_mapping(root, args.mapper.resolve(strict=True), args.libraries.resolve(strict=True))
+    print("Two sandboxed builds produced byte-identical artifacts with Go and TS local imports")
