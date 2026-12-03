@@ -18,7 +18,9 @@ MAX_FILES = 1000
 MAX_SOURCE = 25 * MIB
 MAX_PAGE = 20 * MIB
 MAX_SCRATCH = 32 * MIB
+MAX_EXPORT = 32 * MIB
 PART_BYTES = MIB
+MAX_COMPONENT_PARTS = 32  # Each visitor request series keeps the existing bound.
 BUNDLE_VERSION = 3
 EDGE_KINDS = [
     "unknown", "call", "extends", "implements", "overrides", "annotation",
@@ -132,7 +134,8 @@ def mapping_limits():
 
 
 def map_offline(binary, libraries, source, languages, *, launch=subprocess.Popen,
-                max_files=MAX_FILES, include_tests=False, receiver_timeout=60):
+                max_files=MAX_FILES, max_export=MAX_EXPORT, include_tests=False,
+                receiver_timeout=60):
     """Run the trusted mapper and return its bounded artifact stream."""
     require(sys.platform == "linux" and os.geteuid() != 0, "a non-root Linux sandbox is required")
     require(binary.is_file() and libraries.is_dir(), "trusted mapper and library directory required")
@@ -175,7 +178,7 @@ def map_offline(binary, libraries, source, languages, *, launch=subprocess.Popen
             return bytes(data)
 
         try:
-            bundle = receive_bundle(read, max_files=max_files)
+            bundle = receive_bundle(read, max_files=max_files, max_export=max_export)
             status = process.wait(timeout=max(0, deadline - time.monotonic()))
         except BaseException:
             # A mapper that exits before producing a stream should retain its
@@ -195,7 +198,7 @@ def map_offline(binary, libraries, source, languages, *, launch=subprocess.Popen
     return bundle
 
 
-def receive_bundle(read, *, max_files=MAX_FILES):
+def receive_bundle(read, *, max_files=MAX_FILES, max_export=MAX_EXPORT):
     require(read(len(MAGIC)) == MAGIC, "missing mapper export header")
     parts = {}
     previous = -1
@@ -215,17 +218,18 @@ def receive_bundle(read, *, max_files=MAX_FILES):
         else:
             require(len(parts[component][-1]) == PART_BYTES, "short non-final mapper frame")
         total += size
-        require(total <= MAX_SCRATCH, "map export exceeds total byte limit")
+        require(total <= max_export, "map export exceeds total byte limit")
+        require(len(parts[component]) < MAX_COMPONENT_PARTS, "too many parts in map component")
         chunk = read(size)
         require(len(chunk) == size, "incomplete mapper frame")
         parts[component].append(chunk)
         previous = component
-    return validate_bundle(parts, max_files=max_files)
+    return validate_bundle(parts, max_files=max_files, max_export=max_export)
 
 
 def split_document(doc):
     data = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode()
-    require(len(data) <= MAX_SCRATCH, "map document exceeds total export limit")
+    require(len(data) <= MAX_COMPONENT_PARTS * PART_BYTES, "map document exceeds component size limit")
     return [data[pos:pos + PART_BYTES] for pos in range(0, len(data), PART_BYTES)]
 
 
@@ -322,15 +326,16 @@ def validate_district(doc, component, file_ids, file_districts, global_rows,
     return local, incoming, sum(edge[2] for edge in edges)
 
 
-def validate_bundle(parts, *, overview_only=False, max_files=MAX_FILES):
+def validate_bundle(parts, *, overview_only=False, max_files=MAX_FILES, max_export=MAX_EXPORT):
     """Validate one JSON component at a time and retain its bounded parts."""
     require(0 in parts and len(parts) <= max_files + 1, "invalid map component count")
     total = 0
     for shards in parts.values():
-        require(shards and all(len(part) == PART_BYTES for part in shards[:-1])
+        require(0 < len(shards) <= MAX_COMPONENT_PARTS
+                and all(len(part) == PART_BYTES for part in shards[:-1])
                 and 0 < len(shards[-1]) <= PART_BYTES, "invalid map component sizes")
         total += sum(map(len, shards))
-        require(total <= MAX_SCRATCH, "map export exceeds total byte limit")
+        require(total <= max_export, "map export exceeds total byte limit")
     doc = json.loads(b"".join(parts[0]))
     require(type(doc) is dict and type(doc.get("F")) is list and type(doc.get("N")) is list
             and 0 < len(doc["F"]) == len(doc["N"]) <= max_files

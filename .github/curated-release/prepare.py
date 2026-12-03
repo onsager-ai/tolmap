@@ -30,6 +30,9 @@ CASES = {
     "t3code": ("pingdotgg/t3code", 1153130349, "4b8199987cb63f82912b8f3dbe9de6a96cdb057b", 36_000, 300),
 }
 MAPPED_COUNTS = {"magpie": (8_141, 5_742), "t3code": (7_899, 2_525)}
+APPROVED_LANGUAGES = {"magpie": ["go", "py", "ts"], "t3code": ["py", "rs", "ts"]}
+# Owner approval relayed by Coase (3cbc4675:1727), scoped to curated exports.
+RELEASE_MAX_EXPORT = 64 * mapper.MIB
 RECEIVER_DEADLINE = 300
 GIT_ENV = {
     "PATH": "/usr/bin:/bin",
@@ -192,9 +195,10 @@ def measure_mapper(work, binary, libraries, source, languages, max_files):
 
         try:
             report(receiver_deadline_s=RECEIVER_DEADLINE, scratch_bytes=mapper.MAX_SCRATCH,
-                   per_file_bytes=mapper.MAX_PAGE, part_bytes=mapper.PART_BYTES)
+                   export_cap_bytes=RELEASE_MAX_EXPORT, per_file_bytes=mapper.MAX_PAGE,
+                   part_bytes=mapper.PART_BYTES)
             bundle = mapper.map_offline(binary, libraries, source, languages, launch=launch,
-                                        max_files=max_files, include_tests=True,
+                                        max_files=max_files, max_export=RELEASE_MAX_EXPORT, include_tests=True,
                                         receiver_timeout=RECEIVER_DEADLINE)
         finally:
             reports = []
@@ -361,6 +365,7 @@ def prepare_snapshot(name, work, runner, pin):
         route = "apps/marketing/src/pages/.well-known/security.txt.ts"
         mapper.require(route in wanted, "pinned .well-known source was omitted during staging")
     languages = sorted({entry[2] for entry in wanted.values()})
+    mapper.require(languages == APPROVED_LANGUAGES[name], "staged languages differ from the approved pin")
     source = work / "source"
     phase(work, "verified source and metadata staging")
     stage(repo, source, wanted)
@@ -414,32 +419,26 @@ def prepare_snapshot(name, work, runner, pin):
 
 
 def site_manifest(site):
-    files = sorted(path for path in site.rglob("*") if path.is_file())
+    files = sorted(path.relative_to(site).as_posix() for path in site.rglob("*") if path.is_file())
     manifest = hashlib.sha256()
     size = 0
-    for path in files:
+    for name in files:
+        path = site / name
         with path.open("rb") as stream:
             checksum = hashlib.file_digest(stream, "sha256").hexdigest()
-        manifest.update(f"{checksum}  {path.relative_to(site).as_posix()}\n".encode())
+        manifest.update(f"{checksum}  {name}\n".encode())
         size += path.stat().st_size
     return {"sha256": manifest.hexdigest(), "files": len(files), "bytes": size}
 
 
-def load_release_chunks(workspace, snapshot):
+def load_release_chunks(workspace, snapshot, *, max_export):
     max_files = next(case[3] for case in CASES.values() if case[0] == snapshot["slug"])
-    return curate.load_chunks(workspace, snapshot, max_files=max_files)
+    return curate.load_chunks(workspace, snapshot, max_files=max_files, max_export=max_export)
 
 
-def release_approvals(workspace):
-    approvals = {}
-    for slug, repo_id, commit, _, _ in CASES.values():
-        path = curate.snapshot_path(workspace, slug)
-        if path.exists():
-            snapshot = curate.read_json(path)
-            mapper.require(curate.snapshot_repository_id(snapshot, slug) == repo_id
-                           and snapshot["commit"] == commit, "unexpected release snapshot identity")
-            approvals[slug] = {"id": repo_id, "languages": snapshot["languages"]}
-    return approvals
+def release_approvals():
+    return {slug: {"id": repo_id, "commit": commit, "languages": APPROVED_LANGUAGES[name]}
+            for name, (slug, repo_id, commit, _, _) in CASES.items()}
 
 
 def build(workspace, runner, pins_file):
@@ -456,7 +455,7 @@ def build(workspace, runner, pins_file):
                 curate.write_json(workspace / f"{name}-navigation.json", navigation, mapper.MIB)
             report(snapshot=slug, release_elapsed_s=round(time.monotonic() - STARTED, 3))
 
-        approvals = release_approvals(workspace)
+        approvals = release_approvals()
         by_slug = {case[0]: pins[name] for name, case in CASES.items()}
 
         def checked_pin(slug, approval):
@@ -464,7 +463,8 @@ def build(workspace, runner, pins_file):
             return curate.Pin(pin["commit"], pin["tree"], pin["date"], {})
 
         mapper.require(curate.stage(workspace, assets, approvals, check=checked_pin,
-                                    load=load_release_chunks) == 0, "release staging withdrew a map")
+                                    load=load_release_chunks, max_export=RELEASE_MAX_EXPORT) == 0,
+                       "release staging withdrew a map")
         site = workspace / "site"
         mapper.require(curate.catalog_rows(site).keys() == approvals.keys()
                        and curate.published_slugs(site) == approvals.keys(), "release inventory mismatch")
@@ -484,14 +484,15 @@ def build(workspace, runner, pins_file):
             retained_before = site_manifest(copy_site / retained)
             old_inode = copy_site.stat().st_ino
             with curate.locked_workspace(copy):
-                curate.revoke(copy, retired, approvals, check=checked_pin)
+                curate.revoke(copy, retired, approvals, check=checked_pin,
+                              max_export=RELEASE_MAX_EXPORT, repository_id=approvals[retired]["id"])
                 mapper.require(copy_site.stat().st_ino != old_inode
                                and not (copy_site / retired).exists()
                                and set(curate.catalog_rows(copy_site)) == {retained}
                                and site_manifest(copy_site / retained) == retained_before,
                                "withdrawal did not exchange complete site generations")
                 mapper.require(curate.stage(copy, assets, approvals, check=checked_pin,
-                                            load=load_release_chunks) == 0
+                                            load=load_release_chunks, max_export=RELEASE_MAX_EXPORT) == 0
                                and set(curate.catalog_rows(copy_site)) == {retained}
                                and not (copy_site / retired).exists()
                                and site_manifest(copy_site / retained) == retained_before,
@@ -505,23 +506,21 @@ def build(workspace, runner, pins_file):
 def operate(command, workspace, argument):
     # The token stays in this process. The curator calls these lookups from the
     # locked stage or revoke path and runs no subprocesses.
-    api = partial(curate.api, token=os.environ.pop("CURATED_ELIGIBILITY_TOKEN", None))
-    pins = {case[0]: (case[1], case[2]) for case in CASES.values()}
+    api = partial(curate.api, token=os.environ.pop("CURATED_ELIGIBILITY_TOKEN", None) or None)
+    approvals = release_approvals()
 
     def live_pin(slug, approval):
-        repo_id, commit = pins[slug]
+        repo_id, commit = approval["id"], approval["commit"]
         tree, date = check_eligibility(slug, repo_id, commit, api)
         return curate.Pin(commit, tree, date, {})
 
     with curate.locked_workspace(workspace, wait=command == "revoke"):
-        approvals = release_approvals(workspace)
         if command == "stage":
             return curate.stage(workspace, Path(argument), approvals, check=live_pin,
-                                load=load_release_chunks)
-        mapper.require(argument in pins, "only the two release pins can be revoked with this command")
-        # Known release IDs allow repeated revocation after snapshot removal.
-        approvals.setdefault(argument, {"id": pins[argument][0]})
-        curate.revoke(workspace, argument, approvals, check=live_pin)
+                                load=load_release_chunks, max_export=RELEASE_MAX_EXPORT)
+        mapper.require(argument in approvals, "only the two release pins can be revoked with this command")
+        curate.revoke(workspace, argument, approvals, check=live_pin, max_export=RELEASE_MAX_EXPORT,
+                      repository_id=approvals[argument]["id"])
         return 0
 
 

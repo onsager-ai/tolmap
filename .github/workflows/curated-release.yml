@@ -85,6 +85,8 @@ jobs:
           pnpm exec tsc --project tsconfig.app.json --noEmit
           pnpm exec vite build --config curated/vite.config.ts --outDir "$RUNNER_TEMP/curated-assets"
           pnpm exec playwright install --with-deps --only-shell chromium
+      - name: Verify the release export limit and withdrawal of a corrupt snapshot
+        run: python3 -I -B .github/curated-release/check.py "$RUNNER_TEMP/curated-assets"
       - name: Confirm approved public repository identities and source pins
         env:
           CURATED_ELIGIBILITY_TOKEN: ${{ secrets.GITHUB_TOKEN }}

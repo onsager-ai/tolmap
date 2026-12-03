@@ -23,14 +23,25 @@ if [[ ${1:-} == --bounded ]]; then
   exit
 fi
 
-[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
-[[ ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF:-} == refs/heads/t3/prepare-tests-included-v1-publish ]]
-[[ ${GITHUB_REPOSITORY:-} == onsager-ai/tolmap &&
-   ${GITHUB_WORKFLOW_REF:-} == "onsager-ai/tolmap/.github/workflows/curated-release.yml@$GITHUB_REF" ]]
-cd "$GITHUB_WORKSPACE"
+if [[ ${1:-} == --private ]]; then
+  [[ $# == 2 && ${GITHUB_ACTIONS:-} != true ]]
+  root=$(realpath -e -- "$2")
+  [[ -d $root && $(stat -c '%a:%u' -- "$root") == "700:$(id -u)" ]]
+  [[ $RUNNER_TEMP == /* && -d $RUNNER_TEMP/curated-assets ]]
+  cd "$(dirname -- "${BASH_SOURCE[0]}")/../.."
+  job=private-$$
+else
+  [[ $# == 1 && ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
+  [[ ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF:-} == refs/heads/t3/prepare-tests-included-v1-publish ]]
+  [[ ${GITHUB_REPOSITORY:-} == onsager-ai/tolmap &&
+     ${GITHUB_WORKFLOW_REF:-} == "onsager-ai/tolmap/.github/workflows/curated-release.yml@$GITHUB_REF" ]]
+  root=$1
+  cd "$GITHUB_WORKSPACE"
+  job=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}
+fi
 cgroot=/sys/fs/cgroup
 [[ $(stat -fc '%T' "$cgroot") == cgroup2fs ]]
-group="$cgroot/tolmap-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+group="$cgroot/tolmap-release-$job"
 sudo tee "$cgroot/cgroup.subtree_control" <<<'+cpu +memory' >/dev/null
 sudo mkdir "$group"
 cleanup() {
@@ -48,11 +59,11 @@ sudo tee "$group/memory.swap.max" <<<0 >/dev/null
 sudo tee "$group/memory.oom.group" <<<1 >/dev/null
 result=0
 start=$SECONDS
-timeout --kill-after=1s 598s sudo --preserve-env=GITHUB_WORKSPACE,RUNNER_TEMP bash -ceu '
+timeout --kill-after=1s 598s sudo --preserve-env=RUNNER_TEMP bash -ceu '
   printf "%s\n" "$$" >"$1/cgroup.procs"
   exec setpriv --reuid "$2" --regid "$3" --init-groups env HOME="$4" PATH="$6" \
     bash .github/curated-release/run.sh --bounded "$5" "$1"
-' bounded "$group" "$(id -u)" "$(id -g)" "$HOME" "$1" "$PATH" || result=$?
+' bounded "$group" "$(id -u)" "$(id -g)" "$HOME" "$root" "$PATH" || result=$?
 sudo tee "$group/cgroup.kill" <<<1 >/dev/null
 printf 'aggregate wall seconds=%d exit=%d\n' "$((SECONDS - start))" "$result"
 cat "$group/cpu.stat"

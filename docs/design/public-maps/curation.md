@@ -71,8 +71,11 @@ public identity, the default branch and both root opt-out checks before and
 after the build. Source acquisition is anonymous Git against the pinned tree.
 The builder checks blob identities and stages only eligible source and resolver
 metadata. The release uses a 300-second receiver per pin and the reviewed
-offline mapper, with 20 MiB per file, 32 MiB of scratch, 32 MiB of export,
-and at most 1 MiB per part. The outer mapping,
+offline mapper, with 20 MiB per file, 32 MiB of scratch, and at most 1 MiB per
+part. Owner approval relayed by Coase (3cbc4675:1727) allows 64 MiB of aggregate
+export per curated release map. The regular mapper and fixture paths retain a
+32 MiB aggregate cap. Each overview or district still has at most 32 parts.
+The outer mapping,
 assembly, browser and swap checks share one CPU for at most 598 seconds plus
 the kill window, 2 GiB of memory, and zero swap.
 
@@ -89,11 +92,34 @@ site hash. The site hash is SHA-256 over relative-path-sorted lines of
 
 The runner deletes this workspace. No files are uploaded. To reproduce the
 build, rerun Actions at the successful source SHA with the same toolchain
-versions. Compare the site and export checksums with the original run. For
-an authorized private handoff, run the same workflow steps on an approved
-runner that can retain the mode-`0700` workspace. Compare its logged hashes
-and retain the whole workspace for subsequent withdrawals. Collect only
-`site/` for a deployment, under the workspace lock.
+versions. Compare the site and export checksums with the original run.
+
+For an authorized private handoff, check out the accepted source SHA on an
+approved non-root Linux runner with cgroup v2, sudo, and `renameat2` exchange
+support. Use the workflow's Rust, Node, pnpm and Chromium versions. Run its
+Leiden and Bubblewrap installation, mapper build, and curated viewer build
+steps with `RUNNER_TEMP` set to an absolute private directory. This places
+the release binary at `target/release/tolmap`, the libraries at
+`$RUNNER_TEMP/leiden/lib`, the built assets at `$RUNNER_TEMP/curated-assets`,
+and Chromium at `$RUNNER_TEMP/measurement-chromium`.
+
+From the accepted checkout, use the following commands. Provide the
+approved read-only GitHub API token as `CURATED_ELIGIBILITY_TOKEN` for the
+eligibility commands through the runner's credential mechanism.
+
+```sh
+release_root="$RUNNER_TEMP/curated-release"
+install -d -m 700 "$release_root"
+python3 -I -B .github/curated-release/prepare.py eligibility "$release_root/pins.json"
+env -u CURATED_ELIGIBILITY_TOKEN bash .github/curated-release/run.sh --private "$release_root"
+python3 -I -B .github/curated-release/prepare.py eligibility "$release_root/pins.json"
+```
+
+The private command uses the same resource limits, mapper and loopback
+browser checks as public CI. After both eligibility checks and a successful
+build, compare the logged hashes and retain `$release_root/workspace` and
+`$RUNNER_TEMP/curated-assets` for withdrawals and restaging. The complete
+static publish input is the workspace's `site/` directory.
 
 Use the release-specific curator commands with that workspace and the original
 viewer assets. They recheck pinned eligibility against GitHub, use the same

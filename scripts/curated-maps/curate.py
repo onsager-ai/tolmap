@@ -26,7 +26,8 @@ import urllib.parse
 import urllib.request
 
 from mapper import (
-    BUNDLE_VERSION, EDGE_KINDS, EXTENSIONS, MAX_FILES, MAX_PAGE, MAX_SCRATCH, MIB, PART_BYTES, Refused,
+    BUNDLE_VERSION, EDGE_KINDS, EXTENSIONS, MAX_COMPONENT_PARTS, MAX_EXPORT, MAX_FILES, MAX_PAGE,
+    MIB, PART_BYTES, Refused,
     approved_sources, map_offline, require, sha, source_files, split_document, stage_blobs, validate_bundle,
 )
 
@@ -184,7 +185,7 @@ def load_published_map(map_path, symbol_files):
     size = len(map_data)
     for name, data in symbol_files:
         size += len(data)
-        require(size <= MAX_SCRATCH, "fixture exceeds total export limit")
+        require(size <= MAX_EXPORT, "fixture exceeds total export limit")
         district = name.removesuffix(".json")
         symbol_doc = json.loads(data)
         require(name == district + ".json" and district in map_doc["districts"]
@@ -252,7 +253,7 @@ def save_chunks(directory, bundle):
             write_json(directory / f"{name}.json", len(parts))
 
 
-def load_chunks(workspace, snapshot, *, max_files=MAX_FILES):
+def load_chunks(workspace, snapshot, *, max_files=MAX_FILES, max_export=MAX_EXPORT):
     require(snapshot.get("bundle_version") == BUNDLE_VERSION,
             "snapshot requires refresh for the current bundle version")
     directory = snapshot_chunks(workspace, snapshot["slug"]) / static_chunk_key(snapshot)
@@ -264,7 +265,7 @@ def load_chunks(workspace, snapshot, *, max_files=MAX_FILES):
     for key, count in counts.items():
         require(key.isascii() and key.isdecimal() and len(key) <= 10
                 and str(int(key)) == key and 0 <= int(key) < 2**32 - 1
-                and type(count) is int and 0 < count <= MAX_SCRATCH // PART_BYTES,
+                and type(count) is int and 0 < count <= MAX_COMPONENT_PARTS,
                 "invalid snapshot component manifest")
         component = int(key)
         name = component_name(component)
@@ -272,9 +273,9 @@ def load_chunks(workspace, snapshot, *, max_files=MAX_FILES):
         for index in range(count):
             data = read_bytes(directory / f"{name}-{index}.part", PART_BYTES)
             size += len(data)
-            require(size <= MAX_SCRATCH, "snapshot exceeds total export limit")
+            require(size <= max_export, "snapshot exceeds total export limit")
             bundle[component].append(data)
-    return {**snapshot, "bundle": validate_bundle(bundle, max_files=max_files)}
+    return {**snapshot, "bundle": validate_bundle(bundle, max_files=max_files, max_export=max_export)}
 
 
 def snapshot_chunks(workspace, slug):
@@ -359,7 +360,8 @@ def snapshot_repository_id(snapshot, slug):
 def verified_snapshot(snapshot, approval, head):
     commit = sha(snapshot["commit"])
     require(snapshot["repository_id"] == approval["id"]
-            and snapshot["languages"] == approval["languages"], "stored map approval differs")
+            and snapshot["languages"] == approval["languages"]
+            and commit == approval.get("commit", commit), "stored map approval differs")
     tree, commit_date = ((head.tree, head.date) if commit == head.commit
                          else commit_metadata(snapshot["slug"], commit))
     require(snapshot["tree"] == tree and snapshot["date"] == commit_date,
@@ -459,7 +461,7 @@ def catalog_rows(site):
     return {match[1]: match[0] for match in CATALOG_ROW.finditer(catalog)}
 
 
-def copy_published_map(previous, output, slug):
+def copy_published_map(previous, output, slug, *, max_export):
     source = previous / slug
     directory = output / slug
     page_bytes = read_bytes(source / "index.html", MAX_PAGE)
@@ -497,14 +499,14 @@ def copy_published_map(previous, output, slug):
 
     def copy_component(name, count):
         nonlocal size
-        require(type(count) is int and 0 < count <= MAX_SCRATCH // PART_BYTES,
+        require(type(count) is int and 0 < count <= MAX_COMPONENT_PARTS,
                 f"{slug}: invalid published part count")
         parts = []
         for number in range(count):
             part = f"{name}-{number}.part"
             content = read_bytes(source / part, PART_BYTES)
             size += len(content)
-            require(size <= MAX_SCRATCH, f"{slug}: published map exceeds its export limit")
+            require(size <= max_export, f"{slug}: published map exceeds its export limit")
             (target / part).write_bytes(content)
             parts.append(content)
         return json.loads(b"".join(parts))
@@ -522,7 +524,7 @@ def copy_published_map(previous, output, slug):
     return stylesheet
 
 
-def write_site(path, assets, snapshots, preview=False, *, previous=None, retained=None):
+def write_site(path, assets, snapshots, preview=False, *, previous=None, retained=None, max_export=MAX_EXPORT):
     require(not path.exists(), "site output path already exists")
     with tempfile.TemporaryDirectory(dir=path.parent) as pending:
         output = Path(pending) / "site"
@@ -535,7 +537,7 @@ def write_site(path, assets, snapshots, preview=False, *, previous=None, retaine
                 shutil.copyfile(assets / name, static_assets / name)
             stylesheet = f"/assets/v{BUNDLE_VERSION}/curated.css"
         for slug, row in (retained or {}).items():
-            css = copy_published_map(previous, output, slug)
+            css = copy_published_map(previous, output, slug, max_export=max_export)
             stylesheet = stylesheet or css
             listing[slug] = row
         shutil.copytree(ROOT / "web/public/fonts", output / "fonts")
@@ -610,7 +612,7 @@ def fixture_symbol_files(archive):
         require(index <= MAX_FILES and 0 <= member.size <= MAX_PAGE,
                 "fixture symbol archive exceeds file limits")
         total += member.size
-        require(total <= MAX_SCRATCH, "fixture symbol archive exceeds total byte limit")
+        require(total <= MAX_EXPORT, "fixture symbol archive exceeds total byte limit")
         if member.isfile():
             with archive.extractfile(member) as stream:
                 yield Path(member.name).name, stream.read(member.size)
@@ -659,13 +661,13 @@ def record_withdrawals(workspace, withdrawn):
         remove_snapshot(workspace, slug)
 
 
-def replace_site(workspace, published, withdrawn, *, assets=None, snapshots=()):
+def replace_site(workspace, published, withdrawn, *, assets=None, snapshots=(), max_export=MAX_EXPORT):
     site = workspace / "site"
     pending = workspace / ".site-candidate"
     pending.mkdir(mode=0o700)
     try:
         candidate = pending / "site"
-        write_site(candidate, assets, snapshots, previous=site, retained=published)
+        write_site(candidate, assets, snapshots, previous=site, retained=published, max_export=max_export)
         record_withdrawals(workspace, withdrawn)
         publish_site(candidate, site)
     finally:
@@ -676,23 +678,26 @@ def published_slugs(site):
     return {path.parent.relative_to(site).as_posix() for path in site.glob("*/*/index.html")}
 
 
-def withdraw_published(workspace, allowlist, denied, slug, repository_id, *, remove_snapshot=True, check=None):
+def withdraw_published(workspace, allowlist, denied, slug, repository_id, *,
+                       remove_snapshot=True, check=None, max_export=MAX_EXPORT):
     site = workspace / "site"
     slugs = published_slugs(site)
     withdrawn = {slug: repository_id} if remove_snapshot else {}
     eligible_pages = verified_candidates(workspace, allowlist, denied, slugs - {slug}, withdrawn, check=check)
     if slugs - eligible_pages.keys():
         published = catalog_rows(site)
-        replace_site(workspace, {name: published[name] for name in eligible_pages}, withdrawn)
+        replace_site(workspace, {name: published[name] for name in eligible_pages}, withdrawn,
+                     max_export=max_export)
     else:
         record_withdrawals(workspace, withdrawn)
 
 
-def revoke(workspace, slug, allowlist, *, check=None):
+def revoke(workspace, slug, allowlist, *, check=None, max_export=MAX_EXPORT, repository_id=None):
     path = snapshot_path(workspace, slug)
     exclusions = workspace / "opt-outs.json"
     denied = read_ids(exclusions)
-    repository_id = denied.get(slug)
+    if repository_id is None:
+        repository_id = denied.get(slug)
     if not valid_repository_id(repository_id):
         try:
             if path.exists():
@@ -706,7 +711,7 @@ def revoke(workspace, slug, allowlist, *, check=None):
     denied[slug] = repository_id if resolved else None
     write_json(exclusions, denied, MIB)
     withdraw_published(workspace, allowlist, denied, slug, repository_id if resolved else None,
-                       remove_snapshot=resolved, check=check)
+                       remove_snapshot=resolved, check=check, max_export=max_export)
     require(resolved, f"{slug}: cannot resolve the repository ID for revocation")
 
 
@@ -787,7 +792,7 @@ def refresh(workspace, slug, binary, libraries):
     print(f"{slug} mapped at {head.commit}")
 
 
-def stage(workspace, assets, allowlist, *, check=None, load=load_chunks):
+def stage(workspace, assets, allowlist, *, check=None, load=load_chunks, max_export=MAX_EXPORT):
     site = workspace / "site"
     denied = resolved_opt_outs(workspace)
     published = catalog_rows(site)
@@ -807,7 +812,8 @@ def stage(workspace, assets, allowlist, *, check=None, load=load_chunks):
         print(f"Refresh before staging the current bundle version: {', '.join(legacy)}", file=sys.stderr)
     retained = {slug: row for slug, row in legacy.items() if row is not None}
     replace_site(workspace, retained, withdrawn, assets=assets,
-                 snapshots=(load(workspace, snapshot) for snapshot in current))
+                 snapshots=(load(workspace, snapshot, max_export=max_export) for snapshot in current),
+                 max_export=max_export)
     return 2 if withdrawn else int(bool(legacy))
 
 

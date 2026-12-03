@@ -497,32 +497,14 @@ pub fn build_curated(
     out: &Path,
     include_tests: bool,
 ) -> Result<(MapDocument, crate::schema::SymbolsDocument, Vec<usize>)> {
-    build_curated_with_progress(
-        repo,
-        languages,
-        out,
-        include_tests,
-        &crate::progress::Progress::silent(),
-    )
-}
-
-/// Curated build with pipeline progress for the offline exporter.
-pub fn build_curated_with_progress(
-    repo: &Path,
-    languages: &[LanguageKind],
-    out: &Path,
-    include_tests: bool,
-    progress: &crate::progress::Progress,
-) -> Result<(MapDocument, crate::schema::SymbolsDocument, Vec<usize>)> {
+    let progress = &crate::progress::Progress::silent();
     let sources = languages
         .iter()
         .map(|language| (".".to_owned(), *language))
         .collect::<Vec<_>>();
-    progress.log("curated_extract_start");
     let (graph, symbols) =
         extract::build_curated_with_symbols(repo, &sources, include_tests, progress)?;
     let tests = extract::test_paths(repo, &sources, true)?;
-    progress.log("curated_extract_end");
     #[cfg(target_os = "linux")]
     {
         let (spool_bytes, segments) = symbols.storage_size();
@@ -539,7 +521,6 @@ pub fn build_curated_with_progress(
         );
     }
     let nodes = graph.nodes.clone();
-    progress.log("curated_prepare_start");
     let map = prepare_map(
         graph,
         Some(if include_tests { 0 } else { tests.len() }),
@@ -576,10 +557,7 @@ pub fn build_curated_with_progress(
             test_files.len()
         );
     }
-    progress.log("curated_prepare_end");
-    progress.log("curated_symbols_start");
     let symbols = crate::symbols::mapped_symbols(repo, &nodes, &map, symbols, progress)?;
-    progress.log("curated_symbols_end");
     Ok((map, symbols, test_files))
 }
 
