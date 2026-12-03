@@ -93,13 +93,7 @@ def check_refresh(root, binary, libraries):
     def stage():
         return command("stage", "--assets", str(assets))
 
-    real_write_json = curate.write_json
     withdrawals = workspace / "withdrawn-repository-ids.json"
-
-    def interrupt_withdrawal_record(path, *args):
-        if path == withdrawals:
-            raise KeyboardInterrupt
-        return real_write_json(path, *args)
 
     real_run = subprocess.run
     with (patch.object(curate, "ALLOWLIST", allowlist),
@@ -140,7 +134,7 @@ def check_refresh(root, binary, libraries):
         district_part = next(part for part in active_parts if part.startswith("d"))
         (active / district_part).write_bytes(b"{}")
         refuses(refresh)
-        refuses(stage)
+        assert stage() == 1
         assert cache.exists() and not page.exists() and len(remote.requests) == 1
         for part, data in active_parts.items():
             (active / part).write_bytes(data)
@@ -166,7 +160,7 @@ def check_refresh(root, binary, libraries):
             refuses(refresh)
         assert len(remote.requests) == 2 and cache.read_bytes() == old_manifest
         assert legacy.exists() and not active.exists() and page.read_bytes() == original_page
-        refuses(stage)
+        assert stage() == 1
         assert page.read_bytes() == original_page
 
         def interrupt_snapshot_manifest(path, *args):
@@ -181,7 +175,7 @@ def check_refresh(root, binary, libraries):
         assert all((legacy / part).read_bytes() == data for part, data in old_parts.items())
         assert page.read_bytes() == original_page
         refuses(lambda: curate.load_chunks(workspace, old_snapshot))
-        refuses(stage)
+        assert stage() == 1
         assert page.read_bytes() == original_page
 
         curate.write_json(ledger, {"2000-01-01": [7]})
@@ -224,22 +218,15 @@ def check_refresh(root, binary, libraries):
         assert all((active / part).read_bytes() == data for part, data in active_parts.items())
         assert stage() == 0 and page.read_bytes() == original_page
 
-        # Before acquisition, losing approval detaches the site even if recording is interrupted.
-        pending = workspace / "detached-withdrawals" / SLUG / "7"
+        # Approval loss withdraws before another mapping job can be reserved.
         curate.write_json(allowlist, {})
-        with patch.object(curate, "write_json", side_effect=interrupt_withdrawal_record):
-            interrupted(refresh)
-        assert len(remote.requests) == 7 and cache.read_bytes() == first
-        assert not (workspace / "site").exists()
-        assert (pending / SLUG / "index.html").read_bytes() == original_page
-        assert not withdrawals.exists()
-
-        # Restoring approval must not let stage publish the interrupted withdrawal's snapshot.
-        curate.write_json(allowlist, {SLUG: APPROVAL})
-        assert stage() == 2
-        assert not cache.exists() and not page.exists() and not pending.exists() and not chunk_root.exists()
+        refuses(refresh)
+        assert len(remote.requests) == 7
+        assert not cache.exists() and not page.exists() and not chunk_root.exists()
+        assert "No maps available." in (workspace / "site/index.html").read_text()
         assert curate.read_json(withdrawals) == {SLUG: 7}
         assert not (workspace / "opt-outs.json").exists()
+        curate.write_json(allowlist, {SLUG: APPROVAL})
 
         curate.write_json(ledger, {"2000-01-01": [7]})
         assert refresh() == 0 and len(remote.requests) == 8
@@ -258,21 +245,12 @@ def check_refresh(root, binary, libraries):
             remote.commit()
             return payload
 
-        rmtree = curate.shutil.rmtree
-
-        def interrupt_withdrawal_cleanup(path, *args, **kwargs):
-            if path == pending:
-                (pending / SLUG / "index.html").unlink()
-                raise KeyboardInterrupt
-            return rmtree(path, *args, **kwargs)
-
-        with (patch.object(curate, "map_offline", side_effect=opt_out_during_map),
-              patch.object(curate.shutil, "rmtree", side_effect=interrupt_withdrawal_cleanup)):
-            interrupted(refresh)
-        assert len(remote.requests) == 9 and not cache.exists() and not (workspace / "site").exists()
-        assert pending.exists()
+        with patch.object(curate, "map_offline", side_effect=opt_out_during_map):
+            refuses(refresh)
+        assert len(remote.requests) == 9 and not cache.exists() and not page.exists()
+        assert "No maps available." in (workspace / "site/index.html").read_text()
         refuses(refresh)
-        assert not pending.exists() and not (workspace / "opt-outs.json").exists()
+        assert not (workspace / "opt-outs.json").exists()
         assert curate.read_json(withdrawals) == {SLUG: 7}
         assert len(remote.requests) == 9  # Opt-out is checked before acquisition, too.
 
@@ -290,7 +268,6 @@ def check_refresh(root, binary, libraries):
             api.assert_not_called()
 
     check_mixed_migration(root, assets, binary, libraries, allowlist, snapshot, bundle)
-    check_revocation_recovery(root, assets, binary, libraries, allowlist, snapshot, bundle)
 
 
 def check_mixed_migration(root, assets, binary, libraries, allowlist, snapshot, bundle):
@@ -353,7 +330,7 @@ def check_mixed_migration(root, assets, binary, libraries, allowlist, snapshot, 
             pass
         else:
             raise AssertionError("expected a failed legacy refresh")
-        refuses(stage)
+        assert stage() == 1
         assert page.read_bytes() == prior and (site / keep / "index.html").read_bytes() == other
 
         curate.write_json(workspace / "opt-outs.json", {opted_out: ids[opted_out]})
@@ -365,7 +342,7 @@ def check_mixed_migration(root, assets, binary, libraries, allowlist, snapshot, 
         assert (site / keep / "index.html").read_bytes() == other
         assert curate.read_json(manifest) == legacy_manifest
         assert curate.read_json(workspace / "withdrawn-repository-ids.json") == {opted_out: 9, private: 10}
-        refuses(stage)
+        assert stage() == 1
         assert prior_overview.read_bytes() == prior_bytes
 
         curate.write_json(ledger, {"2000-01-01": [7]})
@@ -374,33 +351,6 @@ def check_mixed_migration(root, assets, binary, libraries, allowlist, snapshot, 
         assert not legacy.exists() and not prior_overview.exists()
         assert (site / keep / "index.html").read_bytes() == other
         assert all(not (site / slug).exists() for slug in (opted_out, private))
-
-
-def check_revocation_recovery(root, assets, binary, libraries, allowlist, snapshot, bundle):
-    renamed = "test/renamed"
-    for resolved in (True, False):
-        workspace = root / f"interrupted-revoke-{resolved}"
-        with curate.locked_workspace(workspace):
-            cache = curate.snapshot_path(workspace, SLUG)
-            cache.parent.mkdir(parents=True)
-            curate.save_snapshot(workspace, {key: value for key, value in snapshot.items() if key != "parts"}, bundle)
-            if not resolved:
-                curate.write_json(cache, {**snapshot, "slug": renamed})
-            curate.write_site(workspace / "site", assets, [{**snapshot, "bundle": bundle}])
-            with patch.object(curate, "write_json", side_effect=KeyboardInterrupt):
-                interrupted(lambda: curate.revoke(workspace, SLUG, {}))
-            detached = workspace / "detached-sites" / SLUG / ("7" if resolved else "0")
-            exclusions = workspace / "opt-outs.json"
-            assert detached.exists() and not exclusions.exists()
-            assert not (workspace / "site").exists()
-            with patch.object(curate, "ALLOWLIST", allowlist), patch.object(curate, "api") as api:
-                refuses(lambda: curate.refresh(workspace, renamed, binary, libraries))
-                api.assert_not_called()
-            if resolved:
-                assert not cache.exists() and not curate.snapshot_chunks(workspace, SLUG).exists()
-                assert curate.read_json(exclusions) == {SLUG: 7} and not detached.exists()
-            else:
-                assert cache.exists() and not exclusions.exists() and detached.exists()
 
 
 def blocked_revoke(workspace, allowlist):

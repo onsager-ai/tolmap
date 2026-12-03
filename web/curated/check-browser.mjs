@@ -140,14 +140,24 @@ async function checkIncomingLine(page, width, order, districtRequests) {
   await map.locator("text[data-k^='d:']").first().waitFor();
   assert.deepEqual(districtRequests, []);
   if (order === "source-first") {
-    const part = page.waitForResponse(/\/chunks\/[a-f0-9]{40}-v3\/d1-0\.part$/);
-    await page.getByRole("searchbox", { name: "Find a file" }).fill("src/symbols.rs");
-    await page.getByRole("button", { name: "src/symbols.rs", exact: true }).click();
-    const response = await part;
-    assert(response.ok());
-    assert.equal(await response.finished(), null);
-    assert(districtRequests.some((url) => sourceDescriptor.test(url)));
+    const search = page.getByRole("searchbox", { name: "Find a file" });
+    const sourceFile = page.getByRole("list", { name: "Matching files" })
+      .getByRole("button", { name: "src/symbols.rs", exact: true });
+    await search.fill("src/symbols.rs");
+    await sourceFile.click();
     assert(!districtRequests.some((url) => targetDescriptor.test(url)));
+    await page.getByRole("navigation", { name: "Map selection" })
+      .getByRole("button", { name: "District", exact: true }).click();
+    await page.getByRole("button", { name: "Zoom to district" }).click();
+    await search.fill("src/symbols.rs");
+    await sourceFile.click();
+    await map.scrollIntoViewIfNeeded();
+    await page.locator("svg.map-svg.previewing").waitFor({ state: "detached" });
+    const symbols = await hit(page, width, "svg.map-svg path[data-footprint-cell='32']");
+    await map.dispatchEvent("wheel", { clientX: symbols.x, clientY: symbols.y, deltaY: -1050, ctrlKey: true });
+    await page.locator("svg.map-svg.previewing").waitFor({ state: "detached" });
+    await map.locator("path[data-k='hs:1215']").waitFor({ state: "visible" });
+    assert(districtRequests.some((url) => sourceDescriptor.test(url)));
     await page.getByRole("navigation", { name: "Map selection" })
       .getByRole("button", { name: "Districts", exact: true }).click();
   }
@@ -189,7 +199,45 @@ async function checkIncomingLine(page, width, order, districtRequests) {
   }
 }
 
+async function checkLegacyGeneration(origin) {
+  const kept = "/pallets/flask/";
+  const withdrawn = "/onsager-ai/tolmap";
+  const legacyPin = "c62a96869a86940dcdb8eaa251f43e31b481c181";
+  for (const width of [390, 1280]) {
+    const phone = width === 390;
+    const page = await browser.newPage({
+      viewport: { width, height: phone ? 844 : 820 },
+      isMobile: phone, hasTouch: phone, reducedMotion: "reduce",
+    });
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    try {
+      assert.equal((await page.goto(origin + "/")).status(), 200);
+      assert.equal(await page.getByRole("link", { name: "pallets/flask" }).count(), 1);
+      assert.equal(await page.getByRole("link", { name: "onsager-ai/tolmap" }).count(), 0);
+      for (const route of [withdrawn, withdrawn + "/", withdrawn + "/index.html",
+        `${withdrawn}/chunks/${legacyPin}/map-0.part`]) {
+        assert.equal((await page.request.get(origin + route)).status(), 404);
+      }
+      assert.equal((await page.goto(origin + kept)).status(), 200);
+      await page.locator("svg.map-svg text[data-k^='d:']").first().waitFor();
+      const file = "src/flask/app.py";
+      await page.getByRole("searchbox", { name: "Find a file" }).fill(file);
+      const match = page.getByRole("list", { name: "Matching files" }).getByRole("button", { name: file });
+      if (phone) await match.tap();
+      else await match.click();
+      await page.getByRole("article", { name: "File details" })
+        .getByRole("heading", { name: file, exact: true }).waitFor();
+      assert.deepEqual(errors, []);
+      console.log(`${width}px historical Flask viewer rendered and opened ${file} after Tolmap withdrawal`);
+    } finally {
+      await page.close();
+    }
+  }
+}
+
 try {
+  if (process.env.CURATED_LEGACY_URL) await checkLegacyGeneration(process.env.CURATED_LEGACY_URL);
   await checkReferenceLoadOrders();
   for (const width of [390, 1280, 728]) {
     const phone = width === 390;

@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+import ctypes
 from dataclasses import dataclass
 import datetime as dt
 import fcntl
@@ -306,12 +307,11 @@ def save_snapshot(workspace, candidate, bundle):
 
 
 def remove_snapshot(workspace, slug):
-    # Site detachment precedes both operations. If interrupted, withdrawal
-    # recovery runs before refresh can reuse the snapshot.
+    # Remove the manifest first so an interrupted cleanup cannot restage it.
+    snapshot_path(workspace, slug).unlink(missing_ok=True)
     root = snapshot_chunks(workspace, slug)
     if root.exists():
         shutil.rmtree(root)
-    snapshot_path(workspace, slug).unlink(missing_ok=True)
 
 
 def load_allowlist():
@@ -331,11 +331,18 @@ def snapshot_path(workspace, slug):
     return workspace / "snapshots" / path.parent / (path.name + ".json")
 
 
-def invalidate_site(workspace):
-    path = workspace / "site"
-    if path.exists():
-        with tempfile.TemporaryDirectory(dir=workspace) as pending:
-            path.rename(Path(pending) / "old-site")
+def publish_site(candidate, site):
+    if not site.exists():
+        candidate.rename(site)
+        return
+    # Linux renameat2 exchanges both directory entries in one operation.
+    # The old generation is now under the private candidate's temporary parent.
+    renameat2 = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    require(renameat2 is not None, "atomic publication requires Linux renameat2")
+    at_fdcwd, rename_exchange = -100, 2
+    if renameat2(at_fdcwd, os.fsencode(candidate), at_fdcwd, os.fsencode(site), rename_exchange):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(site))
 
 
 def valid_repository_id(value):
@@ -360,7 +367,8 @@ def verified_snapshot(snapshot, approval, head):
     return snapshot
 
 
-def page(title, body, preview=False):
+def page(title, body, preview=False, *, stylesheet=f"/assets/v{BUNDLE_VERSION}/curated.css"):
+    style = f'<link rel="stylesheet" href="{stylesheet}">' if stylesheet else ""
     robots = "noindex, nofollow" if preview else "noarchive"
     return f"""<!doctype html>
 <html lang="en">
@@ -370,7 +378,7 @@ def page(title, body, preview=False):
 <meta name="robots" content="{robots}">
 <title>{html.escape(title)}</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="/assets/v{BUNDLE_VERSION}/curated.css">
+{style}
 </head>
 <body>
 {body}
@@ -436,14 +444,96 @@ def render_map_page(entry, bundle, overview, preview=False):
     return doc
 
 
-def write_site(path, assets, snapshots, preview=False):
+CATALOG_ROW = re.compile(r'<li><a href="/([^"]+)">[^<]*</a><p>[^<]*'
+                         r'<time datetime="[^"]*">[^<]*</time></p></li>')
+
+
+def catalog_rows(site):
+    if not (site / "index.html").is_file():
+        return {}
+    catalog = read_bytes(site / "index.html", MAX_PAGE).decode("utf-8")
+    return {match[1]: match[0] for match in CATALOG_ROW.finditer(catalog)}
+
+
+def copy_published_map(previous, output, slug):
+    source = previous / slug
+    directory = output / slug
+    page_bytes = read_bytes(source / "index.html", MAX_PAGE)
+    doc = page_bytes.decode("utf-8")
+    directory.mkdir(parents=True)
+    (directory / "index.html").write_bytes(page_bytes)
+
+    # The page names the exact viewer and chunk generation it can read.
+    stylesheet = None
+    for attribute, extension in (("href", "css"), ("src", "js")):
+        asset = re.search(rf'{attribute}="(/assets/(?:v[1-9][0-9]*/)?curated\.{extension})"', doc)
+        require(asset, f"{slug}: missing published viewer {extension}")
+        path = Path(asset[1].lstrip("/"))
+        destination = output / path
+        if not destination.exists():
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(previous / path, destination)
+        if extension == "css":
+            stylesheet = asset[1]
+
+    data = re.search(r'<script type="application/json" id="curated-data">(.*?)</script>', doc, re.S)
+    require(data, f"{slug}: missing published map data")
+    index = json.loads(data[1])
+    if "root" not in index:  # Original viewer stored both documents inline.
+        require(isinstance(index["map"]["F"], list) and isinstance(index["symbols"], dict),
+                f"{slug}: invalid inline map")
+        return stylesheet
+
+    root = index["root"]
+    require(re.fullmatch(rf"/{re.escape(slug)}/chunks/(?:[a-f0-9]{{40}}(?:-v[1-9][0-9]*)?/)?", root),
+            f"{slug}: invalid published chunk root")
+    source, target = previous / root.lstrip("/"), output / root.lstrip("/")
+    target.mkdir(parents=True)
+    size = 0
+
+    def copy_component(name, count):
+        nonlocal size
+        require(type(count) is int and 0 < count <= MAX_SCRATCH // PART_BYTES,
+                f"{slug}: invalid published part count")
+        parts = []
+        for number in range(count):
+            part = f"{name}-{number}.part"
+            content = read_bytes(source / part, PART_BYTES)
+            size += len(content)
+            require(size <= MAX_SCRATCH, f"{slug}: published map exceeds its export limit")
+            (target / part).write_bytes(content)
+            parts.append(content)
+        return json.loads(b"".join(parts))
+
+    overview = copy_component("map", index["mapParts"])
+    require(isinstance(overview["F"], list), f"{slug}: invalid published overview")
+    if index["hierarchical"]:
+        for district in overview["districts"]:
+            require(district.isascii() and district.isdecimal(), f"{slug}: invalid published district")
+            name = f"d{district}"
+            count = read_json(source / f"{name}.json", 2)
+            require(copy_component(name, count)["district"] == int(district),
+                    f"{slug}: invalid published district data")
+            write_json(target / f"{name}.json", count, 2)
+    return stylesheet
+
+
+def write_site(path, assets, snapshots, preview=False, *, previous=None, retained=None):
     require(not path.exists(), "site output path already exists")
     with tempfile.TemporaryDirectory(dir=path.parent) as pending:
         output = Path(pending) / "site"
-        static_assets = output / "assets" / f"v{BUNDLE_VERSION}"
-        static_assets.mkdir(parents=True)
-        for name in ("curated.js", "curated.css"):
-            shutil.copyfile(assets / name, static_assets / name)
+        stylesheet = None
+        listing = {}
+        if assets is not None:
+            static_assets = output / "assets" / f"v{BUNDLE_VERSION}"
+            static_assets.mkdir(parents=True, exist_ok=True)
+            for name in ("curated.js", "curated.css"):
+                shutil.copyfile(assets / name, static_assets / name)
+            stylesheet = f"/assets/v{BUNDLE_VERSION}/curated.css"
+        for slug, row in (retained or {}).items():
+            css = copy_published_map(previous, output, slug)
+            stylesheet = stylesheet or css
+            listing[slug] = row
         shutil.copytree(ROOT / "web/public/fonts", output / "fonts")
         shutil.copyfile(ROOT / "web/public/favicon.svg", output / "favicon.svg")
         cache = "Cache-Control: no-store, max-age=0"
@@ -457,14 +547,13 @@ def write_site(path, assets, snapshots, preview=False):
             f"/*\n  {cache}\n  {csp}\n  X-Content-Type-Options: nosniff\n"
             f"  Referrer-Policy: no-referrer{robots}\n", encoding="utf-8",
         )
-        listing = []
         for entry in snapshots:
             slug = str(slug_path(entry["slug"]))
             commit_date = dt.date.fromisoformat(entry["date"])
             bundle = entry["bundle"]
             overview = json.loads(b"".join(bundle[0]))
             file_count = len(overview["F"])
-            listing.append(
+            listing[slug] = (
                 f'<li><a href="/{slug}">{slug}</a>'
                 f'<p>{file_count} mapped files · <time datetime="{commit_date}">{commit_date}</time></p></li>'
             )
@@ -475,17 +564,18 @@ def write_site(path, assets, snapshots, preview=False):
             components.mkdir()
             save_chunks(components / static_chunk_key(entry), bundle)
         label = '<p class="curated-preview">Local fixture preview</p>' if preview else ""
-        content = '<ul class="curated-list">' + "".join(listing) + "</ul>" if listing else "<p>No maps available.</p>"
+        content = '<ul class="curated-list">' + "".join(listing[slug] for slug in sorted(listing)) + "</ul>" if listing else "<p>No maps available.</p>"
         (output / "index.html").write_text(
             page("Repository maps · Tolmap",
                  f'<main class="curated-directory"><p class="curated-wordmark">Tolmap</p>{label}'
-                 f'<h1>Repository maps</h1>{content}</main>', preview), encoding="utf-8",
+                 f'<h1>Repository maps</h1>{content}</main>', preview, stylesheet=stylesheet), encoding="utf-8",
         )
         (output / "404.html").write_text(
             page("Map unavailable · Tolmap",
                  '<main class="curated-directory"><h1>Map unavailable</h1><a href="/">All maps</a></main>',
-                 preview), encoding="utf-8",
+                 preview, stylesheet=stylesheet), encoding="utf-8",
         )
+        require(catalog_rows(output) == listing, "staged directory does not match its map pages")
         output.rename(path)
 
 
@@ -534,29 +624,70 @@ def read_ids(path):
     return read_json(path, MIB) if path.exists() else {}
 
 
-def detached_site_id(path):
-    # The name survives partial deletion of the contents. Zero marks an unresolved ID.
-    return int(path.name) or None
+def verified_candidates(workspace, allowlist, denied, slugs, withdrawn):
+    snapshots = {}
+    for slug in sorted(slugs - withdrawn.keys()):
+        repository_id = None
+        try:
+            snapshot = read_json(snapshot_path(workspace, slug))
+            repository_id = snapshot_repository_id(snapshot, slug)
+            approval = approved(slug, allowlist, denied)
+            require(approval, "no current approval")
+            head = eligible(slug, approval)
+            snapshots[slug] = verified_snapshot(snapshot, approval, head)
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            withdrawn[slug] = repository_id
+            print(f"Excluding {slug} from the candidate: {error}", file=sys.stderr)
+    return snapshots
 
 
-def detach_site(workspace, destination):
+def record_withdrawals(workspace, withdrawn):
+    if not withdrawn:
+        return
+    records = workspace / "withdrawn-repository-ids.json"
+    prior_ids = read_ids(records)
+    identified = {slug: repository_id for slug, repository_id in withdrawn.items() if repository_id is not None}
+    updated = {**prior_ids, **identified}
+    if updated != prior_ids:
+        write_json(records, updated, MIB)
+    for slug in withdrawn:
+        remove_snapshot(workspace, slug)
+
+
+def replace_site(workspace, published, withdrawn, *, assets=None, snapshots=()):
     site = workspace / "site"
-    if site.exists():
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        return site.rename(destination)
-    return None
+    pending = workspace / ".site-candidate"
+    pending.mkdir(mode=0o700)
+    try:
+        candidate = pending / "site"
+        write_site(candidate, assets, snapshots, previous=site, retained=published)
+        record_withdrawals(workspace, withdrawn)
+        publish_site(candidate, site)
+    finally:
+        shutil.rmtree(pending)
+
+
+def published_slugs(site):
+    return {path.parent.relative_to(site).as_posix() for path in site.glob("*/*/index.html")}
+
+
+def withdraw_published(workspace, allowlist, denied, slug, repository_id, *, remove_snapshot=True):
+    site = workspace / "site"
+    slugs = published_slugs(site)
+    withdrawn = {slug: repository_id} if remove_snapshot else {}
+    eligible_pages = verified_candidates(workspace, allowlist, denied, slugs - {slug}, withdrawn)
+    if slugs - eligible_pages.keys():
+        published = catalog_rows(site)
+        replace_site(workspace, {name: published[name] for name in eligible_pages}, withdrawn)
+    else:
+        record_withdrawals(workspace, withdrawn)
 
 
 def revoke(workspace, slug, allowlist):
     path = snapshot_path(workspace, slug)
-    recover_withdrawals(workspace)
     exclusions = workspace / "opt-outs.json"
     denied = read_ids(exclusions)
-    detached_dir = workspace / "detached-sites" / slug_path(slug)
-    detached = next(detached_dir.iterdir(), None) if detached_dir.exists() else None
     repository_id = denied.get(slug)
-    if not valid_repository_id(repository_id) and detached is not None:
-        repository_id = detached_site_id(detached)
     if not valid_repository_id(repository_id):
         try:
             if path.exists():
@@ -568,82 +699,36 @@ def revoke(workspace, slug, allowlist):
             repository_id = None
     resolved = valid_repository_id(repository_id)
     denied[slug] = repository_id if resolved else None
-    detached = detach_site(workspace, detached_dir / str(denied[slug] or 0)) or detached
     write_json(exclusions, denied, MIB)
-    if not resolved:
-        raise Refused(f"{slug}: cannot resolve the repository ID for revocation")
-    remove_snapshot(workspace, slug)
-    if detached is not None:
-        shutil.rmtree(detached)
+    withdraw_published(workspace, allowlist, denied, slug, repository_id if resolved else None,
+                       remove_snapshot=resolved)
+    require(resolved, f"{slug}: cannot resolve the repository ID for revocation")
 
 
-def recover_opt_outs(workspace):
-    exclusions = workspace / "opt-outs.json"
-    denied = read_ids(exclusions)
-    detached_sites = sorted((workspace / "detached-sites").glob("*/*/*"))
-    for detached in detached_sites:
-        slug = f"{detached.parent.parent.name}/{detached.parent.name}"
-        if not valid_repository_id(denied.get(slug)):
-            denied[slug] = detached_site_id(detached)
+def resolved_opt_outs(workspace):
+    denied = read_ids(workspace / "opt-outs.json")
     require(all(valid_repository_id(value) for value in denied.values()),
             "resolve repository IDs for pending opt-outs")
-    if detached_sites:
-        write_json(exclusions, denied, MIB)
-        for detached in detached_sites:
-            remove_snapshot(workspace, f"{detached.parent.parent.name}/{detached.parent.name}")
-            shutil.rmtree(detached)
     return denied
-
-
-def finish_withdrawal(workspace, slug, pending, previous_site=None):
-    repository_id = detached_site_id(pending)
-    if repository_id is not None:
-        records = workspace / "withdrawn-repository-ids.json"
-        prior_ids = read_ids(records)
-        if prior_ids.get(slug) != repository_id:
-            prior_ids[slug] = repository_id
-            write_json(records, prior_ids, MIB)
-    remove_snapshot(workspace, slug)
-    if previous_site is None:
-        shutil.rmtree(pending)
-    else:
-        pending.rename(previous_site)
-
-
-def recover_withdrawals(workspace):
-    pending_withdrawals = sorted((workspace / "detached-withdrawals").glob("*/*/*"))
-    for pending in pending_withdrawals:
-        slug = f"{pending.parent.parent.name}/{pending.parent.name}"
-        finish_withdrawal(workspace, slug, pending)
-    return bool(pending_withdrawals)
-
-
-def withdraw(workspace, slug, repository_id, previous_site=None):
-    # Keep the pending identity and snapshot removal distinct from permanent revocation.
-    pending = workspace / "detached-withdrawals" / slug_path(slug) / str(repository_id or 0)
-    if detach_site(workspace, pending) is None:
-        pending.mkdir(parents=True)
-        previous_site = None
-    finish_withdrawal(workspace, slug, pending, previous_site)
 
 
 def refresh_state(workspace, slug):
     repository_id = None
     current = snapshot_path(workspace, slug)
-    recover_withdrawals(workspace)
-    denied = recover_opt_outs(workspace)
+    denied = resolved_opt_outs(workspace)
+    allowlist = load_allowlist()
     try:
         snapshot = read_json(current) if current.exists() else None
         if snapshot is not None:
             repository_id = snapshot_repository_id(snapshot, slug)
-        approval = approved(slug, load_allowlist(), denied)
+        approval = approved(slug, allowlist, denied)
         require(approval, "no current production approval")
         head = eligible(slug, approval)
         if snapshot is not None:
             verified_snapshot(snapshot, approval, head)
     except (OSError, KeyError, TypeError, ValueError) as error:
         if current.exists() or (workspace / "site" / slug).exists():
-            withdraw(workspace, slug, repository_id)
+            withdraw_published(workspace, allowlist, denied, slug, repository_id)
         raise Refused(f"{slug} withdrawn locally: {error}") from error
     return approval, head, snapshot
 
@@ -693,63 +778,28 @@ def refresh(workspace, slug, binary, libraries):
     print(f"{slug} mapped at {head.commit}")
 
 
-def restage_eligible_pages(previous, site, slugs):
-    # Work on the detached output. Preserve the original viewer and published
-    # bytes for the eligible maps without opening their legacy bundles.
-    index = previous / "index.html"
-    catalog = read_bytes(index, MAX_PAGE).decode("utf-8")
-    for repo in sorted(previous.glob("*/*/index.html")):
-        slug = repo.parent.relative_to(previous).as_posix()
-        if slug not in slugs:
-            shutil.rmtree(repo.parent)
-            catalog, removed = re.subn(rf'<li><a href="/{re.escape(slug)}">[^<]*</a><p>[^<]*'
-                                       r'<time datetime="[^"]*">[^<]*</time></p></li>', "", catalog)
-            require(removed == 1, "cannot remove the withdrawn map from the staged directory")
-    index.write_text(catalog.replace('<ul class="curated-list"></ul>', '<p>No maps available.</p>'),
-                     encoding="utf-8")
-    previous.rename(site)
-
-
 def stage(workspace, assets, allowlist):
     site = workspace / "site"
-    try:
-        withdrawn = recover_withdrawals(workspace)
-        denied = recover_opt_outs(workspace)
-    except (OSError, KeyError, TypeError, ValueError):
-        invalidate_site(workspace)
-        raise
-    with tempfile.TemporaryDirectory(dir=workspace) as pending:
-        previous = Path(pending) / "site"
-        snapshots = {}
-        for path in sorted((workspace / "snapshots").glob("*/*.json")):
-            slug = f"{path.parent.name}/{path.name.removesuffix('.json')}"
-            repository_id = None
-            try:
-                approval = approved(slug, allowlist, denied)
-                snapshot = read_json(path)
-                repository_id = snapshot_repository_id(snapshot, slug)
-                require(approval, "no current approval")
-                head = eligible(slug, approval)
-                verified_snapshot(snapshot, approval, head)
-            except (OSError, KeyError, TypeError, ValueError) as error:
-                withdraw(workspace, slug, repository_id, previous)
-                withdrawn = True
-                print(f"{slug} withdrawn locally: {error}", file=sys.stderr)
-                continue
-            snapshots[slug] = snapshot
-
-        legacy = [slug for slug, snapshot in snapshots.items() if snapshot.get("bundle_version") is None]
-        if legacy:
-            message = f"Refresh before staging the current bundle version: {', '.join(legacy)}"
-            if not withdrawn:
-                raise Refused(message)
-            if previous.exists():
-                restage_eligible_pages(previous, site, snapshots.keys())
-            print(message, file=sys.stderr)
+    denied = resolved_opt_outs(workspace)
+    published = catalog_rows(site)
+    staged = published_slugs(site)
+    slugs = set(staged)
+    slugs.update(f"{path.parent.name}/{path.stem}" for path in (workspace / "snapshots").glob("*/*.json"))
+    withdrawn = {}
+    snapshots = verified_candidates(workspace, allowlist, denied, slugs, withdrawn)
+    legacy = {}
+    current = []
+    for slug, snapshot in snapshots.items():
+        if snapshot.get("bundle_version") is None:
+            legacy[slug] = published[slug] if slug in staged else None
         else:
-            invalidate_site(workspace)
-            write_site(site, assets, (load_chunks(workspace, snapshot) for snapshot in snapshots.values()))
-        return 2 if withdrawn else 0
+            current.append(snapshot)
+    if legacy:
+        print(f"Refresh before staging the current bundle version: {', '.join(legacy)}", file=sys.stderr)
+    retained = {slug: row for slug, row in legacy.items() if row is not None}
+    replace_site(workspace, retained, withdrawn, assets=assets,
+                 snapshots=(load_chunks(workspace, snapshot) for snapshot in current))
+    return 2 if withdrawn else int(bool(legacy))
 
 
 @contextlib.contextmanager
@@ -759,6 +809,11 @@ def locked_workspace(path, *, wait=False):
             "curator workspace must be private (chmod 700)")
     with (path / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # A process killed during publication can leave a private candidate or
+        # the replaced generation here. Neither is needed to retry.
+        pending = path / ".site-candidate"
+        if pending.exists():
+            shutil.rmtree(pending)
         yield
 
 
@@ -789,12 +844,7 @@ def main():
         if args.command == "refresh":
             refresh(workspace, args.slug, args.mapper, args.libraries)
             return 0
-        try:
-            allowlist = load_allowlist()
-        except (OSError, KeyError, TypeError, ValueError):
-            if args.command == "stage":
-                invalidate_site(workspace)
-            raise
+        allowlist = load_allowlist()
         if args.command == "stage":
             return stage(workspace, args.assets, allowlist)
         slug = args.slug

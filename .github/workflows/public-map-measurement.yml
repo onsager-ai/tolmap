@@ -2,7 +2,7 @@ name: Public map measurement
 
 on:
   push:
-    branches: [t3/curated-source-owned-edges-v2]
+    branches: [t3/curated-atomic-site-publication]
     paths:
       - .github/workflows/public-map-measurement.yml
       - .github/measurement/**
@@ -94,18 +94,43 @@ jobs:
         run: exec /usr/bin/python3 -I -B .github/measurement/measure.py --eligibility "$RUNNER_TEMP"
       - name: Measure Magpie, then T3 Code, then Orca if both pass
         run: bash .github/measurement/run.sh
-      - name: Verify the pinned fixture and selected-symbol references on loopback
+      - name: Verify atomic publication and both viewer generations on loopback
         if: ${{ !cancelled() && steps.browser-build.outcome == 'success' }}
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/measurement-chromium
         run: |
           python3 -B scripts/curated-maps/check.py "$RUNNER_TEMP/curated-assets"
+          # Use the actual old static generator and viewer at the last unversioned pin.
+          legacy=8dc2ae94666922f503e61f11d28c0b78a2a5855a
+          legacy_checkout="$RUNNER_TEMP/legacy-checkout"
+          mkdir "$legacy_checkout"
+          git -c http.followRedirects=false fetch --no-tags --depth=1 \
+            https://github.com/onsager-ai/tolmap.git "$legacy"
+          test "$(git rev-parse FETCH_HEAD)" = "$legacy"
+          git archive "$legacy" bindings scripts/curated-maps web/curated web/public web/src \
+            web/package.json web/tsconfig.json web/tsconfig.app.json web/tsconfig.node.json \
+            web/check-fixtures/onsager-ai__tolmap.json.gz web/check-fixtures/onsager-ai__tolmap.symbols.tar.gz \
+            data/fixtures.toml data/flask.json | tar -x -C "$legacy_checkout"
+          ln -s "$GITHUB_WORKSPACE/web/node_modules" "$legacy_checkout/web/node_modules"
+          (
+            cd "$legacy_checkout/web"
+            pnpm exec vite build --config curated/vite.config.ts --outDir "$RUNNER_TEMP/legacy-assets"
+          )
+          python3 -B "$legacy_checkout/scripts/curated-maps/curate.py" preview \
+            --assets "$RUNNER_TEMP/legacy-assets" --output "$RUNNER_TEMP/legacy-preview"
+          python3 -B scripts/curated-maps/check.py "$RUNNER_TEMP/curated-assets" \
+            --legacy-preview "$RUNNER_TEMP/legacy-preview" --legacy-workspace "$RUNNER_TEMP/legacy-workspace"
+          export CURATED_LEGACY_URL=http://127.0.0.1:8877
+          python3 -m http.server 8877 --bind 127.0.0.1 --directory "$RUNNER_TEMP/legacy-workspace/site" &
+          legacy_server=$!
+          trap 'kill "$legacy_server"' EXIT
           python3 -B scripts/curated-maps/curate.py preview --assets "$RUNNER_TEMP/curated-assets" --output "$RUNNER_TEMP/curated-preview"
           python3 -m http.server 8876 --bind 127.0.0.1 --directory "$RUNNER_TEMP/curated-preview" &
           server=$!
-          trap 'kill "$server"' EXIT
+          trap 'kill "$legacy_server" "$server"' EXIT
           for attempt in 1 2 3 4 5; do
-            curl -fsS -o /dev/null http://127.0.0.1:8876/ && break
+            curl -fsS -o /dev/null http://127.0.0.1:8876/ &&
+              curl -fsS -o /dev/null "$CURATED_LEGACY_URL/" && break
             sleep 1
           done
           mkdir -p "$RUNNER_TEMP/curated-screenshots"
