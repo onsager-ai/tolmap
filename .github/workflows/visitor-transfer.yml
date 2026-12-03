@@ -1,0 +1,99 @@
+name: Measure curated visitor transfers
+
+on:
+  push:
+    branches: [t3/visitor-transfer-measurement]
+    paths: [".github/visitor-transfer/**", ".github/workflows/visitor-transfer.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    if: ${{ !github.event.repository.private && github.ref == 'refs/heads/t3/visitor-transfer-measurement' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CANDIDATE: e05c01a92a62d056558b546d6b6bf617a6819b3d
+      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/measurement-chromium
+    steps:
+      - name: Verify the candidate and isolate the measurement sources
+        run: |
+          git init --quiet --template=
+          git -c http.followRedirects=false fetch --no-tags --depth=2 \
+            https://github.com/onsager-ai/tolmap.git "$GITHUB_SHA" "$CANDIDATE"
+          git merge-base --is-ancestor "$CANDIDATE" "$GITHUB_SHA"
+          git diff --name-only "$CANDIDATE" "$GITHUB_SHA" | awk '
+            !/^\.github\/(visitor-transfer\/|workflows\/visitor-transfer\.yml$)/ {print; bad=1}
+            END {exit bad}'
+          git checkout --detach "$GITHUB_SHA"
+          printf 'Measurement %s\nCandidate %s\n' "$GITHUB_SHA" "$CANDIDATE"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.21.0"
+      - name: Build the exact candidate mapper
+        run: |
+          export LEIDEN_PREFIX="$RUNNER_TEMP/leiden"
+          rustc -Vv
+          printf 'runner image=%s version=%s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          bash scripts/install-leiden.sh "$LEIDEN_PREFIX" >"$RUNNER_TEMP/leiden-build.log" 2>&1 || {
+            tail -60 "$RUNNER_TEMP/leiden-build.log"
+            exit 1
+          }
+          cargo build --locked --release --bin tolmap
+      - name: Install the reviewed Bubblewrap launcher configuration
+        run: |
+          sudo apt-get install -y apparmor bubblewrap
+          if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1 ]; then
+            sudo apparmor_parser -r <<'PROFILE'
+          abi <abi/4.0>,
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          fi
+      - name: Build the integrated static viewer and install Chromium
+        working-directory: web
+        run: |
+          node --version
+          corepack enable
+          corepack prepare pnpm@9.15.9 --activate
+          pnpm install --frozen-lockfile
+          pnpm exec tsc --project tsconfig.app.json --noEmit
+          pnpm exec vite build --config curated/vite.config.ts --outDir "$RUNNER_TEMP/curated-assets"
+          pnpm exec playwright install --with-deps --only-shell chromium
+      - name: Verify the release export limit and withdrawal of a corrupt snapshot
+        run: python3 -I -B .github/curated-release/check.py "$RUNNER_TEMP/curated-assets"
+      - name: Confirm approved public repository identities and source pins
+        env:
+          CURATED_ELIGIBILITY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          install -d -m 700 "$RUNNER_TEMP/curated-release"
+          python3 -I -B .github/curated-release/prepare.py eligibility "$RUNNER_TEMP/curated-release/pins.json"
+      - name: Build and smoke-test the release under the candidate's resource bounds
+        run: |
+          # Retain the release runner and its bounds. Change only the route
+          # guard of the outer invocation for this separate public workflow.
+          sed -e 's@t3/prepare-tests-included-v1-publish@t3/visitor-transfer-measurement@g' \
+              -e 's@workflows/curated-release.yml@workflows/visitor-transfer.yml@g' \
+              .github/curated-release/run.sh > "$RUNNER_TEMP/visitor-build.sh"
+          bash "$RUNNER_TEMP/visitor-build.sh" "$RUNNER_TEMP/curated-release"
+      - name: Recheck public pin eligibility
+        env:
+          CURATED_ELIGIBILITY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -I -B .github/curated-release/prepare.py eligibility "$RUNNER_TEMP/curated-release/pins.json"
+      - name: Measure isolated map visits over loopback
+        run: |
+          release="$RUNNER_TEMP/curated-release/workspace"
+          python3 -I -B .github/visitor-transfer/serve.py "$release/site" &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for attempt in {1..20}; do
+            if curl --disable -fsS -o /dev/null http://127.0.0.1:8878/; then break; fi
+            sleep 0.25
+          done
+          timeout --kill-after=2s 540s node .github/visitor-transfer/measure.mjs http://127.0.0.1:8878 "$release"
+      - name: Remove the runner-only release and profiles
+        if: ${{ always() }}
+        run: rm -rf -- "$RUNNER_TEMP/curated-release"
