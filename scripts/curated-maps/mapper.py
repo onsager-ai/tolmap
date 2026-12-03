@@ -6,8 +6,11 @@ import os
 from pathlib import Path
 import re
 import resource
+import select
+import struct
 import subprocess
 import sys
+import time
 
 
 MIB = 1024 * 1024
@@ -15,6 +18,9 @@ MAX_FILES = 1000
 MAX_SOURCE = 25 * MIB
 MAX_PAGE = 20 * MIB
 MAX_SCRATCH = 32 * MIB
+PART_BYTES = MIB
+MAGIC = b"TOLMAP1\n"
+END = 2**32 - 1
 MARKER = ".tolmap-opt-out"
 EXTENSIONS = {".py": "py", ".go": "go", ".ts": "ts", ".tsx": "ts", ".rs": "rs"}
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -36,7 +42,7 @@ def sha(value):
 
 def safe_source_path(value):
     require(
-        len(value.encode()) <= 512
+        isinstance(value, str) and len(value.encode()) <= 512
         and all(part not in ("", ".", "..", ".git") for part in value.split("/"))
         and "\\" not in value and all(ord(char) >= 32 and ord(char) != 127 for char in value),
         "unsafe eligible source path",
@@ -120,7 +126,7 @@ def mapping_limits():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
-def map_offline(binary, libraries, source, languages):
+def map_offline(binary, libraries, source, languages, *, launch=subprocess.Popen):
     """Run the trusted mapper and return its bounded artifact stream."""
     require(sys.platform == "linux" and os.geteuid() != 0, "a non-root Linux sandbox is required")
     require(binary.is_file() and libraries.is_dir(), "trusted mapper and library directory required")
@@ -139,28 +145,107 @@ def map_offline(binary, libraries, source, languages):
     ]
     for language in languages:
         command += ["--lang", language]
-    # The writable filesystem is one bounded tmpfs, including build outputs
-    # and temporary files. Stdout goes to an anonymous in-memory file, also
-    # subject to RLIMIT_FSIZE. Discard it if the process fails.
-    with os.fdopen(os.memfd_create("curated-map", os.MFD_CLOEXEC), "rb") as exported:
-        subprocess.run(command, check=True, timeout=60, preexec_fn=mapping_limits,
-                       stdin=subprocess.DEVNULL, stdout=exported, env={"PATH": "/usr/bin:/bin"})
-        exported.seek(0)
-        data = exported.read(MAX_PAGE + 1)
-    require(len(data) <= MAX_PAGE, "map and symbols exceed page size limit")
-    return data
+    # No writable host filesystem is mounted. A pipe transports individual
+    # frames, each smaller than RLIMIT_FSIZE, with independent receiver bounds.
+    with launch(command, preexec_fn=mapping_limits, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, env={"PATH": "/usr/bin:/bin"}) as process:
+        deadline = time.monotonic() + 60
+        eof = False
+
+        def read(size):
+            nonlocal eof
+            data = bytearray()
+            while len(data) < size:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+                    raise subprocess.TimeoutExpired(command, 60)
+                part = os.read(process.stdout.fileno(), size - len(data))
+                if not part:
+                    eof = True
+                    break
+                data.extend(part)
+            return bytes(data)
+
+        try:
+            bundle = receive_bundle(read)
+            status = process.wait(timeout=max(0, deadline - time.monotonic()))
+        except BaseException:
+            # A mapper that exits before producing a stream should retain its
+            # process error. A live producer of invalid frames is terminated.
+            try:
+                status = process.wait(timeout=max(0, deadline - time.monotonic())) if eof else process.poll()
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
+            if status:
+                raise subprocess.CalledProcessError(status, command) from None
+            if status is None:
+                process.kill()
+            raise
+        if status:
+            raise subprocess.CalledProcessError(status, command)
+    return bundle
 
 
-def snapshot_from_build(payload):
-    require(len(payload) <= MAX_PAGE, "map and symbols exceed page size limit")
-    data = json.loads(payload)
-    require(type(data) is dict and data.keys() == {"map", "symbols"}, "invalid mapper output")
-    map_doc, symbols = data["map"], data["symbols"]
-    require(type(map_doc) is dict and type(symbols) is dict
-            and type(map_doc.get("F")) is list and 0 < len(map_doc["F"]) <= MAX_FILES
-            and type(map_doc.get("districts")) is dict, "map exceeds file limit or is invalid")
-    require(map_doc["districts"].keys() == symbols.keys(), "missing or unexpected district symbols")
-    for district, symbol_doc in symbols.items():
-        require(type(symbol_doc) is dict and type(symbol_doc.get("district")) is int
-                and str(symbol_doc["district"]) == district, "symbols do not match map districts")
-    return data
+def receive_bundle(read):
+    require(read(len(MAGIC)) == MAGIC, "missing mapper export header")
+    parts = {}
+    previous = -1
+    total = 0
+    while True:
+        header = read(8)
+        require(len(header) == 8, "incomplete mapper frame header")
+        component, size = struct.unpack(">II", header)
+        if component == END:
+            require(size == 0 and not read(1), "extra mapper output")
+            break
+        require(component >= previous and 0 < size <= PART_BYTES,
+                "invalid mapper frame order or size")
+        if component != previous:
+            require(len(parts) <= MAX_FILES, "too many map components")
+            parts[component] = []
+        else:
+            require(len(parts[component][-1]) == PART_BYTES, "short non-final mapper frame")
+        total += size
+        require(total <= MAX_SCRATCH, "map export exceeds total byte limit")
+        chunk = read(size)
+        require(len(chunk) == size, "incomplete mapper frame")
+        parts[component].append(chunk)
+        previous = component
+    return validate_bundle(parts)
+
+
+def validate_bundle(parts, *, legacy=False):
+    """Validate one JSON component at a time and retain its bounded parts."""
+    require(0 in parts and len(parts) <= MAX_FILES + 1, "invalid map component count")
+    total = 0
+    for shards in parts.values():
+        require(shards and all(len(part) == PART_BYTES for part in shards[:-1])
+                and 0 < len(shards[-1]) <= PART_BYTES, "invalid map component sizes")
+        total += sum(map(len, shards))
+        require(total <= MAX_SCRATCH, "map export exceeds total byte limit")
+    doc = json.loads(b"".join(parts[0]))
+    require(type(doc) is dict and type(doc.get("F")) is list and type(doc.get("N")) is list
+            and 0 < len(doc["F"]) == len(doc["N"]) <= MAX_FILES
+            and type(doc.get("districts")) is dict, "map exceeds file limit or is invalid")
+    files = set()
+    district_files = {}
+    for index, (path, row) in enumerate(zip(doc["F"], doc["N"])):
+        safe_source_path(path)
+        require(path not in files and type(row) is list and len(row) == 11
+                and type(row[0]) is int and 0 <= row[0] < END - 1,
+                "invalid map file or district")
+        files.add(path)
+        district_files.setdefault(row[0] + 1, []).append(index)
+    require({str(component - 1) for component in district_files} == doc["districts"].keys(),
+            "mapped files do not match map districts")
+    require((legacy and parts.keys() == {0}) or parts.keys() == {0, *district_files},
+            "missing or unexpected district symbols")
+    for component, shards in parts.items():
+        if component:
+            symbol_doc = json.loads(b"".join(shards))
+            require(type(symbol_doc) is dict and type(symbol_doc.get("district")) is int
+                    and symbol_doc["district"] == component - 1
+                    and symbol_doc.get("files") == district_files[component],
+                    "symbols do not match map districts")
+    return parts

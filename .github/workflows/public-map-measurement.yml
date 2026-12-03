@@ -2,12 +2,13 @@ name: Public map measurement
 
 on:
   push:
-    branches: [t3/bound-symbol-spooling]
+    branches: [t3/chunked-map-export-viewer]
     paths:
       - .github/workflows/public-map-measurement.yml
       - .github/measurement/**
       - scripts/curated-maps/**
       - src/**
+      - web/**
       - Cargo.toml
       - Cargo.lock
 
@@ -23,28 +24,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          path: reviewed-mapper
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          ref: 3dd4e950357aa9572ba881cd258bf3560e14b182
-          path: reviewed-viewer
-          persist-credentials: false
-      - name: Record reviewed inputs before building
-        run: |
-          for checkout in reviewed-mapper reviewed-viewer; do
-            test -z "$(git -C "$checkout" status --porcelain)"
-            printf '%s=%s\n' "$checkout" "$(git -C "$checkout" rev-parse HEAD)"
-          done
+      - name: Record integrated input
+        run: git rev-parse HEAD
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
           node-version: "24.21.0"
       - name: Check and build the Tolmap mapper
-        working-directory: reviewed-mapper
         run: |
           export LEIDEN_PREFIX="$RUNNER_TEMP/leiden"
           cargo fmt --all -- --check
@@ -53,8 +39,7 @@ jobs:
             exit 1
           }
           cargo test --locked --release --lib spool
-          git apply --check ../.github/measurement/mapper-diagnostics.patch
-          git apply ../.github/measurement/mapper-diagnostics.patch
+          cargo test --locked --release --bin tolmap curated
           cargo build --locked --release --bin tolmap
       - name: Install the reviewed Bubblewrap launcher configuration
         run: |
@@ -68,12 +53,11 @@ jobs:
           PROFILE
           fi
       - name: Check staging, failure recovery, and byte-identical sandbox builds
-        working-directory: reviewed-mapper
         run: python3 -I -B -c 'import runpy, sys; sys.path.insert(0, "scripts/curated-maps"); runpy.run_path("scripts/curated-maps/check_mapper.py", run_name="__main__")' --mapper target/release/tolmap --libraries "$RUNNER_TEMP/leiden/lib"
-      - name: Build the reviewed static viewer and install Chromium
+      - name: Build the integrated static viewer and install Chromium
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/measurement-chromium
-        working-directory: reviewed-viewer/web
+        working-directory: web
         run: |
           corepack enable
           corepack prepare pnpm@9.15.9 --activate

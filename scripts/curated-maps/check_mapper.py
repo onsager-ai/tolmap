@@ -3,7 +3,9 @@
 import argparse
 import hashlib
 import io
+import json
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 
@@ -72,10 +74,10 @@ def check_input(root):
     })))
 
 
-def check_mapping(root, binary, libraries):
-    source = root / "synthetic"
-    source.mkdir()
-    well_known = "apps/marketing/src/pages/.well-known/security.txt.ts"
+WELL_KNOWN = "apps/marketing/src/pages/.well-known/security.txt.ts"
+
+
+def synthetic_sources():
     blobs = {
         "services/core/go.mod": b"module example.com/curated\n",
         "services/core/cmd/main.go": (
@@ -90,7 +92,10 @@ def check_mapping(root, binary, libraries):
         ),
         "frontend/src/target.ts": b"export const target = 1;\n",
         "frontend/package.json": b"{}",
-        well_known: b"export const security = 1;\n",
+        WELL_KNOWN: b"export const security = 1;\n",
+        "frontend/src/comment-only.ts": b"// Documents a reserved entry point.\n",
+        "frontend/src/empty.ts": b"",
+        "frontend/src/fixture.test.ts": b"export const test = 1;\n",
         ".repos/mirror/copied.ts": b"export const copied = 1;\n",
     }
     for index in range(12):
@@ -100,13 +105,20 @@ def check_mapping(root, binary, libraries):
             f"def measure{index}(value):\n"
             f"    return value if value > {index} else measure{next_file}(value + 1)\n"
         ).encode()
+    return blobs
+
+
+def check_mapping(root, binary, libraries):
+    source = root / "synthetic"
+    source.mkdir()
+    blobs = synthetic_sources()
     languages = ["py", "go", "ts"]
     wanted = mapper.approved_sources(mapper.source_files(source_tree(blobs)), languages)
     assert set(wanted) == blobs.keys() - {"frontend/package.json", ".repos/mirror/copied.ts"}
     altered = {**blobs, "services/core/go.mod": b"module example.com/altered\n"}
     refuses(lambda: mapper.stage_blobs(blob_stream(wanted, altered), source, wanted))
     mapper.stage_blobs(blob_stream(wanted, blobs), source, wanted)
-    assert (source / well_known).is_file() and not (source / ".repos").exists()
+    assert (source / WELL_KNOWN).is_file() and not (source / ".repos").exists()
     first = mapper.map_offline(binary, libraries, source, languages)
     try:
         mapper.map_offline(binary, libraries, root, ["rs"])
@@ -116,13 +128,50 @@ def check_mapping(root, binary, libraries):
         raise AssertionError("mapper accepted a tree without Rust source")
     second = mapper.map_offline(binary, libraries, source, languages)
     assert first == second
-    snapshot = mapper.snapshot_from_build(first)
-    files = snapshot["map"]["F"]
-    assert len(files) == 17 and snapshot["symbols"] and well_known in files
+    doc = json.loads(b"".join(first[0]))
+    files = doc["F"]
+    assert len(files) == 19 and len(first) > 1 and WELL_KNOWN in files
+    assert doc["excluded_tests"] == 1 and "frontend/src/fixture.test.ts" not in files
     assert not any(path.startswith(".repos/") for path in files)
-    imports = {(files[a], files[b]) for a, b in snapshot["map"]["E"]}
+    for path in ("frontend/src/comment-only.ts", "frontend/src/empty.ts"):
+        assert doc["C"][files.index(path)] == 0
+    imports = {(files[a], files[b]) for a, b in doc["E"]}
     assert ("services/core/cmd/main.go", "services/core/lib/measure.go") in imports
     assert ("frontend/src/main.ts", "frontend/src/target.ts") in imports
+
+
+def check_transfer():
+    end = struct.pack(">II", mapper.END, 0)
+
+    def frame(component, data):
+        return struct.pack(">II", component, len(data)) + data
+
+    map_doc = {"F": ["code.ts"], "N": [[0] * 11], "districts": {"0": {}},
+               "padding": "x" * (mapper.PART_BYTES + 1)}
+    district = {"district": 0, "files": [0], "padding": "x" * mapper.MAX_PAGE}
+    frames = []
+    for component, doc in enumerate((map_doc, district)):
+        data = json.dumps(doc).encode()
+        frames.extend(frame(component, data[i:i + mapper.PART_BYTES])
+                      for i in range(0, len(data), mapper.PART_BYTES))
+    wire = mapper.MAGIC + b"".join(frames) + end
+    received = mapper.receive_bundle(io.BytesIO(wire).read)
+    assert len(received[0]) == 2 and len(received[1]) == 21
+    assert len(wire) > mapper.MAX_PAGE and all(len(part) <= mapper.PART_BYTES
+                                               for parts in received.values() for part in parts)
+    for bad_stream in (
+        mapper.MAGIC + struct.pack(">II", 0, mapper.PART_BYTES + 1),
+        mapper.MAGIC + b"".join(frames[:-1]) + end,
+        mapper.MAGIC + frames[0] + frame(1, b"{}") + frames[1] + end,
+        wire + b"x",
+    ):
+        try:
+            mapper.receive_bundle(io.BytesIO(bad_stream).read)
+        except (mapper.Refused, json.JSONDecodeError):
+            continue
+        raise AssertionError("invalid chunk stream was accepted")
+    over = frame(0, b"x" * mapper.PART_BYTES) * (mapper.MAX_SCRATCH // mapper.PART_BYTES + 1)
+    refuses(lambda: mapper.receive_bundle(io.BytesIO(mapper.MAGIC + over + end).read))
 
 
 if __name__ == "__main__":
@@ -133,6 +182,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         check_input(root)
+        check_transfer()
         print("Source limits and blob verification passed", flush=True)
         check_mapping(root, args.mapper.resolve(strict=True), args.libraries.resolve(strict=True))
     print("Two sandboxed builds produced byte-identical artifacts with Go and TS local imports")

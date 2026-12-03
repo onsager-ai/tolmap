@@ -72,6 +72,20 @@ T3 Code staged the pinned `.well-known` route. Its staging counts reconcile as *
 
 The standard public Ubuntu 24.04 runner had four vCPUs. Its one-minute host load was 1.19 before Magpie, 0.97 before T3 Code, and 0.92 at the end. The guarded block used 79.705 CPU-seconds in 95 seconds, peaked at 679,907,328 bytes of charged memory and recorded zero OOM kills. Outer `time` reported the Bubblewrap launcher (2,240 KiB RSS, 0.00 CPU seconds for each mapper). Mapper-process CPU and RSS therefore remain unmeasured. The experiment cost **$0** on standard public Actions and used a runner-only loopback preview. Pages had **$0** incurred, with no deployment. Git repositories, map exports, and the preview tree stayed on the disposable runner. [CI evidence][fix-job]
 
+## Magpie omission audit
+
+A bounded GitHub tree read at the pinned Magpie commit matched the collector’s directory and filename predicates against the staged set. The first non-test directory exclusion takes precedence because the extractor counts tests with a second walk that still applies all other directory rules.
+
+| Disposition of staged source | Paths |
+| --- | ---: |
+| Go test files | 5,742 |
+| Go paths under `third_party` | 28 |
+| TypeScript fixture under `testdata` | 1 |
+| Eligible after collection | 2,399 |
+| **Total** | **8,170** |
+
+The eligible count is 2,397 Go, one Python, and one TypeScript file, matching the prior map’s per-language totals. The Go exclusions under `third_party` are under `jsonschema` and `yaml.v3`. The TypeScript fixture is under `internal/plugin/testdata/pi`. Three Go resolver metadata files are separate from the 8,170 source paths. These counts establish enumeration-level attribution. The integrated workflow verifies the staged-to-map partition against actual graph and layout counts and measures each exported component and both navigation paths. [Pinned tree][magpie] · [Previous mapper job][fix-job]
+
 [baseline]: https://github.com/onsager-ai/tolmap/tree/3d5b1b944f89558f969ffc246106ca50a78ccbf4
 [original]: https://github.com/onsager-ai/tolmap/actions/runs/47143035621/job/144383434356
 [job]: https://github.com/onsager-ai/tolmap/actions/runs/47148021674/job/144401359321

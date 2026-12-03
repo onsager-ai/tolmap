@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { performance } from "node:perf_hooks";
 
-const require = createRequire(new URL("../../reviewed-viewer/web/package.json", import.meta.url));
+const require = createRequire(new URL("../../web/package.json", import.meta.url));
 const { chromium } = require("playwright");
-const [base, slug] = process.argv.slice(2);
+const [base, slug, navigationFile] = process.argv.slice(2);
+const navigationData = JSON.parse(await readFile(navigationFile, "utf8"));
 const browser = await chromium.launch();
 const path = `/${slug}/`;
 console.log(JSON.stringify({ slug, chromium: browser.version(), origin: "runner loopback" }));
@@ -39,6 +41,8 @@ try {
     });
     page.setDefaultTimeout(7500);
     const errors = [];
+    const requests = [];
+    page.on("request", (request) => requests.push(new URL(request.url()).pathname));
     page.on("pageerror", (error) => errors.push(error.name));
     await page.route("**/*", (route) => {
       if (!route.request().url().startsWith(base + "/") || route.request().method() !== "GET") {
@@ -68,20 +72,15 @@ try {
       console.log(JSON.stringify({ slug, width, ready_ms: ready, ...navigation }));
 
       phase = "select a district on the map";
-      const { landmarkRoutes, mappedFiles } = await page.evaluate(() => {
-        const map = JSON.parse(document.getElementById("curated-data").textContent).map;
-        return {
-          landmarkRoutes: map.L.map(([index]) => ({ district: `d:${map.N[index][0]}`, file: map.F[index] })),
-          mappedFiles: map.F.length,
-        };
-      });
+      const { landmarks: landmarkRoutes, mapped_files: mappedFiles, overview_parts: overviewParts } = navigationData;
       assert(landmarkRoutes.length > 0);
-      const searchControls = await page.getByRole("searchbox").count()
-        + await page.getByRole("button", { name: /search|find/i }).count();
+      const startup = requests.filter((pathname) => pathname.startsWith(path + "chunks/"));
+      assert.equal(startup.length, overviewParts);
+      assert(startup.every((pathname) => /\/map-\d+\.part$/.test(pathname)));
       console.log(JSON.stringify({
-        slug, width, mapped_files: mappedFiles, landmark_routes: new Set(landmarkRoutes.map(({ file }) => file)).size,
+        slug, width, mapped_files: mappedFiles, overview_requests: startup.length, startup_district_requests: 0,
+        landmark_routes: new Set(landmarkRoutes.map(({ file }) => file)).size,
         landmark_districts: new Set(landmarkRoutes.map(({ district }) => district)).size,
-        search_controls: searchControls,
       }));
       const svg = page.locator("svg.map-svg");
       await svg.scrollIntoViewIfNeeded();
@@ -104,10 +103,32 @@ try {
       await page.getByRole("article", { name: "File details" })
         .getByRole("heading", { name: file, exact: true }).waitFor();
       console.log(JSON.stringify({
-        slug, width, named_file: file, route: "Map district, district landmark list", actions: 2,
-        search_controls: searchControls,
+        slug, width, named_file: file, route: "Map district, district landmark list", actions: 2, [phone ? "taps" : "clicks"]: 2,
         landmark_to_details_ms: Math.round(performance.now() - namedStart),
         interaction_ms: Math.round(performance.now() - interactionStart),
+      }));
+      phase = "find a named non-landmark";
+      namedFile = navigationData.regular;
+      assert(!landmarkRoutes.some(({ file }) => file === namedFile));
+      const search = page.getByRole("searchbox", { name: "Find a file" });
+      const searchStart = performance.now();
+      if (phone) await search.tap();
+      else await search.click();
+      await page.keyboard.insertText(namedFile);
+      const match = page.getByRole("list", { name: "Matching files" })
+        .getByRole("button", { name: namedFile, exact: true });
+      await match.waitFor();
+      const matchReady = performance.now();
+      if (phone) await match.tap();
+      else await match.click();
+      await page.getByRole("article", { name: "File details" })
+        .getByRole("heading", { name: namedFile, exact: true }).waitFor();
+      console.log(JSON.stringify({
+        slug, width, named_file: namedFile, route: "Find a file, exact result", landmark: false,
+        actions: 3, [phone ? "taps" : "clicks"]: 2, text_entries: 1,
+        result_ms: Math.round(matchReady - searchStart),
+        action_to_details_ms: Math.round(performance.now() - matchReady),
+        interaction_ms: Math.round(performance.now() - searchStart),
       }));
       assert.deepEqual(errors, []);
     } catch (error) {

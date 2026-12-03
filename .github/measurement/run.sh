@@ -36,13 +36,14 @@ measure() {
       /usr/bin/time -o "$work/browser.time" \
         -f 'browser wall_s=%e user_s=%U sys_s=%S largest_rss_KiB=%M exit=%x' \
         timeout --kill-after=1s 90s "$node" .github/measurement/browser.mjs \
-        http://127.0.0.1:8876 "$(cat "$work/slug")" || result=$?
+        http://127.0.0.1:8876 "$(cat "$work/slug")" "$work/navigation.json" || result=$?
       kill "$server"
       wait "$server" 2>/dev/null || true
     else
       echo 'Loopback server exited before the browser could run.'
       result=1
     fi
+    rm -f -- "$work/navigation.json"
     if [[ $result == 0 ]]; then echo 'browser complete' >"$work/phase"; fi
   fi
   rm -rf -- "$work/site" || return 1
@@ -68,7 +69,7 @@ if [[ ${1:-} == --bounded ]]; then
 fi
 
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
-[[ ${GITHUB_REPOSITORY:-} == onsager-ai/tolmap && ${GITHUB_REF_NAME:-} == t3/bound-symbol-spooling ]]
+[[ ${GITHUB_REPOSITORY:-} == onsager-ai/tolmap && ${GITHUB_REF_NAME:-} == t3/chunked-map-export-viewer ]]
 cd "$GITHUB_WORKSPACE"
 cgroot=/sys/fs/cgroup
 [[ $(stat -fc '%T' "$cgroot") == cgroup2fs ]]

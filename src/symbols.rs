@@ -174,7 +174,7 @@ pub(crate) struct SymbolSpool {
     segment_bytes: u64,
     len: u64,
     compressed: bool,
-    index: BTreeMap<String, (u64, usize)>,
+    index: BTreeMap<String, (u64, usize, usize)>,
     /// `--refs scip` reference data for the languages that took the SCIP
     /// path, set by extraction once the fallback gate has run.
     pub(crate) scip: Option<ScipSymbolRefs>,
@@ -195,6 +195,11 @@ pub(crate) struct ScipSymbolRefs {
 }
 
 impl SymbolSpool {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn storage_size(&self) -> (u64, usize) {
+        (self.len, self.segments.len())
+    }
+
     pub(crate) fn new(compressed: bool) -> Self {
         Self {
             segments: Vec::new(),
@@ -224,6 +229,7 @@ impl SymbolSpool {
         // temporary byte buffer drops before the next source file is parsed.
         let started = Instant::now();
         let mut bytes = serde_json::to_vec(record)?;
+        let decoded_len = bytes.len();
         if self.compressed {
             // Field names and repeated identifiers dominate large JSON spool
             // records. Compress only under the curated tmpfs budget.
@@ -251,13 +257,14 @@ impl SymbolSpool {
             remaining = &remaining[count..];
             self.len += count as u64;
         }
-        self.index.insert(name.to_owned(), (start, bytes.len()));
+        self.index
+            .insert(name.to_owned(), (start, bytes.len(), decoded_len));
         timings.write += started.elapsed();
         Ok(())
     }
 
     fn take(&mut self, name: &str) -> Result<Option<ParsedSymbols>> {
-        let Some((mut start, len)) = self.index.remove(name) else {
+        let Some((mut start, len, decoded_len)) = self.index.remove(name) else {
             return Ok(None);
         };
         // serde_json's stream parser asks the File for many tiny reads.
@@ -277,7 +284,10 @@ impl SymbolSpool {
         }
         if self.compressed {
             let mut decoded = Vec::new();
-            DeflateDecoder::new(bytes.as_slice()).read_to_end(&mut decoded)?;
+            DeflateDecoder::new(bytes.as_slice())
+                .take(decoded_len as u64 + 1)
+                .read_to_end(&mut decoded)?;
+            ensure!(decoded.len() == decoded_len, "symbol spool length mismatch");
             bytes = decoded;
         }
         Ok(Some(serde_json::from_slice(&bytes).with_context(|| {
@@ -2286,18 +2296,48 @@ pub(crate) fn write_sibling_with_progress(
     spool: SymbolSpool,
     progress: &crate::progress::Progress,
 ) -> Result<()> {
-    write_symbol_outputs(repo, nodes, map_path, spool, progress, true)
+    let map: MapDocument = serde_json::from_slice(&fs::read(map_path)?)?;
+    let document = mapped_symbols(repo, nodes, &map, spool, progress)?;
+    let output = map_path.with_extension("symbols.json");
+    let write_stage = progress.stage(crate::progress::StageId::Write, None);
+    let temporary = map_path.with_extension("symbols.json.tmp");
+    let district_dir = map_path.with_extension("symbols");
+    let temporary_dir = map_path.with_extension("symbols.tmp");
+    if temporary_dir.exists() {
+        fs::remove_dir_all(&temporary_dir)?;
+    }
+    fs::create_dir(&temporary_dir)?;
+    for key in map.districts.keys() {
+        let id = key
+            .parse::<usize>()
+            .with_context(|| format!("invalid district {key}"))?;
+        let response = document
+            .district(&map, id)
+            .with_context(|| format!("missing district {id}"))?;
+        let bytes = serde_json::to_vec(&response)?;
+        let file = temporary_dir.join(format!("{id}.json"));
+        fs::write(&file, &bytes).with_context(|| format!("write {}", file.display()))?;
+        write_stage.advance(bytes.len() as u64);
+    }
+    let bytes = serde_json::to_vec(&document)?;
+    fs::write(&temporary, &bytes)?;
+    write_stage.advance(bytes.len() as u64);
+    fs::rename(&temporary, &output)?;
+    if district_dir.exists() {
+        fs::remove_dir_all(&district_dir)?;
+    }
+    fs::rename(&temporary_dir, &district_dir)?;
+    write_stage.finish();
+    Ok(())
 }
 
-pub(crate) fn write_symbol_outputs(
+pub(crate) fn mapped_symbols(
     repo: &Path,
     nodes: &[SourceNode],
-    map_path: &Path,
+    map: &MapDocument,
     spool: SymbolSpool,
     progress: &crate::progress::Progress,
-    write_combined: bool,
-) -> Result<()> {
-    let map: MapDocument = serde_json::from_slice(&fs::read(map_path)?)?;
+) -> Result<SymbolsDocument> {
     // The map pipeline removes generated files after extraction has spooled
     // symbols. Build the sibling against exactly the surviving map order;
     // excluded records stay unused in the spool and receive no symbol ids.
@@ -2328,44 +2368,10 @@ pub(crate) fn write_symbol_outputs(
         crate::progress::StageId::SymbolCards,
         Some(nodes.len() as u64),
     );
-    crate::symbol_cards::attach_with_progress(&map, &mut document, Some(&cards_stage))?;
+    crate::symbol_cards::attach_with_progress(map, &mut document, Some(&cards_stage))?;
     cards_stage.set(nodes.len() as u64);
     cards_stage.finish();
-    let output = map_path.with_extension("symbols.json");
-    let write_stage = progress.stage(crate::progress::StageId::Write, None);
-    let temporary = map_path.with_extension("symbols.json.tmp");
-    let district_dir = map_path.with_extension("symbols");
-    let temporary_dir = map_path.with_extension("symbols.tmp");
-    if temporary_dir.exists() {
-        fs::remove_dir_all(&temporary_dir)?;
-    }
-    fs::create_dir(&temporary_dir)?;
-    for key in map.districts.keys() {
-        let id = key
-            .parse::<usize>()
-            .with_context(|| format!("invalid district {key}"))?;
-        let response = document
-            .district(&map, id)
-            .with_context(|| format!("missing district {id}"))?;
-        let bytes = serde_json::to_vec(&response)?;
-        let byte_count = bytes.len() as u64;
-        let file = temporary_dir.join(format!("{id}.json"));
-        fs::write(&file, bytes).with_context(|| format!("write {}", file.display()))?;
-        write_stage.advance(byte_count);
-    }
-    if write_combined {
-        let bytes = serde_json::to_vec(&document)?;
-        let byte_count = bytes.len() as u64;
-        fs::write(&temporary, bytes)?;
-        write_stage.advance(byte_count);
-        fs::rename(&temporary, &output)?;
-    }
-    if district_dir.exists() {
-        fs::remove_dir_all(&district_dir)?;
-    }
-    fs::rename(&temporary_dir, &district_dir)?;
-    write_stage.finish();
-    Ok(())
+    Ok(document)
 }
 
 impl SymbolsDocument {

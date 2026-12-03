@@ -10,9 +10,42 @@ import type { DistrictSymbols, MapDocument } from "@/types";
 import "@/index.css";
 import "./style.css";
 
-interface Snapshot {
-  map: MapDocument;
-  symbols: Record<string, DistrictSymbols>;
+interface MapIndex {
+  root: string;
+  mapParts: number;
+  hierarchical: boolean;
+}
+
+const PART_BYTES = 1024 * 1024;
+const MAX_PARTS = 32;
+
+async function loadParts<T>(root: string, name: string, count: number): Promise<T> {
+  if (!Number.isInteger(count) || count < 1 || count > MAX_PARTS) {
+    throw new Error("Invalid map part count");
+  }
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const text: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const response = await fetch(`${root}${name}-${i}.part`);
+    if (!response.ok || !response.body) throw new Error("Map data unavailable");
+    const reader = response.body.getReader();
+    let size = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > PART_BYTES) {
+        await reader.cancel();
+        throw new Error("Map part exceeds its size limit");
+      }
+      text.push(decoder.decode(value, { stream: true }));
+    }
+    if (size === 0 || (i < count - 1 && size !== PART_BYTES)) {
+      throw new Error("Incomplete map part");
+    }
+  }
+  text.push(decoder.decode());
+  return JSON.parse(text.join("")) as T;
 }
 
 type Selection =
@@ -22,22 +55,35 @@ type Selection =
 const margins = { left: 14, right: 14, top: 18, bottom: 60 };
 const insets = { frame: margins, safe: margins, centreInSafe: true };
 
-function CuratedMap({ map: doc, symbols }: Snapshot) {
+function CuratedMap({ doc, index }: { doc: MapDocument; index: MapIndex }) {
   const canvas = useRef<MapCanvasHandle>(null);
   const [selected, setSelected] = useState<Selection | null>(null);
+  const [districtSymbols, setDistrictSymbols] = useState<ReadonlyMap<number, DistrictSymbols>>(() => new Map());
+  const [failedDistrict, setFailedDistrict] = useState<number | null>(null);
+  const pending = useRef(new Set<number>());
+  const [query, setQuery] = useState("");
   const layout = useMemo(() => buildPackageLayout(doc), [doc]);
   const districts = useMemo(() => districtIndexDistrictIds(doc), [doc]);
-  const districtSymbols = useMemo(
-    () => new Map(Object.entries(symbols).map(([district, data]) => [Number(district), data])),
-    [symbols],
-  );
+  const matches = useMemo(() => {
+    const term = query.trim().toLowerCase();
+    if (!term) return [];
+    const exact = doc.F.findIndex((path) => path.toLowerCase() === term);
+    if (exact >= 0) return [exact];
+    const rows = [];
+    for (let i = 0; i < doc.F.length; i++) {
+      if (doc.F[i].toLowerCase().includes(term)) rows.push(i);
+      if (rows.length === 20) break;
+    }
+    return rows;
+  }, [doc, query]);
   const file = selected && "file" in selected ? selected.file : null;
   const district = selected && "district" in selected ? selected.district : null;
   const selectedDistrict = file == null ? district : D_(doc, file);
   const symbol = selected && "file" in selected ? selected.symbol ?? null : null;
   const global = selected && "file" in selected ? selected.global ?? null : null;
-  const detailSymbols = selectedDistrict == null ? undefined : districtSymbols.get(selectedDistrict);
-  const hierSymbol = global == null ? undefined : detailSymbols?.symbols[detailSymbols.symbol_indices.indexOf(global)];
+  const hierSymbol = global == null ? undefined : [...districtSymbols.values()]
+    .map((data) => data.symbols[data.symbol_indices.indexOf(global)])
+    .find((row) => row !== undefined);
   const legacySymbol = file != null && symbol != null ? symbolsOf(doc, file)[symbol] : undefined;
   const symbolName = hierSymbol?.[1] ?? legacySymbol?.[0];
   const visibleDistrict = selectedDistrict == null ? null : doc.districts[String(selectedDistrict)];
@@ -45,7 +91,41 @@ function CuratedMap({ map: doc, symbols }: Snapshot) {
 
   function selectFile(index: number) {
     setSelected({ file: index });
+    setQuery("");
     canvas.current?.panTo(index);
+  }
+
+  async function loadDistrict(district: number) {
+    if (!index.hierarchical || districtSymbols.has(district) || pending.current.has(district)) return;
+    pending.current.add(district);
+    setFailedDistrict(null);
+    try {
+      const name = `d${district}`;
+      const response = await fetch(`${index.root}${name}.json`);
+      if (!response.ok) throw new Error("District data unavailable");
+      // The curator writes each descriptor as a single ASCII count, even
+      // when the district's symbol JSON spans several parts.
+      const reader = response.body?.getReader();
+      if (!reader) throw new Error("District data unavailable");
+      let count = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (count.length + value.byteLength > 2) {
+          await reader.cancel();
+          throw new Error("Invalid district part count");
+        }
+        count += new TextDecoder().decode(value);
+      }
+      if (!/^\d{1,2}$/.test(count)) throw new Error("Invalid district part count");
+      const data = await loadParts<DistrictSymbols>(index.root, name, Number(count));
+      if (data.district !== district) throw new Error("District data mismatch");
+      setDistrictSymbols((loaded) => new Map(loaded).set(district, data));
+    } catch {
+      setFailedDistrict(district);
+    } finally {
+      pending.current.delete(district);
+    }
   }
 
   function selectHierSymbol(index: number) {
@@ -77,7 +157,7 @@ function CuratedMap({ map: doc, symbols }: Snapshot) {
         <MapCanvas
           handleRef={canvas}
           doc={doc}
-          geo={districtSymbols.size > 0 ? "r" : "p"}
+          geo={index.hierarchical ? "r" : "p"}
           layer="d"
           sel={file}
           selSym={symbol}
@@ -99,7 +179,7 @@ function CuratedMap({ map: doc, symbols }: Snapshot) {
             onClearSelection: () => setSelected(null),
             onSelectDirectory: () => {},
             onPreviewDirectory: () => {},
-            onNeedSymbols: () => {},
+            onNeedSymbols: (id) => { void loadDistrict(id); },
           }}
         />
         <div className="curated-controls" aria-label="Map controls">
@@ -109,6 +189,22 @@ function CuratedMap({ map: doc, symbols }: Snapshot) {
         </div>
       </section>
       <section className="curated-panel" aria-label="Map details">
+        <label className="curated-search">
+          Find a file
+          <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} />
+        </label>
+        {query.trim() && (matches.length > 0 ? (
+          <ul className="curated-items" aria-label="Matching files">
+            {matches.map((id) => (
+              <li key={id}><button type="button" onClick={() => selectFile(id)}>{doc.F[id]}</button></li>
+            ))}
+          </ul>
+        ) : <p role="status">No matching files</p>)}
+        {failedDistrict != null && (
+          <button type="button" onClick={() => { void loadDistrict(failedDistrict); }}>
+            Retry loading district symbols
+          </button>
+        )}
         {selected && (
           <nav className="curated-crumbs" aria-label="Map selection">
             <button type="button" onClick={() => setSelected(null)}>Districts</button>
@@ -160,5 +256,11 @@ function CuratedMap({ map: doc, symbols }: Snapshot) {
 const container = document.getElementById("curated-map");
 const data = document.getElementById("curated-data");
 if (container && data?.textContent) {
-  createRoot(container).render(<CuratedMap {...(JSON.parse(data.textContent) as Snapshot)} />);
+  const index = JSON.parse(data.textContent) as MapIndex;
+  const root = createRoot(container);
+  root.render(<p role="status">Loading map…</p>);
+  void loadParts<MapDocument>(index.root, "map", index.mapParts).then(
+    (doc) => root.render(<CuratedMap doc={doc} index={index} />),
+    () => root.render(<p role="alert">Map data unavailable. Reload to try again.</p>),
+  );
 }

@@ -1,92 +1,101 @@
-//! Artifact handoff for the Linux offline mapper. The host never sees the
-//! sandbox filesystem. Stdout carries only the map and its district symbols.
+//! Offline mapper handoff. Each frame carries a bounded part of the map or
+//! one district's symbols. The host never opens sandbox-created paths.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::{self, Read, Write};
-use std::os::fd::AsFd;
+use std::io::{self, Write};
 use std::path::Path;
 
-use anyhow::{ensure, Context, Result};
-use rustix::fs::{open, openat, Dir, Mode, OFlags};
-use serde::{de::IgnoredAny, Deserialize};
+use anyhow::{Context, Result};
+use serde::Serialize;
 use tolmap::extract::LanguageKind;
 
-const MAX_PAGE: u64 = 20 * 1024 * 1024;
-const READ_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK)
-    .union(OFlags::CLOEXEC);
-
-#[derive(Deserialize)]
-struct DistrictKeys {
-    districts: BTreeMap<String, IgnoredAny>,
-}
+const MAGIC: &[u8] = b"TOLMAP1\n";
+const PART_BYTES: usize = 1024 * 1024;
+const END: u32 = u32::MAX;
 
 pub fn build_and_export(source: &Path, languages: &[LanguageKind], out: &Path) -> Result<()> {
-    let root = open(out, READ_FLAGS | OFlags::DIRECTORY, Mode::empty())?;
-    tolmap::geometry::build_curated(source, languages, out)?;
-
-    let mut remaining = MAX_PAGE;
-    let map = read_regular(&root, "map.json", &mut remaining)?;
-    let DistrictKeys { districts } = serde_json::from_slice(&map)?;
-    let expected = districts
+    let (map, symbols) = tolmap::geometry::build_curated(source, languages, out)?;
+    let mut stream = io::BufWriter::new(io::stdout().lock());
+    stream.write_all(MAGIC)?;
+    write_document(&mut stream, 0, &map)?;
+    let mut districts = map
+        .districts
         .keys()
-        .map(|id| {
-            let number = id.parse::<usize>().context("invalid map district ID")?;
-            ensure!(number.to_string() == *id, "invalid map district ID");
-            Ok(format!("{id}.json"))
-        })
-        .collect::<Result<BTreeSet<_>>>()?;
-    let symbols = openat(
-        &root,
-        "map.symbols",
-        READ_FLAGS | OFlags::DIRECTORY,
-        Mode::empty(),
-    )?;
-    let mut count = 0;
-    for entry in Dir::read_from(&symbols)? {
-        let entry = entry?;
-        let name = entry.file_name().to_str()?;
-        if name == "." || name == ".." {
-            continue;
-        }
-        ensure!(expected.contains(name), "unexpected district symbol file");
-        count += 1;
+        .map(|id| id.parse::<u32>())
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    districts.sort_unstable();
+    for id in districts {
+        let component = id
+            .checked_add(1)
+            .filter(|&component| component != END)
+            .context("district ID does not fit export")?;
+        let doc = symbols
+            .district(&map, id as usize)
+            .context("missing district symbols")?;
+        write_document(&mut stream, component, &doc)?;
     }
-    ensure!(count == expected.len(), "missing district symbols");
-
-    let mut stream = io::stdout().lock();
-    stream.write_all(b"{\"map\":")?;
-    stream.write_all(&map)?;
-    stream.write_all(b",\"symbols\":{")?;
-    for (index, id) in districts.keys().enumerate() {
-        let data = read_regular(&symbols, &format!("{id}.json"), &mut remaining)?;
-        if index > 0 {
-            stream.write_all(b",")?;
-        }
-        write!(stream, "\"{id}\":")?;
-        stream.write_all(&data)?;
-    }
-    stream.write_all(b"}}")?;
+    write_frame(&mut stream, END, &[])?;
     stream.flush()?;
     Ok(())
 }
 
-fn read_regular(directory: impl AsFd, name: &str, remaining: &mut u64) -> Result<Vec<u8>> {
-    // Open relative to the pinned directory and check the descriptor itself.
-    // O_NONBLOCK keeps an unexpected FIFO from waiting for a peer at open.
-    let file = File::from(openat(directory, name, READ_FLAGS, Mode::empty())?);
-    let metadata = file.metadata()?;
-    ensure!(metadata.is_file(), "{name} is not a regular file");
-    ensure!(
-        metadata.len() <= *remaining,
-        "map and symbols exceed page size limit"
-    );
-    let mut bytes = Vec::new();
-    file.take(*remaining + 1).read_to_end(&mut bytes)?;
-    let size = bytes.len() as u64;
-    ensure!(size <= *remaining, "map and symbols exceed page size limit");
-    *remaining -= size;
-    Ok(bytes)
+fn write_frame(stream: &mut impl Write, component: u32, data: &[u8]) -> io::Result<()> {
+    stream.write_all(&component.to_be_bytes())?;
+    stream.write_all(&(data.len() as u32).to_be_bytes())?;
+    stream.write_all(data)
+}
+
+fn write_document(stream: &mut impl Write, component: u32, doc: &impl Serialize) -> Result<()> {
+    let mut writer = PartWriter {
+        stream,
+        component,
+        pending: Vec::with_capacity(PART_BYTES),
+    };
+    serde_json::to_writer(&mut writer, doc)?;
+    writer.flush()?;
+    Ok(())
+}
+
+struct PartWriter<'a, W> {
+    stream: &'a mut W,
+    component: u32,
+    pending: Vec<u8>,
+}
+
+impl<W: Write> Write for PartWriter<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = bytes.len().min(PART_BYTES - self.pending.len());
+        self.pending.extend_from_slice(&bytes[..n]);
+        if self.pending.len() == PART_BYTES {
+            self.flush()?;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.pending.is_empty() {
+            write_frame(self.stream, self.component, &self.pending)?;
+            self.pending.clear();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_boundary_has_no_empty_part_and_next_byte_splits() {
+        for excess in [0, 1] {
+            let mut stream = Vec::new();
+            write_document(&mut stream, 7, &"x".repeat(PART_BYTES - 2 + excess)).unwrap();
+            assert_eq!(&stream[..4], &7u32.to_be_bytes());
+            assert_eq!(&stream[4..8], &(PART_BYTES as u32).to_be_bytes());
+            if excess == 0 {
+                assert_eq!(stream.len(), PART_BYTES + 8);
+            } else {
+                assert_eq!(&stream[PART_BYTES + 8..], &[0, 0, 0, 7, 0, 0, 0, 1, b'"']);
+            }
+        }
+    }
 }

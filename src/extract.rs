@@ -855,24 +855,14 @@ fn build_selected_sources(
         // RefsMode and InstallMode are consumed later, after raw parsing and
         // source resolution, by apply_scip_references; they cannot affect
         // these records and therefore stay out of their provenance keys.
-        let (parsed, raw, collection_time, steps) = match selected {
-            Some(files) => parse_selected_files(
-                repo,
-                pkg,
-                *language,
-                files[language.as_str()].clone(),
-                spool.as_mut(),
-                progress,
-            )?,
-            None => parse_selected_files(
-                repo,
-                pkg,
-                *language,
-                source_files_with_hidden(repo, pkg, *language, curated)?,
-                spool.as_mut(),
-                progress,
-            )?,
+        let files = match selected {
+            Some(files) => files[language.as_str()].clone(),
+            None => source_files_with_hidden(repo, pkg, *language, curated)?,
         };
+        let enumerated = files.len();
+        let (parsed, raw, collection_time, steps) =
+            parse_selected_files(repo, pkg, *language, files, spool.as_mut(), progress)?;
+        let parsed_count = parsed.len();
         symbol_collection += collection_time;
         collect_steps.add(&steps);
         let graph_started = Instant::now();
@@ -895,6 +885,13 @@ fn build_selected_sources(
             )?,
             LanguageKind::Rust => rust::resolve(repo, pkg, parsed, raw, &resolve_stage)?,
         };
+        if curated {
+            eprintln!(
+                "TOLMAP_COVERAGE language={} enumerated={enumerated} parsed={parsed_count} resolved={}",
+                language.as_str(),
+                intermediate.parsed.len()
+            );
+        }
         resolve_stage.set(intermediate.parsed.len() as u64);
         resolve_stage.finish();
         intermediates.push(intermediate);

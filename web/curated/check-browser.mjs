@@ -131,8 +131,7 @@ try {
       assert.equal(await oldPins.count(), 0);
       const district = await hit(page, width, "svg.map-svg text[data-k^='d:']");
       await tap(district);
-      const districtName = await page.evaluate((key) =>
-        JSON.parse(document.getElementById("curated-data").textContent).map.names[key.slice(2)], district.key);
+      const districtName = await mapSvg.locator(`text[data-k="${district.key}"]`).textContent();
       await districtDetails.getByRole("heading", { name: districtName, exact: true }).waitFor();
 
       // In the pinned bin & partition district, schema.rs neighbors the

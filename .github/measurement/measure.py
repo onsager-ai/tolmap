@@ -1,6 +1,7 @@
 """Measure the reviewed mapper without modifying its production inputs or output rules."""
 
 from collections import Counter
+import hashlib
 import gzip
 import json
 import os
@@ -10,14 +11,12 @@ import resource
 import subprocess
 import sys
 import time
-from types import SimpleNamespace
 from urllib.parse import quote
 
 
 ROOT = Path.cwd()
 sys.path[:0] = [
-    str(ROOT / "reviewed-mapper/scripts/curated-maps"),
-    str(ROOT / "reviewed-viewer/scripts/curated-maps"),
+    str(ROOT / "scripts/curated-maps"),
 ]
 import curate
 import mapper
@@ -214,70 +213,135 @@ def stage(repo, source, wanted):
 
 def measure_mapper(work, binary, libraries, source, languages):
     def limits():
-        # CPU and resident memory are bounded for the entire job by cgroup.
+        # This experiment retains its existing one-CPU, 2 GiB runner envelope.
+        # Production retains the mapper's per-process CPU and AS limits.
         resource.setrlimit(resource.RLIMIT_FSIZE, (mapper.MAX_PAGE, mapper.MAX_PAGE))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
-    def timed(command, *, check, timeout, **kwargs):
-        error_path = work / "mapper.stderr"
-        with error_path.open("wb") as stderr:
-            # The runner cgroup supplies the aggregate deadline and CPU/RAM
-            # limits for this experiment. Retain B's options and stdout fd.
-            measured = subprocess.run(
+    error_path = work / "mapper.stderr"
+    with error_path.open("wb") as stderr:
+        def timed(command, **kwargs):
+            kwargs["preexec_fn"] = limits
+            return subprocess.Popen(
                 ["/usr/bin/time", "-o", str(work / "mapper.time"), "-f",
-                 "mapper wall_s=%e user_s=%U sys_s=%S largest_rss_KiB=%M exit=%x", *command],
+                 "launcher wall_s=%e user_s=%U sys_s=%S largest_rss_KiB=%M exit=%x", *command],
                 stderr=stderr, **kwargs,
             )
-        report(mapper_stdout_bytes=os.fstat(kwargs["stdout"].fileno()).st_size,
-               mapper_file_limit_bytes=mapper.MAX_PAGE)
-        with error_path.open("rb") as stderr:
-            stderr.seek(max(0, error_path.stat().st_size - 64 * 1024))
-            for line in stderr.read(64 * 1024).splitlines():
-                match = re.fullmatch(
-                    rb"TOLMAP_DIAG phase=(extract|extracted|map|mapped|symbol-output|spool-reclaimed"
-                    rb"|validate-output|export-stdout|naming|district-symbols)"
-                    rb"(?: file=(spool-segment-[0-9]+"
-                    rb"|/tmp/out/map\.(?:json(?:\.tmp)?|names\.json"
-                    rb"|symbols(?:\.tmp)?/[0-9]+\.json)|stdout-memfd)"
-                    rb" offset=([0-9]+) requested=([0-9]+))?"
-                    rb"(?: scratch_used=([0-9]+))?(?: spool_bytes=([0-9]+) segments=([0-9]+))?", line,
-                )
-                if match:
-                    phase_name, file, offset, requested, scratch, spool, segments = match.groups()
-                    fields = {"mapper_phase": phase_name.decode("ascii")}
-                    if file:
-                        fields.update(write_file=file.decode("ascii"), offset_bytes=int(offset),
-                                      requested_bytes=int(requested), intended_end_bytes=int(offset) + int(requested))
-                    if scratch:
-                        fields["scratch_used_bytes"] = int(scratch)
-                    if spool:
-                        fields.update(spool_bytes=int(spool), spool_segments=int(segments))
-                    report(**fields)
-        if measured.returncode:
-            with error_path.open("rb") as stderr:
-                detail = stderr.read(4096).lower()
-            signals = {
-                125: "timing or launcher error",
-                137: "SIGKILL",
-                152: "SIGXCPU",
-                153: "SIGXFSZ",
-            }
-            known = {b"no space left on device": "scratch space exhausted",
-                     b"file too large": "file-size limit",
-                     b"exceed page size": "export size limit",
-                     b"memory allocation": "allocation failure",
-                     b"bwrap:": "Bubblewrap diagnostic"}
-            report(mapper_exit=measured.returncode,
-                   mapper_diagnostic=[message for key, message in known.items() if key in detail],
-                   signal=signals.get(measured.returncode))
-        if check:
-            measured.check_returncode()
-        return measured
 
-    # Invoke the reviewed function unchanged, preserving its exact bwrap argv.
-    mapper.mapping_limits = limits
-    mapper.subprocess = SimpleNamespace(run=timed, DEVNULL=subprocess.DEVNULL)
-    return mapper.map_offline(binary, libraries, source, languages)
+        try:
+            bundle = mapper.map_offline(binary, libraries, source, languages, launch=timed)
+        finally:
+            reports = []
+            with error_path.open("rb") as log:
+                log.seek(max(0, error_path.stat().st_size - 32 * 1024))
+                for line in log.read(32 * 1024).splitlines():
+                    if re.fullmatch(rb"TOLMAP_(?:COVERAGE|CURATED) [a-z0-9_= ]+", line):
+                        fields = dict(item.decode().split("=", 1) for item in line.split()[1:])
+                        reports.append(fields)
+                        report(mapper_diagnostic=fields)
+            if not reports:
+                report(mapper_diagnostic="no counted phases")
+    return bundle, reports
+
+
+PY_SKIP = set("vendor third_party testdata node_modules templates migrations __pycache__ .git".split())
+MULTI_SKIP = set("vendor third_party node_modules dist testdata docs documentation "
+                 "examples example generated fixtures __pycache__ .git".split())
+
+
+def collection_reason(path, language):
+    *directories, name = path.split("/")
+    skips = PY_SKIP if language == "py" else MULTI_SKIP
+    if language == "rs":
+        skips = skips | {"target", "benches"}
+    # A directory filter other than tests takes precedence. The extractor
+    # computes excluded tests with a second walk that leaves these filters on.
+    if excluded := next((directory for directory in directories if directory in skips), None):
+        return "directory:" + excluded
+    if language == "ts" and name.endswith(".d.ts"):
+        return "typescript_declarations"
+    tests = {"test", "tests"} if language == "py" else {"test", "tests", "__tests__"}
+    if tests.intersection(directories) or (
+        language == "go" and name.endswith("_test.go")
+    ) or (language == "ts" and (".test." in name or ".spec." in name)):
+        return "tests"
+    return None
+
+
+def verify_coverage(name, source, wanted, doc, diagnostics):
+    mapped = set(doc["F"])
+    counts, selected, generated, code_free = Counter(), Counter(), set(), set()
+    enumerated = set()
+    for path, (_, size, language) in wanted.items():
+        if Path(path).suffix not in mapper.EXTENSIONS:
+            counts["resolver_metadata"] += 1
+            continue
+        reason = collection_reason(path, language)
+        if reason is not None:
+            counts[reason] += 1
+            mapper.require(path not in mapped, "map contains an intentionally excluded path")
+            continue
+        enumerated.add(path)
+        selected[language] += 1
+        with (source / path).open("rb") as stream:
+            head = stream.read(min(size, mapper.MAX_PAGE))
+        if b"This file was generated by [ts-rs]" in b"\n".join(head.split(b"\n", 5)[:5]):
+            generated.add(path)
+        if not head.strip():
+            code_free.add(path)
+    parsed = {row["language"]: row for row in diagnostics if "language" in row}
+    mapper.require(all(int(parsed[language]["enumerated"]) == total for language, total in selected.items()),
+                   "collector path rules and mapper enumeration disagree")
+    parser_omissions = Counter()
+    for language, row in parsed.items():
+        enumerated_count, parsed_count, resolved_count = (int(row[key]) for key in ("enumerated", "parsed", "resolved"))
+        mapper.require(resolved_count == parsed_count and (language == "py" or parsed_count == enumerated_count),
+                       "supported files disappeared in parsing or resolution")
+        parser_omissions[language] = enumerated_count - parsed_count
+    before_layout = next(row for row in diagnostics if row.get("phase") == "extracted")
+    mapper.require(int(before_layout["graph_files"]) == sum(int(row["parsed"]) for row in parsed.values()),
+                   "graph lost resolved source paths")
+    coverage_doc = doc["coverage"]
+    counts["generated_collapsed"] = coverage_doc.get("generated_collapsed", 0)
+    counts["generated_excluded"] = coverage_doc.get("generated_excluded", 0)
+    counts["python_parse_errors"] = parser_omissions["py"]
+    mapper.require(mapped <= enumerated and not mapped.intersection(generated)
+                   and len(generated) == counts["generated_collapsed"] + counts["generated_excluded"],
+                   "generated projection does not match authored coverage")
+    remaining = enumerated - mapped - generated
+    mapper.require(len(remaining) == counts["python_parse_errors"]
+                   and all(wanted[path][2] == "py" for path in remaining),
+                   "unexplained staged-to-map omissions")
+    mapper.require(code_free <= mapped, "code-free source files disappeared from the map")
+    mapper.require(all(doc["C"][i] == 0 for i, path in enumerate(doc["F"]) if path in code_free),
+                   "blank sources acquired code lines")
+    counts["represented"] = len(mapped)
+    mapper.require(sum(counts.values()) == len(wanted) and counts["tests"] == doc["excluded_tests"],
+                   "staged accounting does not reconcile")
+    if name == "magpie":
+        mapper.require((counts["tests"], counts["directory:third_party"], counts["directory:testdata"],
+                        counts["represented"]) == (5742, 28, 1, 2399),
+                       "Magpie staged accounting differs from the pinned inventory")
+    report(staged_to_map=dict(sorted(counts.items())), represented_zero_code_lines=doc["C"].count(0),
+           represented_blank_files=len(code_free), exact_partition_of_staged_paths=True)
+
+
+def report_bundle(bundle):
+    sizes = [sum(map(len, parts)) for parts in bundle.values()]
+    sha256 = hashlib.sha256()
+    for component, parts in bundle.items():
+        for part in parts:
+            sha256.update(component.to_bytes(4, "big"))
+            sha256.update(len(part).to_bytes(4, "big"))
+            sha256.update(part)
+    report(export_payload_bytes=sum(sizes), overview_bytes=sizes[0],
+           district_bytes=sum(sizes[1:]), largest_district_bytes=max(sizes[1:], default=0),
+           largest_chunk_bytes=max(len(part) for parts in bundle.values() for part in parts),
+           total_chunks=sum(map(len, bundle.values())), overview_chunks=len(bundle[0]),
+           subdivided_districts=sum(len(parts) > 1 for component, parts in bundle.items() if component),
+           district_sizes={str(component - 1): sum(map(len, parts))
+                           for component, parts in bundle.items() if component},
+           export_sha256=sha256.hexdigest())
 
 
 def sizes(paths):
@@ -322,12 +386,11 @@ def main():
     report(staged_verified=coverage(wanted), mapper_languages=languages)
 
     phase(work, "reviewed offline mapper")
-    binary = ROOT / "reviewed-mapper/target/release/tolmap"
+    binary = ROOT / "target/release/tolmap"
     libraries = runner / "leiden/lib"
-    payload = measure_mapper(work, binary, libraries, source, languages)
+    bundle, diagnostics = measure_mapper(work, binary, libraries, source, languages)
     phase(work, "map export validation")
-    snapshot = mapper.snapshot_from_build(payload)
-    doc = snapshot["map"]
+    doc = json.loads(b"".join(bundle[0]))
     mapped = doc["F"]
     mapper.require(len(set(mapped)) == len(mapped)
                    and all(path in wanted and Path(path).suffix in mapper.EXTENSIONS for path in mapped),
@@ -338,15 +401,29 @@ def main():
            districts=len(doc["districts"]), map_lang=doc["lang"], excluded_tests=doc.get("excluded_tests"),
            extracted_by_language=(doc.get("coverage") or {}).get("by_language"),
            landmarks=len(doc["L"]), modularity=doc["q"])
-    report(map_bytes=len(payload.split(b',"symbols":{', 1)[0]) - len(b'{"map":'),
-           export_bytes=len(payload), export_gzip_bytes_level6=len(gzip.compress(payload, compresslevel=6, mtime=0)))
+    verify_coverage(name, source, wanted, doc, diagnostics)
+    report_bundle(bundle)
     phase(work, "private static preview generation")
     curate.write_site(work / "site", runner / "curated-assets",
-                      [{"slug": slug, "commit": commit, "date": date, **snapshot}], preview=True)
+                      [{"slug": slug, "commit": commit, "date": date, "bundle": bundle}], preview=True)
     site = work / "site"
     report(static_html=sizes([site / slug / "index.html"]),
            static_assets=sizes(sorted((site / "assets").iterdir())),
            static_site_bytes=sum(path.stat().st_size for path in site.rglob("*") if path.is_file()))
+    landmarks = {index for index, *_ in doc["L"]}
+    # Keep a real, unique named target and a distinct non-landmark at both
+    # widths. The quick path uses the exact staged route in T3 Code.
+    regular = route if name == "t3code" and doc["F"].index(route) not in landmarks else next(
+        path for index, path in enumerate(mapped)
+        if index not in landmarks and doc["C"][index] > 0 and path.endswith((".go", ".ts", ".rs"))
+    )
+    (work / "navigation.json").write_text(json.dumps({
+        "landmarks": [{"district": f"d:{doc['N'][index][0]}", "file": doc["F"][index]}
+                      for index, *_ in doc["L"]],
+        "regular": regular,
+        "overview_parts": len(bundle[0]),
+        "mapped_files": len(mapped),
+    }))
     (work / "slug").write_text(slug + "\n")
     phase(work, "static preview built")
     return 0
