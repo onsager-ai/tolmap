@@ -12,8 +12,8 @@ from unittest.mock import patch
 
 import curate
 from check import interrupted, refuses
-from check_mapper import source_tree, synthetic_sources
-from mapper import MARKER
+from check_mapper import source_tree, symbol_edge_documents, synthetic_sources
+from mapper import MARKER, split_document, validate_bundle
 
 
 SLUG = "test/map"
@@ -181,6 +181,24 @@ def check_refresh(root, binary, libraries):
         assert len(remote.requests) == 2  # The failed build consumed its reservation.
         assert stage() == 0 and cache.read_bytes() == first
 
+        # Reject a mapper export with an inconsistent mirrored count before
+        # creating any candidate chunks or replacing the active snapshot.
+        documents = symbol_edge_documents()
+        documents[2]["edges"][1][2] += 1
+        candidate = {component: split_document(doc) for component, doc in documents.items()}
+        curate.write_json(ledger, {"2000-01-01": [7]})
+        with patch.object(curate, "map_offline", side_effect=lambda *_: validate_bundle(candidate)):
+            try:
+                refresh()
+            except curate.Refused as error:
+                assert str(error) == "inconsistent district symbol edge counts"
+            else:
+                raise AssertionError("expected a refused mapper export")
+        assert len(remote.requests) == 3 and cache.read_bytes() == first
+        assert not (chunk_root / remote.head).exists()
+        assert all((active / part).read_bytes() == data for part, data in active_parts.items())
+        assert stage() == 0 and page.read_bytes() == original_page
+
         # An interruption while replacing the manifest leaves the old pin
         # and every old chunk intact. A later stage still uses that pin.
         curate.write_json(ledger, {"2000-01-01": [7]})
@@ -192,7 +210,7 @@ def check_refresh(root, binary, libraries):
 
         with patch.object(curate, "write_json", side_effect=interrupt_snapshot_manifest):
             interrupted(refresh)
-        assert len(remote.requests) == 3 and cache.read_bytes() == first
+        assert len(remote.requests) == 4 and cache.read_bytes() == first
         assert all((chunk_root / snapshot["commit"] / part).read_bytes() == data
                    for part, data in active_parts.items())
         assert stage() == 0 and page.read_bytes() == original_page
@@ -202,7 +220,7 @@ def check_refresh(root, binary, libraries):
         curate.write_json(allowlist, {})
         with patch.object(curate, "write_json", side_effect=interrupt_withdrawal_record):
             interrupted(refresh)
-        assert len(remote.requests) == 3 and cache.read_bytes() == first
+        assert len(remote.requests) == 4 and cache.read_bytes() == first
         assert not (workspace / "site").exists()
         assert (pending / SLUG / "index.html").read_bytes() == original_page
         assert not withdrawals.exists()
@@ -215,7 +233,7 @@ def check_refresh(root, binary, libraries):
         assert not (workspace / "opt-outs.json").exists()
 
         curate.write_json(ledger, {"2000-01-01": [7]})
-        assert refresh() == 0 and len(remote.requests) == 4
+        assert refresh() == 0 and len(remote.requests) == 5
         assert curate.read_json(cache)["commit"] == remote.head
         assert not page.exists()
         assert stage() == 0 and remote.head.encode() in page.read_bytes()
@@ -242,12 +260,12 @@ def check_refresh(root, binary, libraries):
         with (patch.object(curate, "map_offline", side_effect=opt_out_during_map),
               patch.object(curate.shutil, "rmtree", side_effect=interrupt_withdrawal_cleanup)):
             interrupted(refresh)
-        assert len(remote.requests) == 5 and not cache.exists() and not (workspace / "site").exists()
+        assert len(remote.requests) == 6 and not cache.exists() and not (workspace / "site").exists()
         assert pending.exists()
         refuses(refresh)
         assert not pending.exists() and not (workspace / "opt-outs.json").exists()
         assert curate.read_json(withdrawals) == {SLUG: 7}
-        assert len(remote.requests) == 5  # Opt-out is checked before acquisition, too.
+        assert len(remote.requests) == 6  # Opt-out is checked before acquisition, too.
 
         # Recover the immutable ID from the withdrawal even if the approval
         # has already been removed, then reject an approval at a new slug.

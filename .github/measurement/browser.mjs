@@ -30,8 +30,8 @@ async function svgHit(page, selector, keys = null) {
         for (const dx of [0.5, 0.3, 0.7]) {
           const x = rect.x + rect.width * dx;
           const y = rect.y + rect.height * dy;
-          if (document.elementFromPoint(x, y)?.closest("[data-k]")?.getAttribute("data-k") === key) {
-            return { key, x, y };
+          if (document.elementFromPoint(x, y)?.closest("[data-k]") === target) {
+            return { key, name: target.textContent, x, y };
           }
         }
       }
@@ -44,6 +44,10 @@ async function svgHit(page, selector, keys = null) {
 try {
   for (const width of [390, 1280]) {
     const phone = width === 390;
+    // Desktop names have a font weight. The unweighted file-count subtitle
+    // shares the district's data-k and can also receive clicks.
+    const districtLabels = phone ? "svg.map-svg text[data-k^='d:']"
+      : "svg.map-svg text[font-weight][data-k^='d:']";
     const page = await browser.newPage({
       viewport: { width, height: phone ? 844 : 820 },
       isMobile: phone, hasTouch: phone, colorScheme: "light", reducedMotion: "reduce",
@@ -65,7 +69,7 @@ try {
     try {
       const start = performance.now();
       assert.equal((await page.goto(base + path, { waitUntil: "domcontentloaded" })).status(), 200);
-      const firstDistrict = page.locator("svg.map-svg text[data-k^='d:']").first();
+      const firstDistrict = page.locator(districtLabels).first();
       await firstDistrict.waitFor();
       await page.evaluate(async () => {
         await document.fonts.ready;
@@ -99,9 +103,8 @@ try {
       }));
       const svg = page.locator("svg.map-svg");
       await svg.scrollIntoViewIfNeeded();
-      const district = await svgHit(page, "svg.map-svg text[data-k^='d:']",
-        landmarkRoutes.map((route) => route.district));
-      const districtName = await svg.locator(`text[data-k="${district.key}"]`).textContent();
+      const district = await svgHit(page, districtLabels, landmarkRoutes.map((route) => route.district));
+      const districtName = district.name;
       assert(districtName?.trim());
       const interactionStart = performance.now();
       if (phone) await page.touchscreen.tap(district.x, district.y);

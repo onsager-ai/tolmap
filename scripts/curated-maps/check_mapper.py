@@ -142,6 +142,57 @@ def check_mapping(root, binary, libraries):
     assert ("frontend/src/main.ts", "frontend/src/target.ts") in imports
 
 
+def symbol_edge_documents():
+    overview = {
+        "F": ["left.py", "right.py", "other.py"],
+        "N": [[district] + [0] * 10 for district in range(3)],
+        "districts": {str(district): {} for district in range(3)},
+    }
+    rows = [[file, name, 1, 1, 1, -1, 1] for file, name in (
+        (0, "caller"), (0, "local"), (1, "remote"),
+    )]
+
+    def district(d, indices, edges):
+        return {
+            "district": d, "files": [d], "symbol_indices": indices,
+            "symbols": [rows[i] for i in indices], "edges": edges,
+            "kinds": ["unknown", "call", "extends"], "module_code_lines": {},
+        }
+
+    # A local edge occurs once. Mirrored edges preserve direction, kind and
+    # occurrence count. A three-column legacy edge has kind index zero.
+    left = district(0, [0, 1, 2], [[0, 1, 1], [0, 2, 4], [0, 2, 5, 1]])
+    right = district(1, [0, 2], [[0, 2, 4, 0], [0, 2, 5, 1]])
+    return {0: overview, 1: left, 2: right, 3: district(2, [], [])}
+
+
+def check_symbol_edges():
+    documents = symbol_edge_documents()
+    left, right, other = (documents[i] for i in (1, 2, 3))
+
+    def validate(changes):
+        return mapper.validate_bundle({component: mapper.split_document(doc)
+                                       for component, doc in {**documents, **changes}.items()})
+
+    validate({})
+    for edges in (
+        [*left["edges"], [0, 1, 2, 0]],  # Duplicate local edge, even with a different count.
+        [*left["edges"], [0, 2, 4, 0]],  # Duplicate mirrored edge, even with a four-column spelling.
+    ):
+        refuses(lambda: validate({1: {**left, "edges": edges}}))
+    for replacement in (
+        [],  # Missing counterpart for the call edge. The other kind still needs both rows.
+        [[2, 0, 5, 1]],  # Reversed direction is a different key.
+        [[0, 2, 5, 2]],  # A different kind cannot mirror the call edge.
+        [[0, 2, 6, 1]],  # Same key, different count.
+    ):
+        refuses(lambda: validate({2: {**right, "edges": [right["edges"][0], *replacement]}}))
+    refuses(lambda: validate({
+        3: {**other, "symbol_indices": right["symbol_indices"], "symbols": right["symbols"],
+            "edges": [right["edges"][1]]},
+    }))  # A third district cannot host either copy.
+
+
 def check_transfer():
     end = struct.pack(">II", mapper.END, 0)
 
@@ -196,6 +247,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         check_input(root)
+        check_symbol_edges()
         check_transfer()
         print("Source limits and blob verification passed", flush=True)
         check_mapping(root, args.mapper.resolve(strict=True), args.libraries.resolve(strict=True))

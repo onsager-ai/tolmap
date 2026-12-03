@@ -234,7 +234,7 @@ def contours(value):
     )
 
 
-def validate_district(doc, component, file_ids, file_count, global_rows):
+def validate_district(doc, component, file_ids, file_count, global_rows, unmatched_edges):
     """Check the Rust DistrictSymbols wire shape and renderer references."""
     require(type(doc) is dict and index_value(doc.get("district"))
             and doc["district"] == component - 1 and type(doc.get("files")) is list
@@ -260,13 +260,27 @@ def validate_district(doc, component, file_ids, file_count, global_rows):
     require(type(edges) is list and type(kinds) is list and kinds
             and all(type(kind) is str for kind in kinds), "invalid district symbol edges")
     remote = set()
+    seen_edges = set()
     for edge in edges:
         require(type(edge) is list and len(edge) in (3, 4) and all(index_value(i) for i in edge)
                 and edge[0] in rows and edge[1] in rows and edge[2] > 0
                 and (len(edge) == 3 or edge[3] < len(kinds))
                 and (rows[edge[0]][0] in files or rows[edge[1]][0] in files),
                 "invalid district symbol edge")
-        remote.update(edge[:2])
+        source, target, count = edge[:3]
+        key = (source, target, edge[3] if len(edge) == 4 else 0)
+        require(key not in seen_edges, "duplicate district symbol edge")
+        seen_edges.add(key)
+        # An edge between districts must appear once at each endpoint. The
+        # ownership check above and per-district uniqueness limit it to those
+        # two copies, so only the first copy needs to survive this district.
+        if (rows[source][0] in files) != (rows[target][0] in files):
+            previous_count = unmatched_edges.pop(key, None)
+            if previous_count is None:
+                unmatched_edges[key] = count
+            else:
+                require(previous_count == count, "inconsistent district symbol edge counts")
+        remote.update((source, target))
     require(all(row[0] in files or i in remote for i, row in rows.items()),
             "district includes unrelated remote symbols")
     local = {i for i, row in rows.items() if row[0] in files}
@@ -325,11 +339,14 @@ def validate_bundle(parts, *, legacy=False):
     require((legacy and parts.keys() == {0}) or parts.keys() == {0, *district_files},
             "missing or unexpected district symbols")
     global_rows = {}
+    unmatched_edges = {}
     owned = set()
     for component, shards in parts.items():
         if component:
             owned.update(validate_district(json.loads(b"".join(shards)), component,
-                                           district_files[component], len(files), global_rows))
+                                           district_files[component], len(files), global_rows,
+                                           unmatched_edges))
+    require(not unmatched_edges, "missing district symbol edge counterpart")
     require(owned == global_rows.keys()
             and (not owned or owned == set(range(len(owned))))
             and all(row[5] == -1 or row[5] in owned for row in global_rows.values()),
