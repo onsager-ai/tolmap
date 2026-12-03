@@ -86,6 +86,99 @@ A bounded GitHub tree read at the pinned Magpie commit matched the collector’s
 
 The eligible count is 2,397 Go, one Python, and one TypeScript file, matching the prior map’s per-language totals. The Go exclusions under `third_party` are under `jsonschema` and `yaml.v3`. The TypeScript fixture is under `internal/plugin/testdata/pi`. Three Go resolver metadata files are separate from the 8,170 source paths. These counts establish enumeration-level attribution. The integrated workflow verifies the staged-to-map partition against actual graph and layout counts and measures each exported component and both navigation paths. [Pinned tree][magpie] · [Previous mapper job][fix-job]
 
+## Guarded chunked export and omission copy
+
+The earlier chunked run used `4a7192432f7952ff46f4a360a05624adfae732f2`. Magpie and T3 Code completed the map and both named navigation paths at 390 and 1280 px. Orca reached 30,001 eligible source and metadata entries and 144,851,436 eligible bytes before the 30,000-entry guard stopped the inventory. The run did not establish Orca's full inventory or build a map. The later `8dc2ae94666922f503e61f11d28c0b78a2a5855a` workflow stopped at GitHub's anonymous HTTP 403 rate limit before mapping. [Earlier chunked run](https://github.com/onsager-ai/tolmap/actions/runs/47161147421) · [Rate-limited run](https://github.com/onsager-ai/tolmap/actions/runs/47163157808)
+
+| Earlier chunked export | Magpie | T3 Code |
+| --- | ---: | ---: |
+| Payload, overview, districts (B) | 12,132,250 / 2,586,481 / 9,545,769 | 25,671,766 / 6,497,580 / 19,174,186 |
+| Parts, overview parts, subdivided districts | 32 / 3 / 0 | 81 / 7 / 4 |
+| Largest part, largest district (B) | 1,048,576 / 1,006,241 | 1,048,576 / 4,555,094 |
+| Loopback ready at 390 / 1280 px (ms) | 507 / 504 | 1,801 / 1,817 |
+| Framed payload SHA-256 | `f408115a7f72c3c71d93de0c0b6d9a88746e640fc9d9349c9bd14e9d8e1a9a6a` | `45bc6d64dc4bc4f47ba9fa7515a2fb009f3e287568aca9a6eb0c37637870c321` |
+
+The guarded rerun uses `e379ad03c2d3efce68dc01b24cfde1a79decf505` from `t3/chunked-map-export-viewer`. Git verifies that the Rust mapper and browser product source trees match `8dc2ae94666922f503e61f11d28c0b78a2a5855a` exactly. The rerun applies the candidate curator and browser checks to those sources with one map build per pin. The workflow file at that revision has SHA-256 `1fe0ae3d50b1378c01b7a90f4987744cab9014672d84d5a47bc600a53f4c9aef`. [Guarded rerun](https://github.com/onsager-ai/tolmap/actions/runs/47168029712/job/144473404878) · [Workflow source](https://github.com/onsager-ai/tolmap/blob/e379ad03c2d3efce68dc01b24cfde1a79decf505/.github/workflows/public-map-measurement.yml)
+
+Decision `3cbc4675:1707` sets Orca's measurement admission at 40,000 eligible entries and 250 MiB. The guarded acquisition, mapping and browser loop retains one CPU, a 598-second deadline plus a one-second kill window, 2 GiB charged memory and no swap. Bubblewrap retains 20 MiB per file, 32 MiB total scratch and the 32 MiB export byte limit with at most 1 MiB per part. The built-in Actions token has `contents: read` and is available only to the separate GitHub API eligibility invocation. Git acquisition is anonymous. The production allowlist is empty. No deployment was performed. The standard public runner carries an expected Actions charge of $0. [Guarded rerun](https://github.com/onsager-ai/tolmap/actions/runs/47168029712/job/144473404878)
+
+The independent review failed the curator and browser checks at `842e2af648ac49ea3666d876a5513e73a92ee075`, which has the same product and test inputs as `e379ad0`. Duplicate symbol edges and conflicting edge counts across district copies can pass validation. The desktop browser assertion can match both a district name and its count subtitle. The real-corpus result below is evidence from the measured cases, with independent acceptance still blocked.
+
+### Observed rerun results
+
+| Pinned input | Magpie `7c6d09f` | T3 Code `4b81999` | Orca `5c10df1` |
+| --- | ---: | ---: | ---: |
+| Tracked paths | 12,655 | 34,090 | 39,545 |
+| Supported sources before staging | 8,170 | 28,557 | 36,673 |
+| Source paths removed at staging | 0 | 20,420 | 21 |
+| Verified staged source paths | 8,170 | 8,137 | 36,652 |
+| Verified staged source bytes | 62,897,020 | 97,601,519 | 170,530,491 |
+| Resolver metadata staged, excluded | 3, 0 | 45, 357 | 43, 0 |
+| Mapped files, districts, landmarks | 2,399 / 29 / 38 | 5,374 / 65 / 69 | No export |
+| Stage-to-map tests, other source omissions | 5,742 / 29 | 2,525 / 238 | Unmeasured |
+| Payload, overview, district bytes | 11,384,526 / 1,838,757 / 9,545,769 | 23,324,285 / 4,150,099 / 19,174,186 | No export |
+| Parts, overview parts, subdivided districts | 31 / 2 / 0 | 78 / 4 / 4 | No export |
+| Largest part, largest district (B) | 1,048,576 / 1,006,241 | 1,048,576 / 4,555,094 | No export |
+| Preview HTML, complete static site (B) | 1,139 / 12,065,593 | 1,152 / 24,005,407 | No preview |
+| Mapper elapsed (s), cgroup CPU (s) | 25.54 / 28.624 | 42.62 / 48.251 | 27.99 / 33.558 |
+| Case peak charged memory (B) | 525,086,720 | 604,925,952 | 827,318,272 |
+| Loopback ready at 390 / 1280 px (ms) | 438 / 483 | 1,993 / 1,899 | No preview |
+| Framed payload SHA-256 | `aa4ba682f2577621ce1d62cd337b88e89531a085c8eb22ad179d577eeae55a10` | `44420fb296e7134a8a9d25c5c785b965f5a2fac23e35530a986bc653b99e2f58` | No export |
+
+Magpie's 29 other omissions were 28 `third_party` paths and one `testdata` path. T3 Code's 238 were 215 fixture paths, 12 vendor paths, one example and 10 TypeScript declarations. Those staged omissions are disjoint from the pre-staging exclusions, which were 20,404 repository copies and 16 configuration source files for T3 Code. Resolver metadata was counted separately. The exact test counts reconciled with the mapper and the verifier found no excluded test paths in either map. The browser read “This map leaves out 5,742 test files and 29 other source files.” for Magpie and “This map leaves out 2,525 test files and 238 other source files.” for T3 Code at both widths. Neither overview requested district chunks before interaction. [Guarded rerun](https://github.com/onsager-ai/tolmap/actions/runs/47168029712/job/144473404878)
+
+| Verified browser route | Named target | 390 / 1280 px, interaction (ms) |
+| --- | --- | ---: |
+| Magpie landmark in `update & cli` | `build/assetpack/main.go` | 357 / 196 |
+| Magpie non-landmark search | `internal/access/account_groups.go` | 298 / 280 |
+| T3 Code landmark in `mobile & features` | `apps/mobile/src/i18n/messages.ts` | 309 / 273 |
+| T3 Code non-landmark search | `apps/marketing/src/pages/.well-known/security.txt.ts` | 322 / 311 |
+
+Chromium used two taps or clicks for the landmark routes and two taps or clicks plus a text entry for the search routes. The tests reached the exact file-detail headings. Loading and interaction timings use the runner's loopback server. They exclude public network and CDN latency. [Guarded rerun](https://github.com/onsager-ai/tolmap/actions/runs/47168029712/job/144473404878)
+
+**Orca passed admission and staging, then the offline mapper returned exit 1.** The pinned inventory had 36,716 eligible entries and 170,603,146 eligible bytes. Staging removed 21 config paths and verified 36,652 source files plus 43 resolver metadata files. The last mapper diagnostics recorded Python at 18 and Rust at 28 for each of enumeration, parsing, and resolution. TypeScript and export diagnostics were absent, so the underlying mapper error and staged-to-map omissions are unknown. The runner discarded raw mapper stderr after reporting the approved diagnostics. Orca took 50 seconds overall and had zero cgroup OOM events. There is no measured Orca payload, page, browser result, or export checksum. [Guarded rerun](https://github.com/onsager-ai/tolmap/actions/runs/47168029712/job/144473404878)
+
+The guarded job used 119.988 CPU-seconds in 155 seconds and peaked at 873,865,216 charged bytes with zero OOM kills. The last observed sandbox allocation at layout was 4,947,968 bytes for Magpie and 15,007,744 bytes for T3 Code. The 32 MiB sandbox mount enforced the overall limit. The logs do not establish the later tmpfs high-water marks. The measurement run uploaded zero artifacts. An obsolete general workflow at the baseline was cancelled. Its third-party fixture upload step was skipped, and its artifact list contained no regenerated fixtures. [Guarded rerun](https://github.com/onsager-ai/tolmap/actions/runs/47168029712/job/144473404878) · [Cancelled fixture job](https://github.com/onsager-ai/tolmap/actions/runs/47163175620/job/144471277129)
+
+The replacement workflow passed fmt, Clippy, Rust tests, the mapper build, generated bindings, sandbox setup, deterministic synthetic mapper checks, static viewer build, Chromium installation, and authenticated identity and opt-out checks for all three pins. Flask parity passed at 24/24 and HTTPX at 23/23, both with modularity delta 0.0000. The offline curator workflow passed on the measured head. The static curator, TypeScript check and first-party fixture browser passed on `842e2af`, with byte-identical product and fixture-check sources at the measured head. That fixture showed the unknown-count message, zero startup district requests, then fetched district 0 on zoom and selected `src/parcels.rs::solve` at 390, 728 and 1280 px. The only failed replacement-workflow step was the real-corpus measurement. Independent review and Orca mapping remain blocked. [Guarded rerun](https://github.com/onsager-ai/tolmap/actions/runs/47168029712/job/144473404878) · [Offline curator](https://github.com/onsager-ai/tolmap/actions/runs/47168029689) · [Static and browser checks](https://github.com/onsager-ai/tolmap/actions/runs/47167550628)
+
+
+## Third attempt at `d660d16`
+
+Decision `3cbc4675:1708` scoped this attempt to two review findings. The curator checks the exporter’s directed `(source, target, kind)` key. It requires one copy in each distinct endpoint district and equal occurrence counts for mirrored copies. A rejected export leaves the previous snapshot in place. The browser probe selects the weighted district-name label on desktop, where the unweighted file-count subtitle shares its hit key. The code and measurement head is `d660d16b8e96bee578bbec48b773689d19d6c4a6`. [Code change][third-code] · [Measurement job][third-job]
+
+The guarded workflow and its SHA-256 above stayed the same. It used a standard public GitHub-hosted runner with expected Actions cost of $0. The separate eligibility step alone had the built-in `contents: read` token. Acquisition remained anonymous. The measurement retained the 20 MiB per-file limit, 32 MiB aggregate scratch and export limits, 1 MiB parts, one CPU, a 598-second deadline plus a one-second kill window, 2 GiB charged memory and disabled swap. The production mapper kept its 60 CPU-seconds and 256 MiB address-space limits. Orca retained the measurement-only cap of 40,000 eligible entries and 250 MiB. The measurement uploaded zero artifacts. The separate fixture workflow uploaded viewer assets and first-party browser screenshots. [Measurement workflow][third-workflow] · [Measurement job][third-job] · [Fixture job][third-fixture]
+
+The offline mapper checks passed, including the valid local and mirrored edges, refusal of duplicate, missing, wrong and inconsistent copies, and preservation of the active snapshot after a rejected refresh. The guarded job passed formatting, Clippy, Rust tests, generated bindings, the sandbox smoke test and public eligibility for all three pins. Offline parity passed at 24/24 for Flask and 23/23 for HTTPX, both with modularity delta 0.0000. The static viewer fixture passed type checking and verified district, file and symbol cards at 390, 728 and 1280 px. The public measurement step failed on Orca. [Offline mapper checks][third-offline] · [Fixture job][third-fixture] · [Measurement job][third-job]
+
+| Pinned input | Magpie `7c6d09f` | T3 Code `4b81999` | Orca `5c10df1` |
+| --- | ---: | ---: | ---: |
+| Tracked paths / staged source paths | 12,655 / 8,170 | 34,090 / 8,137 | 39,545 / 36,652 |
+| Mapped files / districts / landmarks | 2,399 / 29 / 38 | 5,374 / 65 / 69 | Export unavailable |
+| Staged test / other source omissions | 5,742 / 29 | 2,525 / 238 | Unmeasured |
+| Export payload / overview parts / total parts | 11,384,526 B / 2 / 31 | 23,324,285 B / 4 / 78 | Export unavailable |
+| Mapper / archive-to-preview / browser wall time (s) | 26.71 / 35.01 / 2.99 | 44.97 / 55.17 / 6.17 | 30.42 / 50.35 to failure / unmeasured |
+| Case CPU (s) / peak charged memory (B) | 30.219 / 525,099,008 | 51.055 / 602,157,056 | 37.193 / 827,289,600 |
+| Loopback ready at 390 / 1280 px (ms) | 495 / 503 | 1,902 / 1,912 | Unmeasured |
+| Framed payload SHA-256 | `aa4ba682f2577621ce1d62cd337b88e89531a085c8eb22ad179d577eeae55a10` | `44420fb296e7134a8a9d25c5c785b965f5a2fac23e35530a986bc653b99e2f58` | Export unavailable |
+
+Magpie and T3 Code reproduced the `e379ad0` payload hashes and omission breakdowns above. The browser verified the omission text and zero startup district requests at both widths. Each landmark route used two taps or clicks and each search route used two taps or clicks plus text entry. The probe waited for the exact district and file detail headings. The timing covers runner loopback only. [Measurement job][third-job]
+
+| Verified route | Named file | Interaction at 390 / 1280 px (ms) |
+| --- | --- | ---: |
+| Magpie landmark in `update & cli` | `build/assetpack/main.go` | 357 / 226 |
+| Magpie non-landmark search | `internal/access/account_groups.go` | 217 / 271 |
+| T3 Code landmark in `mobile & features` | `apps/mobile/src/i18n/messages.ts` | 317 / 288 |
+| T3 Code non-landmark search | `apps/marketing/src/pages/.well-known/security.txt.ts` | 393 / 382 |
+
+Orca passed the 40,000-entry admission check again. The pinned inventory contained 36,716 eligible entries and 170,603,146 eligible bytes. After excluding 21 config source paths, staging verified 36,652 source paths and 43 resolver metadata files. The last approved mapper diagnostics showed 18 Python files and 28 Rust files enumerated, parsed and resolved. The mapper then returned exit 1 before any TypeScript, graph or export diagnostic. The underlying error and mapped omissions remain unknown. Orca produced no validated export or browser timing. The bounded run used 129.281 CPU-seconds in 156 wall seconds and peaked at 873,512,960 charged bytes, with zero cgroup OOM kills. The last observed tmpfs allocation at layout was 4,947,968 bytes for Magpie and 15,007,744 for T3 Code. A later tmpfs peak was unmeasured. [Measurement job][third-job]
+
+[third-code]: https://github.com/onsager-ai/tolmap/commit/d660d16b8e96bee578bbec48b773689d19d6c4a6
+[third-job]: https://github.com/onsager-ai/tolmap/actions/runs/47169441236/job/144478426468
+[third-workflow]: https://github.com/onsager-ai/tolmap/blob/d660d16b8e96bee578bbec48b773689d19d6c4a6/.github/workflows/public-map-measurement.yml
+[third-offline]: https://github.com/onsager-ai/tolmap/actions/runs/47169441176
+[third-fixture]: https://github.com/onsager-ai/tolmap/actions/runs/47169441322
+
 [baseline]: https://github.com/onsager-ai/tolmap/tree/3d5b1b944f89558f969ffc246106ca50a78ccbf4
 [original]: https://github.com/onsager-ai/tolmap/actions/runs/47143035621/job/144383434356
 [job]: https://github.com/onsager-ai/tolmap/actions/runs/47148021674/job/144401359321
