@@ -48,6 +48,7 @@ try {
       return route.continue();
     });
     let phase = "load";
+    let namedFile;
     try {
       const start = performance.now();
       assert.equal((await page.goto(base + path, { waitUntil: "domcontentloaded" })).status(), 200);
@@ -67,13 +68,21 @@ try {
       console.log(JSON.stringify({ slug, width, ready_ms: ready, ...navigation }));
 
       phase = "select a district on the map";
-      const landmarkRoutes = await page.evaluate(() => {
+      const { landmarkRoutes, mappedFiles } = await page.evaluate(() => {
         const map = JSON.parse(document.getElementById("curated-data").textContent).map;
-        return map.L.map(([index]) => ({ district: `d:${map.N[index][0]}`, file: map.F[index] }));
+        return {
+          landmarkRoutes: map.L.map(([index]) => ({ district: `d:${map.N[index][0]}`, file: map.F[index] })),
+          mappedFiles: map.F.length,
+        };
       });
       assert(landmarkRoutes.length > 0);
       const searchControls = await page.getByRole("searchbox").count()
         + await page.getByRole("button", { name: /search|find/i }).count();
+      console.log(JSON.stringify({
+        slug, width, mapped_files: mappedFiles, landmark_routes: new Set(landmarkRoutes.map(({ file }) => file)).size,
+        landmark_districts: new Set(landmarkRoutes.map(({ district }) => district)).size,
+        search_controls: searchControls,
+      }));
       const svg = page.locator("svg.map-svg");
       await svg.scrollIntoViewIfNeeded();
       const district = await svgHit(page, "svg.map-svg text[data-k^='d:']",
@@ -86,6 +95,7 @@ try {
 
       phase = "select a named landmark from district details";
       const { file } = landmarkRoutes.find((route) => route.district === district.key);
+      namedFile = file;
       const button = districtCard.getByRole("list", { name: "Landmarks" })
         .getByRole("button", { name: file, exact: true });
       const namedStart = performance.now();
@@ -101,7 +111,9 @@ try {
       }));
       assert.deepEqual(errors, []);
     } catch (error) {
-      console.log(JSON.stringify({ slug, width, browser_failure_phase: phase, error_type: error.name }));
+      console.log(JSON.stringify({
+        slug, width, browser_failure_phase: phase, named_file: namedFile, error_type: error.name, page_errors: errors,
+      }));
       process.exitCode = 1;
     } finally {
       await page.close();

@@ -156,12 +156,7 @@ def report_exclusions(files, wanted):
     marker_samples = {}
     for path in sorted(set(files) - wanted.keys()):
         parts = path.split("/")
-        basename = parts[-1]
-        rules = "+".join(rule for rule, matched in (
-            ("dot", any(part.startswith(".") for part in parts)),
-            ("setup", basename == "setup.py"),
-            ("config", ".config." in basename),
-        ) if matched)
+        rules = "+".join(mapper.source_path_exclusions(path))
         mapper.require(bool(rules), "excluded path has no staging predicate")
         prefix = parts[0] if len(parts) > 1 else "<root>"
         kind = "source" if path in source else "resolver_metadata"
@@ -197,7 +192,8 @@ def report_exclusions(files, wanted):
     ])
     report(source_candidates=len(source), staged_source=len(staged),
            excluded_source=len(excluded))
-    mapper.require((len(source), len(staged), len(excluded)) == (28_557, 8_134, 20_423)
+    copies = sum(count for (prefix, _), count in joint["source"].items() if prefix == ".repos")
+    mapper.require((len(source), len(staged), len(excluded), copies) == (28_557, 8_137, 20_420, 20_404)
                    and sum(joint["source"].values()) == len(excluded),
                    "T3 Code source exclusion totals differ from the pinned baseline")
 
@@ -238,19 +234,24 @@ def measure_mapper(work, binary, libraries, source, languages):
             stderr.seek(max(0, error_path.stat().st_size - 64 * 1024))
             for line in stderr.read(64 * 1024).splitlines():
                 match = re.fullmatch(
-                    rb"TOLMAP_DIAG phase=(extract|map|symbol-output|validate-output|export-stdout"
-                    rb"|extract-symbols|naming|district-symbols|combined-symbols)"
-                    rb"(?: file=(/tmp/tolmap-symbols-[0-9]+-[a-f0-9-]{36}\.spool"
-                    rb"|/tmp/out/map\.(?:json\.tmp|names\.json|symbols\.json\.tmp"
-                    rb"|symbols\.tmp/[0-9]+\.json)|stdout-memfd)"
-                    rb" offset=([0-9]+) requested=([0-9]+))?", line,
+                    rb"TOLMAP_DIAG phase=(extract|extracted|map|mapped|symbol-output|spool-reclaimed"
+                    rb"|validate-output|export-stdout|naming|district-symbols)"
+                    rb"(?: file=(spool-segment-[0-9]+"
+                    rb"|/tmp/out/map\.(?:json(?:\.tmp)?|names\.json"
+                    rb"|symbols(?:\.tmp)?/[0-9]+\.json)|stdout-memfd)"
+                    rb" offset=([0-9]+) requested=([0-9]+))?"
+                    rb"(?: scratch_used=([0-9]+))?(?: spool_bytes=([0-9]+) segments=([0-9]+))?", line,
                 )
                 if match:
-                    phase_name, file, offset, requested = match.groups()
+                    phase_name, file, offset, requested, scratch, spool, segments = match.groups()
                     fields = {"mapper_phase": phase_name.decode("ascii")}
                     if file:
                         fields.update(write_file=file.decode("ascii"), offset_bytes=int(offset),
                                       requested_bytes=int(requested), intended_end_bytes=int(offset) + int(requested))
+                    if scratch:
+                        fields["scratch_used_bytes"] = int(scratch)
+                    if spool:
+                        fields.update(spool_bytes=int(spool), spool_segments=int(segments))
                     report(**fields)
         if measured.returncode:
             with error_path.open("rb") as stderr:
@@ -312,6 +313,8 @@ def main():
     report(eligible_before_path_filters=coverage(files), staged_candidate=coverage(wanted))
     if name == "t3code":
         report_exclusions(files, wanted)
+        route = "apps/marketing/src/pages/.well-known/security.txt.ts"
+        mapper.require(route in wanted, "pinned .well-known source was omitted during staging")
     languages = sorted({entry[2] for entry in wanted.values()})
     source = work / "source"
     phase(work, "verified source and metadata staging")
@@ -329,11 +332,14 @@ def main():
     mapper.require(len(set(mapped)) == len(mapped)
                    and all(path in wanted and Path(path).suffix in mapper.EXTENSIONS for path in mapped),
                    "map contains duplicate paths or paths outside the staged source set")
+    if name == "t3code":
+        mapper.require(route in mapped, "pinned .well-known source is absent from the map")
     report(mapped=coverage({path: wanted[path] for path in mapped}), map_files=len(mapped),
            districts=len(doc["districts"]), map_lang=doc["lang"], excluded_tests=doc.get("excluded_tests"),
            extracted_by_language=(doc.get("coverage") or {}).get("by_language"),
            landmarks=len(doc["L"]), modularity=doc["q"])
-    report(export_bytes=len(payload), export_gzip_bytes_level6=len(gzip.compress(payload, compresslevel=6, mtime=0)))
+    report(map_bytes=len(payload.split(b',"symbols":{', 1)[0]) - len(b'{"map":'),
+           export_bytes=len(payload), export_gzip_bytes_level6=len(gzip.compress(payload, compresslevel=6, mtime=0)))
     phase(work, "private static preview generation")
     curate.write_site(work / "site", runner / "curated-assets",
                       [{"slug": slug, "commit": commit, "date": date, **snapshot}], preview=True)

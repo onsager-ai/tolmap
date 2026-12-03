@@ -2,8 +2,14 @@ name: Public map measurement
 
 on:
   push:
-    branches: [t3/diagnose-ci-file-size]
-    paths: [.github/workflows/public-map-measurement.yml, .github/measurement/**]
+    branches: [t3/bound-symbol-spooling]
+    paths:
+      - .github/workflows/public-map-measurement.yml
+      - .github/measurement/**
+      - scripts/curated-maps/**
+      - src/**
+      - Cargo.toml
+      - Cargo.lock
 
 permissions:
   contents: read
@@ -19,7 +25,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: c588b6ee783b4ab97b24f0485a8a152e3ac5de9b
+          ref: ${{ github.sha }}
           path: reviewed-mapper
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -37,16 +43,18 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24.21.0"
-      - name: Build the reviewed Tolmap mapper with byte-only diagnostics
+      - name: Check and build the Tolmap mapper
         working-directory: reviewed-mapper
         run: |
-          git apply --check ../.github/measurement/mapper-diagnostics.patch
-          git apply ../.github/measurement/mapper-diagnostics.patch
           export LEIDEN_PREFIX="$RUNNER_TEMP/leiden"
+          cargo fmt --all -- --check
           bash scripts/install-leiden.sh "$LEIDEN_PREFIX" >"$RUNNER_TEMP/leiden-build.log" 2>&1 || {
             tail -60 "$RUNNER_TEMP/leiden-build.log"
             exit 1
           }
+          cargo test --locked --release --lib spool
+          git apply --check ../.github/measurement/mapper-diagnostics.patch
+          git apply ../.github/measurement/mapper-diagnostics.patch
           cargo build --locked --release --bin tolmap
       - name: Install the reviewed Bubblewrap launcher configuration
         run: |
@@ -59,6 +67,9 @@ jobs:
           }
           PROFILE
           fi
+      - name: Check staging, failure recovery, and byte-identical sandbox builds
+        working-directory: reviewed-mapper
+        run: python3 -I -B -c 'import runpy, sys; sys.path.insert(0, "scripts/curated-maps"); runpy.run_path("scripts/curated-maps/check_mapper.py", run_name="__main__")' --mapper target/release/tolmap --libraries "$RUNNER_TEMP/leiden/lib"
       - name: Build the reviewed static viewer and install Chromium
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/measurement-chromium
@@ -69,5 +80,5 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm exec vite build --config curated/vite.config.ts --outDir "$RUNNER_TEMP/curated-assets"
           pnpm exec playwright install --with-deps --only-shell chromium
-      - name: Diagnose Magpie, then T3 Code
+      - name: Measure Magpie, then T3 Code, then Orca if both pass
         run: bash .github/measurement/run.sh
