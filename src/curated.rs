@@ -13,7 +13,11 @@ const PART_BYTES: usize = 1024 * 1024;
 const END: u32 = u32::MAX;
 
 pub fn build_and_export(source: &Path, languages: &[LanguageKind], out: &Path) -> Result<()> {
-    let (map, symbols) = tolmap::geometry::build_curated(source, languages, out)?;
+    let (mut map, symbols) = tolmap::geometry::build_curated(source, languages, out)?;
+    // The curated renderer uses the hierarchical district documents.
+    // Legacy rooms and their references would duplicate symbols at startup.
+    map.symbols.clear();
+    map.uses.clear();
     let mut stream = io::BufWriter::new(io::stdout().lock());
     stream.write_all(MAGIC)?;
     write_document(&mut stream, 0, &map)?;

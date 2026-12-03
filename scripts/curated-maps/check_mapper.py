@@ -131,6 +131,7 @@ def check_mapping(root, binary, libraries):
     doc = json.loads(b"".join(first[0]))
     files = doc["F"]
     assert len(files) == 19 and len(first) > 1 and WELL_KNOWN in files
+    assert doc["S"] == doc["U"] == {}
     assert doc["excluded_tests"] == 1 and "frontend/src/fixture.test.ts" not in files
     assert not any(path.startswith(".repos/") for path in files)
     for path in ("frontend/src/comment-only.ts", "frontend/src/empty.ts"):

@@ -83,7 +83,8 @@ def check_site(root, assets):
     curate.write_site(root / "escape", assets, [specimen])
     escaped = (root / "escape/test/map/index.html").read_text()
     assert "</script><script>active</script>" not in escaped
-    assert b"</script><script>active</script>" in (root / "escape/test/map/chunks/map-0.part").read_bytes()
+    part = root / "escape/test/map/chunks" / specimen["commit"] / "map-0.part"
+    assert b"</script><script>active</script>" in part.read_bytes()
 
     workspace = root / "workspace"
     cache = curate.snapshot_path(workspace, fixture["slug"])

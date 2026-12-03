@@ -130,8 +130,8 @@ try {
       assert.deepEqual(await page.evaluate(() => [innerWidth, innerHeight]), [width, phone ? 844 : 820]);
       assert.equal(await oldPins.count(), 0);
       const district = await hit(page, width, "svg.map-svg text[data-k^='d:']");
-      await tap(district);
       const districtName = await mapSvg.locator(`text[data-k="${district.key}"]`).textContent();
+      await tap(district);
       await districtDetails.getByRole("heading", { name: districtName, exact: true }).waitFor();
 
       // In the pinned bin & partition district, schema.rs neighbors the

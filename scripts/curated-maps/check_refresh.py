@@ -130,7 +130,8 @@ def check_refresh(root, binary, libraries):
         page = workspace / "site" / SLUG / "index.html"
         original_page = page.read_bytes()
         assert snapshot["commit"].encode() in original_page and b"curated-data" in original_page
-        assert all((page.parent / "chunks" / part).read_bytes() == data for part, data in active_parts.items())
+        site_parts = page.parent / "chunks" / snapshot["commit"]
+        assert all((site_parts / part).read_bytes() == data for part, data in active_parts.items())
         assert refresh() == 0 and len(remote.requests) == 1  # Same pin costs no job.
 
         remote.blobs["unit0.py"] += b"\nextra = 1\n"
