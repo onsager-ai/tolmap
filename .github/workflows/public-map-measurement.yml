@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   measure:
+    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
@@ -18,14 +19,20 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: 5739128f2bbf57174a1dff974688bcaeba8f35be
+          ref: c588b6ee783b4ab97b24f0485a8a152e3ac5de9b
           path: reviewed-mapper
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: 4ff9bf7b5ab4da3715a76bff868b2dbc0d0d762e
+          ref: 3dd4e950357aa9572ba881cd258bf3560e14b182
           path: reviewed-viewer
           persist-credentials: false
+      - name: Record reviewed inputs before building
+        run: |
+          for checkout in reviewed-mapper reviewed-viewer; do
+            test -z "$(git -C "$checkout" status --porcelain)"
+            printf '%s=%s\n' "$checkout" "$(git -C "$checkout" rev-parse HEAD)"
+          done
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
@@ -51,6 +58,8 @@ jobs:
           PROFILE
           fi
       - name: Build the reviewed static viewer and install Chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/measurement-chromium
         working-directory: reviewed-viewer/web
         run: |
           corepack enable
@@ -58,6 +67,5 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm exec vite build --config curated/vite.config.ts --outDir "$RUNNER_TEMP/curated-assets"
           pnpm exec playwright install --with-deps --only-shell chromium
-          cp ../../.github/measurement/browser.mjs curated/measurement.mjs
       - name: Measure Magpie, then T3 Code, then conditional Orca
         run: bash .github/measurement/run.sh

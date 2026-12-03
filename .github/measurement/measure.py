@@ -8,6 +8,7 @@ from pathlib import Path
 import resource
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 from urllib.parse import quote
 
@@ -45,7 +46,7 @@ def report(**values):
 
 def phase(work, name):
     (work / "phase").write_text(name + "\n")
-    report(phase=name)
+    report(phase=name, elapsed_s=round(time.monotonic() - STARTED, 3))
 
 
 def git(repo, *args):
@@ -115,26 +116,32 @@ def inventory(repo, tree, max_files, max_bytes):
             continue
         size = int(size)
         tracked_bytes += size
-        ext = Path(os.fsdecode(raw_path)).suffix
-        if ext not in mapper.EXTENSIONS:
-            counts[ext or "(no extension)"] += 1
+        entry_path = Path(os.fsdecode(raw_path))
+        if (entry_path.suffix not in mapper.EXTENSIONS
+                and mapper.metadata_language(entry_path.name) is None):
             continue
         path = raw_path.decode("utf-8")
         sources.append(dict(path=path, mode=mode, type=kind, sha=obj, size=size))
         source_bytes += size
-        mapper.require(len(sources) <= max_files and source_bytes <= max_bytes,
-                       "eligible source exceeds the per-repository measurement bound")
+        if len(sources) > max_files or source_bytes > max_bytes:
+            report(inventory_partial=True, tracked_entries_seen=tracked_count,
+                   eligible_entries_seen=len(sources), eligible_bytes_seen=source_bytes)
+            raise mapper.Refused("eligible source and metadata exceed the per-repository measurement bound")
     report(tracked_entries=tracked_count, regular_tracked_bytes=tracked_bytes,
-           other_entry_counts=counts.most_common(12))
+           nonregular_entries=dict(counts))
     mapper.MAX_FILES = max_files
     mapper.MAX_SOURCE = max_bytes
     return mapper.source_files({"truncated": False, "tree": sources})
 
 
 def coverage(entries):
-    return {language: {"files": sum(item[2] == language for item in entries.values()),
-                       "bytes": sum(item[1] for item in entries.values() if item[2] == language)}
-            for language in sorted(set(mapper.EXTENSIONS.values()))}
+    totals = {language: {"source_files": 0, "source_bytes": 0, "metadata_files": 0, "metadata_bytes": 0}
+              for language in sorted(set(mapper.EXTENSIONS.values()))}
+    for path, (_, size, language) in entries.items():
+        kind = "source" if Path(path).suffix in mapper.EXTENSIONS else "metadata"
+        totals[language][f"{kind}_files"] += 1
+        totals[language][f"{kind}_bytes"] += size
+    return totals
 
 
 def stage(repo, source, wanted):
@@ -151,20 +158,21 @@ def stage(repo, source, wanted):
         mapper.require(proc.wait() == 0, "Git blob stream failed")
 
 
-def measure_mapper(work, binary, libraries, source, output, languages):
+def measure_mapper(work, binary, libraries, source, languages):
     def limits():
         # CPU and resident memory are bounded for the entire job by cgroup.
         resource.setrlimit(resource.RLIMIT_FSIZE, (mapper.MAX_PAGE, mapper.MAX_PAGE))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
-    def timed(command, **kwargs):
+    def timed(command, *, check, timeout, **kwargs):
         error_path = work / "mapper.stderr"
         with error_path.open("wb") as stderr:
+            # The runner cgroup supplies the aggregate deadline and CPU/RAM
+            # limits for this experiment. Retain B's options and stdout fd.
             measured = subprocess.run(
                 ["/usr/bin/time", "-o", str(work / "mapper.time"), "-f",
                  "mapper wall_s=%e user_s=%U sys_s=%S largest_rss_KiB=%M exit=%x", *command],
-                stdin=kwargs["stdin"], env=kwargs["env"], preexec_fn=kwargs["preexec_fn"],
-                stdout=subprocess.DEVNULL, stderr=stderr,
+                stderr=stderr, **kwargs,
             )
         if measured.returncode:
             with error_path.open("rb") as stderr:
@@ -177,29 +185,28 @@ def measure_mapper(work, binary, libraries, source, output, languages):
             }
             known = {b"no space left on device": "scratch space exhausted",
                      b"file too large": "file-size limit",
+                     b"exceed page size": "export size limit",
                      b"memory allocation": "allocation failure",
                      b"bwrap:": "Bubblewrap diagnostic"}
             report(mapper_exit=measured.returncode,
                    mapper_diagnostic=[message for key, message in known.items() if key in detail],
                    signal=signals.get(measured.returncode))
-        return measured.returncode
+        if check:
+            measured.check_returncode()
+        return measured
 
     # Invoke the reviewed function unchanged, preserving its exact bwrap argv.
     mapper.mapping_limits = limits
-    return_code = 0
-
-    def record(command, **kwargs):
-        nonlocal return_code
-        return_code = timed(command, **kwargs)
-
-    mapper.subprocess = SimpleNamespace(run=record, DEVNULL=subprocess.DEVNULL)
-    mapper.map_offline(binary, libraries, source, output, languages)
-    return return_code
+    mapper.subprocess = SimpleNamespace(run=timed, DEVNULL=subprocess.DEVNULL)
+    return mapper.map_offline(binary, libraries, source, languages)
 
 
 def sizes(paths):
     return {"bytes": sum(p.stat().st_size for p in paths),
             "gzip_bytes_level6": sum(len(gzip.compress(p.read_bytes(), compresslevel=6, mtime=0)) for p in paths)}
+
+
+STARTED = time.monotonic()
 
 
 def main():
@@ -226,35 +233,34 @@ def main():
     wanted = mapper.approved_sources(files, languages)
     report(eligible_before_path_filters=coverage(files), staged_candidate=coverage(wanted))
     languages = sorted({entry[2] for entry in wanted.values()})
-    source, out = work / "source", work / "out"
+    source = work / "source"
+    phase(work, "verified source and metadata staging")
     stage(repo, source, wanted)
     report(staged_verified=coverage(wanted), mapper_languages=languages)
 
     phase(work, "reviewed offline mapper")
-    out.mkdir(mode=0o700)
     binary = ROOT / "reviewed-mapper/target/release/tolmap"
     libraries = runner / "leiden/lib"
-    mapper_exit = measure_mapper(work, binary, libraries, source, out, languages)
-
-    if not mapper_exit:
-        phase(work, "map output validation and private static preview")
-    map_path = out / "map.json"
-    symbol_files = sorted((out / "map.symbols").glob("*.json"))
-    report(map_json=sizes([map_path]) if map_path.exists() else None, district_symbols=sizes(symbol_files))
-    if mapper_exit:
-        return 1
-    doc = mapper.read_json(map_path)
-    mapped = Counter(mapper.EXTENSIONS.get(Path(path).suffix, "other") for path in doc["F"])
-    report(mapped=dict(mapped), map_files=len(doc["F"]), districts=len(doc["districts"]),
-           map_lang=doc["lang"], excluded_tests=doc.get("excluded_tests"),
-           mapped_path_matches=sum(path in wanted for path in doc["F"]),
+    payload = measure_mapper(work, binary, libraries, source, languages)
+    phase(work, "map export validation")
+    snapshot = mapper.snapshot_from_build(payload)
+    doc = snapshot["map"]
+    mapped = doc["F"]
+    mapper.require(len(set(mapped)) == len(mapped)
+                   and all(path in wanted and Path(path).suffix in mapper.EXTENSIONS for path in mapped),
+                   "map contains duplicate paths or paths outside the staged source set")
+    report(mapped=coverage({path: wanted[path] for path in mapped}), map_files=len(mapped),
+           districts=len(doc["districts"]), map_lang=doc["lang"], excluded_tests=doc.get("excluded_tests"),
            extracted_by_language=(doc.get("coverage") or {}).get("by_language"),
            landmarks=len(doc["L"]), modularity=doc["q"])
-    snapshot = mapper.snapshot_from_build(out)
+    report(export_bytes=len(payload), export_gzip_bytes_level6=len(gzip.compress(payload, compresslevel=6, mtime=0)))
+    phase(work, "private static preview generation")
     curate.write_site(work / "site", runner / "curated-assets",
                       [{"slug": slug, "commit": commit, "date": date, **snapshot}], preview=True)
-    report(static_html=sizes([work / "site" / slug / "index.html"]),
-           static_assets=sizes(sorted((work / "site/assets").iterdir())))
+    site = work / "site"
+    report(static_html=sizes([site / slug / "index.html"]),
+           static_assets=sizes(sorted((site / "assets").iterdir())),
+           static_site_bytes=sum(path.stat().st_size for path in site.rglob("*") if path.is_file()))
     (work / "slug").write_text(slug + "\n")
     phase(work, "static preview built")
     return 0
