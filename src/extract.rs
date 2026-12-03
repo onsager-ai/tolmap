@@ -575,6 +575,7 @@ pub struct CochangeHistory {
 }
 
 enum HistorySource<'a> {
+    None,
     Checkout,
     Revision(&'a CochangeHistory),
     Capture(&'a mut String),
@@ -690,6 +691,23 @@ pub(crate) fn build_multi_source_with_symbols_progress(
         refs,
         install,
         HistorySource::Checkout,
+        progress,
+    )?;
+    Ok((graph, spool.expect("symbol collection requested")))
+}
+
+pub(crate) fn build_curated_with_symbols(
+    repo: &Path,
+    sources: &[(String, LanguageKind)],
+    progress: &crate::progress::Progress,
+) -> Result<(GraphData, crate::symbols::SymbolSpool)> {
+    let (graph, spool) = build_multi_source_inner(
+        repo,
+        sources,
+        true,
+        RefsMode::Hand,
+        &InstallMode::Off,
+        HistorySource::None,
         progress,
     )?;
     Ok((graph, spool.expect("symbol collection requested")))
@@ -7083,6 +7101,7 @@ fn git_history(
     progress: &crate::progress::StageCounter,
 ) -> Result<GitHistory> {
     let (source, capture) = match history {
+        HistorySource::None => return Ok(GitHistory::default()),
         HistorySource::Checkout => (None, None),
         HistorySource::Revision(source) => (Some(source), None),
         HistorySource::Capture(log) => (None, Some(log)),

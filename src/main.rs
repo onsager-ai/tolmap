@@ -186,6 +186,15 @@ enum Command {
         #[arg(long, default_value_t = tolmap::extract::InstallMode::Off)]
         install: tolmap::extract::InstallMode,
     },
+    /// Internal mapper for the curated static site.
+    #[command(hide = true)]
+    BuildCurated {
+        source: PathBuf,
+        #[arg(long, required = true, value_parser = ["py", "go", "ts", "rs"])]
+        lang: Vec<String>,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Dump the weighted graph after blending and pruning.
     DumpBlend {
         /// Repository checkout to extract.
@@ -925,6 +934,13 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let data = cli.data.as_deref();
     match cli.command {
+        Command::BuildCurated { source, lang, out } => {
+            let languages = lang
+                .iter()
+                .map(|language| tolmap::extract::LanguageKind::parse(language))
+                .collect::<Result<Vec<_>>>()?;
+            tolmap::geometry::build_curated(&source, &languages, &out).map(|_| ())
+        }
         Command::PersonalGithubCredential { operation } => {
             tolmap::personal_github::credential(&operation)
         }
