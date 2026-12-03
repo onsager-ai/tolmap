@@ -71,12 +71,11 @@ export function selectPins(
   _k: number,
   _zf: number,
   sel: number | null,
-  // 7d (#195/#203): chrome and already-drawn symbol-card boxes outrank pins
-  // on every profile. District and hub labels are then placed against the
-  // selected pins and hub rings in MapRenderer.paint(). A pin candidate
+  // Chrome outranks pins on every profile. MapRenderer.paint() places
+  // symbol, district and hub labels against the resulting pins. A pin candidate
   // landing on a preplaced box is skipped, same as if another pin had
   // already taken the spot. Optional and defaulted so pin-counts.ts's
-  // reporting call (which doesn't model chrome or card placement) keeps
+  // reporting call (which doesn't model chrome) keeps
   // working unchanged.
   preplaced: ReadonlyArray<[number, number, number, number]> = [],
 ): PinPlacement[] {

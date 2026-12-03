@@ -352,7 +352,7 @@ export class MapRenderer {
   private symVisible = new Set<number>();
   private symScreenAnchor = new Map<number, [number, number]>();
   // CI review finding (issue #82 C2): a carded file's own basename label
-  // (placeContentLabels), a landmark pin, a hub label or a folder label
+  // (placeContentLabels), a hub label or a folder label
   // could all still land ON TOP of that file's cards -- each of those is
   // drawn in a LATER pass than drawSymbolCardsPass, and none of them knew
   // the card region existed. A tap on a card then hit the overlay instead
@@ -2090,21 +2090,15 @@ export class MapRenderer {
       return [cx, cy];
     };
     const reservedHubCandidates = reserveMarkers ? this.hubCandidates() : null;
-    // Every profile selects pins before the label passes so the symbol-card
-    // pass can keep tabs and names off markers (#203). selectPins skips
-    // carded files, whose boxes exist only after its file loop, so the pass
-    // calls this lazily and paint() reuses the same selection for drawing.
-    let reservedPins: ReturnType<typeof selectPins> | null = null;
-    const selectReservedPins = () => {
-      if (!reservedPins) {
-        const carded: Array<[number, number, number, number]> = [];
-        for (const [x0, y0, x1, y1] of this.cardedFileBBox.values()) carded.push([x0, y0, x1 - x0, y1 - y0]);
-        reservedPins = selectPins(doc, this.districtArea, pinScreenOf, this.k, zf0, sel, [...reservedChromeBoxes, ...carded]);
-      }
-      return reservedPins;
-    };
-    const selectReservedMarkers = (): Array<[number, number, number, number]> => [
-      ...selectReservedPins().map(({ cx, cy }): [number, number, number, number] => [cx - 10, cy - 32, 20, 32]),
+    // A file reaching the symbol gate can have empty space in its bounds.
+    // Place pins first so that space does not hide a landmark. The card
+    // pass keeps file tabs and symbol names clear of these markers (#203).
+    const pins = reserveMarkers ? selectPins(doc, this.districtArea, pinScreenOf, this.k, zf0, sel, reservedChromeBoxes) : [];
+    // Pins and hub rings are fixed markers. Reserving hub rings before
+    // selecting pins dropped pins 3 and 4 at fit on dify because each tip
+    // sat on its own ring.
+    const reservedMarkerBoxes: Array<[number, number, number, number]> = [
+      ...pins.map(({ cx, cy }): [number, number, number, number] => [cx - 10, cy - 32, 20, 32]),
       ...(reservedHubCandidates ?? []).map(({ cx, cy, r }): [number, number, number, number] => [cx - r - 1, cy - r - 1, 2 * (r + 1), 2 * (r + 1)]),
     ];
 
@@ -2135,7 +2129,7 @@ export class MapRenderer {
         filesNeedingCards,
         state.selHSym,
         reserveMarkers ? reservedChromeBoxes : null,
-        reserveMarkers ? selectReservedMarkers : null,
+        reservedMarkerBoxes,
         reserveMarkers,
       );
     } else {
@@ -2265,26 +2259,15 @@ export class MapRenderer {
     // district ordering and label position. Hub, folder, neighbourhood and
     // file labels continue to share the same list.
     const placed: Array<[number, number, number, number]> = [];
-    let pins: ReturnType<typeof selectPins> = [];
     if (reserveMarkers) {
-      placed.push(...reservedChromeBoxes);
-      // Pins and hub rings are both fixed markers, so neither evicts the
-      // other. Review follow-up 2: hub rings used to be reserved BEFORE pin
-      // selection, and a landmark is often a hub itself -- its pin tip sits
-      // on its own ring -- so every such pin was dropped (dify at fit lost
-      // pins 3 and 4). Pins still skip chrome and carded files.
-      pins = selectReservedPins();
-      for (const { cx, cy } of pins) placed.push([cx - 10, cy - 32, 20, 32]);
-      for (const { cx, cy, r } of reservedHubCandidates ?? []) placed.push([cx - r - 1, cy - r - 1, 2 * (r + 1), 2 * (r + 1)]);
-      placed.push(...this.cardLabelBoxes);
+      placed.push(...reservedChromeBoxes, ...reservedMarkerBoxes, ...this.cardLabelBoxes);
     }
     const districtLabelLayer = el("g", {});
     this.placeDistrictLabels(districtLabelLayer, alwaysDrawn, islandFadeFloorZf, islandExceptionDistricts, placed, desktopLabels, reserveMarkers);
     // CI review finding (issue #82 C2): seed the SAME shared list with every
     // carded file's own screen bbox (recorded by drawSymbolCardsPass, which
-    // already ran above, before pins/hub labels/folder labels/file labels
-    // are placed) -- a tap meant for a card must never land on an overlay
-    // drawn on top of it. See cardedFileBBox's own doc comment.
+    // already ran above) so that hub, folder and file labels stay clear of
+    // symbol hit targets. See cardedFileBBox's own doc comment.
     for (const [x0, y0, x1, y1] of this.cardedFileBBox.values()) placed.push([x0, y0, x1 - x0, y1 - y0]);
     // B4 scope item 5: neighbourhood labels share the SAME collision list
     // ("below district names", spec) but are placed later, inside
@@ -3701,7 +3684,7 @@ export class MapRenderer {
    * `reservedChrome` and `reservedMarkers` supply the shared placement
    * boxes; when `reserveMarkers` is true, a tab or name under chrome, on a
    * marker or past the map's edge is dropped (docs/UX.md §5, #195/#201/#203). */
-  private drawSymbolCardsPass(g: SVGGElement, filesNeedingCards: readonly number[], selHSym: number | null, reservedChrome: ReadonlyArray<[number, number, number, number]> | null = null, reservedMarkers: (() => ReadonlyArray<[number, number, number, number]>) | null = null, reserveMarkers = false): void {
+  private drawSymbolCardsPass(g: SVGGElement, filesNeedingCards: readonly number[], selHSym: number | null, reservedChrome: ReadonlyArray<[number, number, number, number]> | null, reservedMarkers: ReadonlyArray<[number, number, number, number]>, reserveMarkers: boolean): void {
     const { doc } = this.state!;
     const needed = new Set(filesNeedingCards.map((i) => D_(doc, i)));
     this.refreshDecodedSymbols(this.state!.districtSymbols, needed);
@@ -3744,16 +3727,12 @@ export class MapRenderer {
     const placed: Array<[number, number, number, number]> = [];
     const hits = (b: [number, number, number, number]) => placed.some((r) => !(b[0] + b[2] < r[0] || b[0] > r[0] + r[2] || b[1] + b[3] < r[1] || b[1] > r[1] + r[3]));
     // Chrome, the map edge, landmark pins and hub rings outrank a tab or
-    // in-card name on every profile. The marker boxes come from paint()'s
-    // own pin selection, evaluated lazily after the file loop has collected
-    // every carded-file bbox.
-    let markerBoxes: ReadonlyArray<[number, number, number, number]> | null = null;
+    // in-card name on every profile.
     const placementBlocked = (b: [number, number, number, number]) => {
       if (!reserveMarkers) return false;
       const overlaps = (r: readonly number[]) => !(b[0] + b[2] < r[0] || b[0] > r[0] + r[2] || b[1] + b[3] < r[1] || b[1] > r[1] + r[3]);
       if (b[0] < 0 || b[1] < 0 || b[0] + b[2] > this.VW || b[1] + b[3] > this.VH || reservedChrome?.some(overlaps)) return true;
-      if (!markerBoxes) markerBoxes = reservedMarkers ? reservedMarkers() : [];
-      return markerBoxes.some(overlaps);
+      return reservedMarkers.some(overlaps);
     };
 
     // Issue #82 follow-up (round 3): a card can lose its OWN label to

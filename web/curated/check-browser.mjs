@@ -133,6 +133,9 @@ try {
       const file = await hit(page, width, "svg.map-svg [data-landmark-pin]", pins);
       await tap(file);
       await page.getByRole("article", { name: "File details" }).waitFor();
+      if (width === 728) {
+        await page.screenshot({ path: `${output}/tolmap-${width}-file-details.png` });
+      }
       await page.locator("svg.map-svg").dispatchEvent("wheel", {
         clientX: file.x, clientY: file.y, deltaY: -1500, ctrlKey: true,
       });
