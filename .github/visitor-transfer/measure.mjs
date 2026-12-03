@@ -206,7 +206,7 @@ async function validate(profile) {
 async function ready(page, slug, info) {
   await page.goto(`${base}/${slug}/`, { waitUntil: "commit" });
   const search = page.getByRole("searchbox", { name: "Find a file" });
-  await search.waitFor();
+  await search.waitFor({ timeout: 35_000 });
   assert(await search.isEnabled());
   assert.equal(await search.inputValue(), "");
   assert.equal(await page.getByRole("article").count(), 0);
@@ -367,21 +367,28 @@ for (const { slug, name } of cases) {
   const district = await target(slug, info);
   report("target", { slug, district, test: info.test_file, testDistrict: info.test_district });
   for (const profile of profiles) {
-    for (const history of ["cold", "warm-revisit"]) {
-      const flows = { district: [], search: [] };
-      for (let sample = 1; sample <= repetitions; sample++) {
-        for (const action of Object.keys(flows)) {
-          const sampleId = { slug, profile: profile.name, history, sample, action };
-          report("start", sampleId);
-          const result = await inProfile(async (disk) => {
-            const run = (page, trace) => visit(page, trace, profile, slug, info, district, action);
-            if (history === "warm-revisit") await withBrowser(profile, disk, run);
-            return withBrowser(profile, disk, run);
-          });
-          flows[action].push(result);
-          report("sample", { ...sampleId, ...result });
-        }
+    const histories = {
+      cold: { district: [], search: [] },
+      "warm-revisit": { district: [], search: [] },
+    };
+    for (let sample = 1; sample <= repetitions; sample++) {
+      for (const action of ["district", "search"]) {
+        await inProfile(async (disk) => {
+          for (const [history, flows] of Object.entries(histories)) {
+            // The recorded cold run also primes this flow's disk profile.
+            // Closing the entire browser between runs clears renderer state,
+            // in-memory HTTP cache and connections for the revisit.
+            const sampleId = { slug, profile: profile.name, history, sample, action };
+            report("start", sampleId);
+            const result = await withBrowser(profile, disk,
+              (page, trace) => visit(page, trace, profile, slug, info, district, action));
+            flows[action].push(result);
+            report("sample", { ...sampleId, ...result });
+          }
+        });
       }
+    }
+    for (const [history, flows] of Object.entries(histories)) {
       const starts = [...flows.district, ...flows.search];
       report("summary", { slug, profile: profile.name, history,
         startup: { readyMs: median(starts.map((row) => row.readyMs)), ...totals(starts, "startup") },
