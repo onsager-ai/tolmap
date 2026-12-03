@@ -3277,6 +3277,7 @@ mod tests {
 #[cfg(test)]
 mod parent_walk_reference {
     use super::*;
+    use std::path::PathBuf;
     use tree_sitter::Parser;
 
     fn old_kind(node: Node<'_>, lang: LanguageKind) -> Option<usize> {
