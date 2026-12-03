@@ -121,6 +121,8 @@ jobs:
       - uses: actions/download-artifact@v4.3.0
         with:
           artifact-ids: ${{ steps.artifact.outputs.id }}
+          # Download by ID otherwise creates an artifact-name subdirectory.
+          merge-multiple: true
           path: ${{ runner.temp }}/release-artifact
           run-id: ${{ inputs.package_run_id }}
           github-token: ${{ github.token }}
@@ -229,6 +231,7 @@ jobs:
       - uses: actions/download-artifact@v4.3.0
         with:
           artifact-ids: ${{ needs.guard.outputs.artifact_id }}
+          merge-multiple: true
           path: release-artifact
           run-id: ${{ inputs.package_run_id }}
           github-token: ${{ github.token }}
