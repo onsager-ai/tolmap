@@ -219,7 +219,7 @@ def interrupt_publication(workspace, action, boundary):
 
     child = os.fork()
     if child == 0:
-        with curate.locked_workspace(workspace), patch.object(curate, "publish_site", stop):
+        with patch.object(curate, "publish_site", stop):
             action()
         os._exit(92)
     _, status = os.waitpid(child, 0)
@@ -247,12 +247,13 @@ def check_atomic_generations(root, assets):
                 return pin
 
             def run():
-                if command == "stage":
-                    return curate.stage(workspace, assets, approvals)
-                if command == "refresh":
-                    refuses(lambda: curate.refresh(workspace, slug, Path("unused"), Path("unused")))
-                else:
-                    curate.revoke(workspace, slug, approvals)
+                with curate.locked_workspace(workspace):
+                    if command == "stage":
+                        return curate.stage(workspace, assets, approvals)
+                    if command == "refresh":
+                        refuses(lambda: curate.refresh(workspace, slug, Path("unused"), Path("unused")))
+                    else:
+                        curate.revoke(workspace, slug, approvals)
 
             with curate.locked_workspace(workspace):
                 entries = []
@@ -283,25 +284,24 @@ def check_atomic_generations(root, assets):
                     assert not (site / slug).exists() and not (site / alias).exists()
                     assert all(interrupted_site[path] == digest for path, digest in before.items()
                                if str(path).startswith((kept + "/", "assets/curated.")))
-                with curate.locked_workspace(workspace):
-                    run()
-                    after = site_fingerprint(site)
-                    run()
-                    assert site_fingerprint(site) == after
-                    if boundary == "after":
-                        assert after == interrupted_site
-                    assert set(curate.catalog_rows(site)) == {kept}
-                    assert not (site / slug).exists() and not (site / alias).exists()
-                    assert all(after[path] == digest for path, digest in before.items()
-                               if str(path).startswith((kept + "/", "assets/curated.")))
-                    assert not curate.snapshot_path(workspace, slug).exists()
-                    assert not (workspace / ".site-candidate").exists()
-                    if command == "revoke":
-                        assert not curate.snapshot_path(workspace, alias).exists()
-                        assert curate.approved(alias, approvals, curate.resolved_opt_outs(workspace)) is None
-                        with patch.object(curate, "eligible") as check:
-                            refuses(lambda: curate.refresh(workspace, alias, Path("unused"), Path("unused")))
-                            check.assert_not_called()
+                run()
+                after = site_fingerprint(site)
+                run()
+                assert site_fingerprint(site) == after
+                if boundary == "after":
+                    assert after == interrupted_site
+                assert set(curate.catalog_rows(site)) == {kept}
+                assert not (site / slug).exists() and not (site / alias).exists()
+                assert all(after[path] == digest for path, digest in before.items()
+                           if str(path).startswith((kept + "/", "assets/curated.")))
+                assert not curate.snapshot_path(workspace, slug).exists()
+                assert not (workspace / ".site-candidate").exists()
+                if command == "revoke":
+                    assert not curate.snapshot_path(workspace, alias).exists()
+                    assert curate.approved(alias, approvals, curate.resolved_opt_outs(workspace)) is None
+                    with curate.locked_workspace(workspace), patch.object(curate, "eligible") as check:
+                        refuses(lambda: curate.refresh(workspace, alias, Path("unused"), Path("unused")))
+                        check.assert_not_called()
     print("Stage, refresh and revoke preserve complete generations across SIGKILL at the publication boundary")
 
 
@@ -327,7 +327,8 @@ def retain_legacy_fixture(workspace, previous):
         return curate.Pin(entry["commit"], entry["tree"], entry["date"], {})
 
     def revoke():
-        curate.revoke(workspace, withdrawn, approvals)
+        with curate.locked_workspace(workspace):
+            curate.revoke(workspace, withdrawn, approvals)
 
     with patch.object(curate, "eligible", side_effect=pin):
         before = site_fingerprint(site)
@@ -339,8 +340,7 @@ def retain_legacy_fixture(workspace, previous):
         assert not (site / withdrawn).exists()
         assert all(after[path] == digest for path, digest in before.items()
                    if str(path).startswith((kept + "/", "assets/curated.")))
-        with curate.locked_workspace(workspace):
-            revoke()
+        revoke()
         assert site_fingerprint(site) == after
     print("Historical static generation survived both publication interruptions")
 

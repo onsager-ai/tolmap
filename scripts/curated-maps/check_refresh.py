@@ -11,7 +11,7 @@ import tempfile
 from unittest.mock import patch
 
 import curate
-from check import interrupted, refuses
+from check import interrupt_publication, interrupted, refuses, site_fingerprint
 from check_mapper import source_tree, symbol_edge_documents, synthetic_sources
 from mapper import MARKER, split_document, validate_bundle
 
@@ -132,10 +132,12 @@ def check_refresh(root, binary, libraries):
         # A current manifest with bad bytes fails closed.
         active = chunk_root / curate.static_chunk_key(snapshot)
         district_part = next(part for part in active_parts if part.startswith("d"))
+        published = site_fingerprint(workspace / "site")
         (active / district_part).write_bytes(b"{}")
         refuses(refresh)
-        assert stage() == 1
-        assert cache.exists() and not page.exists() and len(remote.requests) == 1
+        refuses(stage)
+        assert cache.read_bytes() == first and len(remote.requests) == 1
+        assert site_fingerprint(workspace / "site") == published
         for part, data in active_parts.items():
             (active / part).write_bytes(data)
         assert stage() == 0 and page.read_bytes() == original_page
@@ -162,6 +164,8 @@ def check_refresh(root, binary, libraries):
         assert legacy.exists() and not active.exists() and page.read_bytes() == original_page
         assert stage() == 1
         assert page.read_bytes() == original_page
+
+        real_write_json = curate.write_json
 
         def interrupt_snapshot_manifest(path, *args):
             if path == cache:
@@ -351,6 +355,63 @@ def check_mixed_migration(root, assets, binary, libraries, allowlist, snapshot, 
         assert not legacy.exists() and not prior_overview.exists()
         assert (site / keep / "index.html").read_bytes() == other
         assert all(not (site / slug).exists() for slug in (opted_out, private))
+
+        # Keep a legacy snapshot staged while the other map is withdrawn.
+        keep_manifest = curate.snapshot_path(workspace, keep)
+        keep_snapshot = curate.read_json(keep_manifest)
+        del keep_snapshot["bundle_version"]
+        curate.write_json(keep_manifest, keep_snapshot)
+        kept = site / keep
+        kept_page = kept / "index.html"
+        kept_page.write_bytes(other.replace(f"/chunks/{chunk_key}/".encode(), f"/chunks/{commit}/".encode()))
+        kept_chunks = kept / "chunks"
+        (kept_chunks / chunk_key).rename(kept_chunks / commit)
+        (kept_chunks / commit / "map-0.part").write_bytes(prior_bytes)
+        retained = {
+            path: digest for path, digest in site_fingerprint(site).items()
+            if path.is_relative_to(keep)
+        }
+        approvals = curate.read_json(allowlist)
+
+        for boundary, quota_blocks_retry in (("before", True), ("after", True), ("before", False)):
+            published = site_fingerprint(site)
+            requests = len(remote.requests)
+            curate.write_json(allowlist, {name: entry for name, entry in approvals.items() if name != SLUG})
+            interrupt_publication(workspace, lambda: refresh(binary), boundary)
+            assert not manifest.exists() and not source_chunks.exists()
+            if boundary == "before":
+                assert site_fingerprint(site) == published
+            else:
+                assert not page.parent.exists()
+            post_interrupt = site_fingerprint(site)
+
+            # The same-day reservation still applies when eligibility recovers.
+            curate.write_json(allowlist, approvals)
+            if quota_blocks_retry:
+                try:
+                    refresh(binary)
+                except curate.Refused as error:
+                    assert str(error) == "this repository already had a remap attempt today (UTC)"
+                else:
+                    raise AssertionError("expected the recovered refresh to hit quota")
+                assert not manifest.exists() and len(remote.requests) == requests
+            else:
+                curate.write_json(ledger, {"2000-01-01": [7]})
+                assert refresh(binary) == 0 and len(remote.requests) == requests + 1
+                assert manifest.exists()
+            excluded = site_fingerprint(site)
+            assert set(curate.catalog_rows(site)) == {keep} and not page.parent.exists()
+            assert all(excluded[path] == digest for path, digest in retained.items())
+            if boundary == "after":
+                assert excluded == post_interrupt
+            assert not (workspace / ".site-candidate").exists()
+            assert curate.read_json(workspace / "opt-outs.json") == {opted_out: ids[opted_out]}
+
+            if quota_blocks_retry:
+                curate.write_json(ledger, {"2000-01-01": [7]})
+                assert refresh(binary) == 0 and len(remote.requests) == requests + 1
+                assert manifest.exists() and site_fingerprint(site) == excluded
+            assert stage() == 1 and page.exists()
 
 
 def blocked_revoke(workspace, allowlist):

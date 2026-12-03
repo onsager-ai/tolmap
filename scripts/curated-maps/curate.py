@@ -717,6 +717,10 @@ def refresh_state(workspace, slug):
     current = snapshot_path(workspace, slug)
     denied = resolved_opt_outs(workspace)
     allowlist = load_allowlist()
+    # A killed withdrawal can remove the manifest before exchanging the site.
+    # Finish that exclusion before recovered eligibility can admit a new snapshot.
+    if not current.exists() and (workspace / "site" / slug / "index.html").is_file():
+        withdraw_published(workspace, allowlist, denied, slug, None)
     try:
         snapshot = read_json(current) if current.exists() else None
         if snapshot is not None:

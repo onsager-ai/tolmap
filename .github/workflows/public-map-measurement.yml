@@ -2,7 +2,7 @@ name: Public map measurement
 
 on:
   push:
-    branches: [t3/curated-atomic-site-publication]
+    branches: [t3/curated-atomic-refresh-retry]
     paths:
       - .github/workflows/public-map-measurement.yml
       - .github/measurement/**
