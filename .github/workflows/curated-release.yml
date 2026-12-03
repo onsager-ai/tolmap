@@ -1,0 +1,139 @@
+name: Prepare curated v1 static release
+
+# This workflow never uploads artifacts or deploys a site.
+on:
+  push:
+    branches: [t3/prepare-two-map-static-publish]
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - name: Check out and verify the exact public candidate SHA anonymously
+        env:
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          git init --quiet --template=
+          git -c http.followRedirects=false fetch --no-tags --depth=1 \
+            https://github.com/onsager-ai/tolmap.git "$GITHUB_SHA"
+          git checkout --detach "$GITHUB_SHA"
+          candidate=$(git rev-parse HEAD)
+          test "$candidate" = "$GITHUB_SHA"
+          printf 'Final source and CI checkout %s\n' "$candidate"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.21.0"
+      - name: Run the core Rust gates and build the Tolmap mapper
+        run: |
+          export LEIDEN_PREFIX="$RUNNER_TEMP/leiden"
+          cargo fmt --all -- --check
+          bash scripts/install-leiden.sh "$LEIDEN_PREFIX" >"$RUNNER_TEMP/leiden-build.log" 2>&1 || {
+            tail -60 "$RUNNER_TEMP/leiden-build.log"
+            exit 1
+          }
+          cargo clippy --locked --release --all-targets
+          cargo test --locked --release
+          cargo build --locked --release --bin tolmap
+          cargo run --release --bin generate-types -- --check
+          # Match the offline parity gate in ci.yml. Keep all generated maps
+          # on this disposable runner, including the parity outputs.
+          mkdir -p "$RUNNER_TEMP/offline-parity"
+          for name in flask httpx; do
+            ./target/release/tolmap build --graph "data/ci/${name}.graph.json" \
+              --name "$name" --out "$RUNNER_TEMP/offline-parity" --refs hand --resolution 1.1
+            ./target/release/tolmap parity "data/${name}.json" "$RUNNER_TEMP/offline-parity/${name}.json"
+          done
+      - name: Install the reviewed Bubblewrap launcher configuration
+        run: |
+          sudo apt-get install -y apparmor bubblewrap
+          if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1 ]; then
+            sudo apparmor_parser -r <<'PROFILE'
+          abi <abi/4.0>,
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          fi
+      - name: Check staging, failure recovery, and byte-identical sandbox builds
+        run: python3 -I -B -c 'import runpy, sys; sys.path.insert(0, "scripts/curated-maps"); runpy.run_path("scripts/curated-maps/check_mapper.py", run_name="__main__")' --mapper target/release/tolmap --libraries "$RUNNER_TEMP/leiden/lib"
+      - name: Check same-pin migration and withdrawal
+        run: python3 -B scripts/curated-maps/check_refresh.py --mapper target/release/tolmap --libraries "$RUNNER_TEMP/leiden/lib"
+      - name: Build the integrated static viewer and install Chromium
+        id: browser-build
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/measurement-chromium
+        working-directory: web
+        run: |
+          corepack enable
+          corepack prepare pnpm@9.15.9 --activate
+          pnpm install --frozen-lockfile
+          pnpm exec tsc --project tsconfig.app.json --noEmit
+          pnpm exec vite build --config curated/vite.config.ts --outDir "$RUNNER_TEMP/curated-assets"
+          pnpm exec playwright install --with-deps --only-shell chromium
+      - name: Confirm approved public repository identities and source pins
+        env:
+          CURATED_ELIGIBILITY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          install -d -m 700 "$RUNNER_TEMP/curated-release"
+          python3 -I -B .github/curated-release/prepare.py eligibility "$RUNNER_TEMP/curated-release/pins.json"
+      - name: Build the complete two-map site and verify browser and withdrawal behavior
+        run: bash .github/curated-release/run.sh "$RUNNER_TEMP/curated-release"
+      - name: Recheck repository eligibility after the build
+        env:
+          CURATED_ELIGIBILITY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -I -B .github/curated-release/prepare.py eligibility "$RUNNER_TEMP/curated-release/pins.json"
+      - name: Remove the runner-only release tree
+        if: ${{ always() }}
+        run: rm -rf -- "$RUNNER_TEMP/curated-release"
+      - name: Verify atomic publication and both viewer generations on loopback
+        if: ${{ !cancelled() && steps.browser-build.outcome == 'success' }}
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/measurement-chromium
+        run: |
+          python3 -B scripts/curated-maps/check.py "$RUNNER_TEMP/curated-assets"
+          # Use the actual old static generator and viewer at the last unversioned pin.
+          legacy=8dc2ae94666922f503e61f11d28c0b78a2a5855a
+          legacy_checkout="$RUNNER_TEMP/legacy-checkout"
+          mkdir "$legacy_checkout"
+          git -c http.followRedirects=false fetch --no-tags --depth=1 \
+            https://github.com/onsager-ai/tolmap.git "$legacy"
+          test "$(git rev-parse FETCH_HEAD)" = "$legacy"
+          git archive "$legacy" bindings scripts/curated-maps web/curated web/public web/src \
+            web/package.json web/tsconfig.json web/tsconfig.app.json web/tsconfig.node.json \
+            web/check-fixtures/onsager-ai__tolmap.json.gz web/check-fixtures/onsager-ai__tolmap.symbols.tar.gz \
+            data/fixtures.toml data/flask.json | tar -x -C "$legacy_checkout"
+          ln -s "$GITHUB_WORKSPACE/web/node_modules" "$legacy_checkout/web/node_modules"
+          (
+            cd "$legacy_checkout/web"
+            pnpm exec vite build --config curated/vite.config.ts --outDir "$RUNNER_TEMP/legacy-assets"
+          )
+          python3 -B "$legacy_checkout/scripts/curated-maps/curate.py" preview \
+            --assets "$RUNNER_TEMP/legacy-assets" --output "$RUNNER_TEMP/legacy-preview"
+          python3 -B scripts/curated-maps/check.py "$RUNNER_TEMP/curated-assets" \
+            --legacy-preview "$RUNNER_TEMP/legacy-preview" --legacy-workspace "$RUNNER_TEMP/legacy-workspace"
+          export CURATED_LEGACY_URL=http://127.0.0.1:8877
+          python3 -m http.server 8877 --bind 127.0.0.1 --directory "$RUNNER_TEMP/legacy-workspace/site" &
+          legacy_server=$!
+          trap 'kill "$legacy_server"' EXIT
+          python3 -B scripts/curated-maps/curate.py preview --assets "$RUNNER_TEMP/curated-assets" --output "$RUNNER_TEMP/curated-preview"
+          python3 -m http.server 8876 --bind 127.0.0.1 --directory "$RUNNER_TEMP/curated-preview" &
+          server=$!
+          trap 'kill "$legacy_server" "$server"' EXIT
+          for attempt in 1 2 3 4 5; do
+            curl -fsS -o /dev/null http://127.0.0.1:8876/ &&
+              curl -fsS -o /dev/null "$CURATED_LEGACY_URL/" && break
+            sleep 1
+          done
+          mkdir -p "$RUNNER_TEMP/curated-screenshots"
+          node web/curated/check-browser.mjs http://127.0.0.1:8876 "$RUNNER_TEMP/curated-screenshots"

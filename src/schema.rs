@@ -336,7 +336,7 @@ pub struct DistrictSymbols {
     pub symbols: Vec<HierSymbolRow>,
     #[serde(deserialize_with = "deserialize_symbol_edges")]
     pub edges: Vec<[usize; 4]>,
-    #[serde(default = "symbol_edge_kinds")]
+    #[serde(default = "symbol_edge_kinds", skip_serializing_if = "Vec::is_empty")]
     pub kinds: Vec<String>,
     pub module_code_lines: BTreeMap<usize, usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

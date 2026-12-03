@@ -132,6 +132,23 @@ body:has(.curated-directory, .curated-heading) {
   font-weight: 600;
 }
 
+.curated-search {
+  display: grid;
+  gap: 0.35rem;
+  margin-bottom: 1rem;
+}
+
+.curated-search input {
+  width: 100%;
+  min-height: 44px;
+  font: inherit;
+  padding: 0.4rem 0.65rem;
+  color: inherit;
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+}
+
 .curated-crumbs,
 .curated-items {
   display: flex;

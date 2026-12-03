@@ -491,16 +491,30 @@ pub fn build_multi_warm_with_progress(
 
 /// Build a cold map from a curator-staged, source-only tree. Acquisition,
 /// repository eligibility and process limits are owned by the curator script.
-pub fn build_curated(repo: &Path, languages: &[LanguageKind], out: &Path) -> Result<PathBuf> {
+pub fn build_curated(
+    repo: &Path,
+    languages: &[LanguageKind],
+    out: &Path,
+) -> Result<(MapDocument, crate::schema::SymbolsDocument)> {
     let sources = languages
         .iter()
         .map(|language| (".".to_owned(), *language))
         .collect::<Vec<_>>();
     let progress = crate::progress::Progress::silent();
     let (graph, symbols) = extract::build_curated_with_symbols(repo, &sources, &progress)?;
-    let excluded_tests = extract::excluded_tests(repo, &sources)?;
+    #[cfg(target_os = "linux")]
+    {
+        let (spool_bytes, segments) = symbols.storage_size();
+        let stats = rustix::fs::statvfs("/tmp")?;
+        let scratch_used = (stats.f_blocks - stats.f_bfree) * stats.f_frsize;
+        eprintln!(
+            "TOLMAP_CURATED phase=extracted scratch_used={scratch_used} spool_bytes={spool_bytes} segments={segments} graph_files={}",
+            graph.nodes.len()
+        );
+    }
+    let excluded_tests = extract::excluded_tests_with_hidden(repo, &sources, true)?;
     let nodes = graph.nodes.clone();
-    let output = build_from_graph_with_exclusions(
+    let map = prepare_map(
         graph,
         Some(excluded_tests),
         "map".to_owned(),
@@ -517,8 +531,17 @@ pub fn build_curated(repo: &Path, languages: &[LanguageKind], out: &Path) -> Res
         None,
         &progress,
     )?;
-    crate::symbols::write_sibling_with_progress(repo, &nodes, &output, symbols, &progress)?;
-    Ok(output)
+    #[cfg(target_os = "linux")]
+    {
+        let stats = rustix::fs::statvfs("/tmp")?;
+        let scratch_used = (stats.f_blocks - stats.f_bfree) * stats.f_frsize;
+        eprintln!(
+            "TOLMAP_CURATED phase=layout scratch_used={scratch_used} mapped_files={}",
+            map.files.len()
+        );
+    }
+    let symbols = crate::symbols::mapped_symbols(repo, &nodes, &map, symbols, &progress)?;
+    Ok((map, symbols))
 }
 
 /// Runs the pipeline (partition, naming, geometry, parcels) against an
@@ -592,6 +615,39 @@ pub(crate) fn build_from_graph_with_exclusions(
     previous_document: Option<&MapDocument>,
     progress: &crate::progress::Progress,
 ) -> Result<PathBuf> {
+    let document = prepare_map(
+        graph,
+        excluded_tests,
+        map_name,
+        out,
+        resolution,
+        features,
+        previous_document,
+        progress,
+    )?;
+    let write_stage = progress.stage(crate::progress::StageId::WriteMap, None);
+    let output = out.join(format!("{}.json", document.repo));
+    let bytes = serde_json::to_vec(&document)?;
+    let temporary = output.with_extension("json.tmp");
+    let byte_count = bytes.len() as u64;
+    fs::write(&temporary, bytes)?;
+    fs::rename(&temporary, &output)?;
+    write_stage.set(byte_count);
+    write_stage.finish();
+    Ok(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_map(
+    graph: GraphData,
+    excluded_tests: Option<usize>,
+    map_name: String,
+    out: &Path,
+    resolution: f64,
+    features: BuildFeatures,
+    previous_document: Option<&MapDocument>,
+    progress: &crate::progress::Progress,
+) -> Result<MapDocument> {
     let partitioner = LeidenFfi;
     let previous_membership = previous_document.map(|document| {
         document
@@ -705,17 +761,7 @@ pub(crate) fn build_from_graph_with_exclusions(
         document.file_neighbourhoods = Some(partition.file_ids.clone());
         document.neighbourhoods = Some(output.neighbourhoods);
     }
-    let write_stage = progress.stage(crate::progress::StageId::WriteMap, None);
-    fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
-    let output = out.join(format!("{}.json", document.repo));
-    let bytes = serde_json::to_vec(&document)?;
-    let temporary = output.with_extension("json.tmp");
-    let byte_count = bytes.len() as u64;
-    fs::write(&temporary, bytes)?;
-    fs::rename(&temporary, &output)?;
-    write_stage.set(byte_count);
-    write_stage.finish();
-    Ok(output)
+    Ok(document)
 }
 
 fn compact(

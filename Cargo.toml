@@ -9,6 +9,7 @@ build = "build.rs"
 [dependencies]
 anyhow = "=1.0.104"
 tempfile = "=3.27.0"
+flate2 = "=1.1.10"
 clap = { version = "=4.6.7", features = ["derive"] }
 # `libc::geteuid()` -- std has no safe way to ask "am I root", and dropping
 # the worker child to an unprivileged uid/gid (service::executor)
@@ -90,7 +91,7 @@ sha2 = "=0.10.9"
 cc = "=1.4.7"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# Already used by tempfile. The offline mapper needs directory-relative opens.
+# Already used by tempfile. The offline mapper reports scratch allocation.
 rustix = { version = "=1.1.5", features = ["fs"] }
 
 [patch.crates-io]
@@ -99,7 +100,6 @@ rustix = { version = "=1.1.5", features = ["fs"] }
 tree-sitter-python = { path = "vendor/tree-sitter-python" }
 
 [dev-dependencies]
-flate2 = "=1.1.10"
 # tower::ServiceExt::oneshot -- drives the axum Router directly in
 # tests/service_hardening.rs without binding a real socket. Already in
 # Cargo.lock as an axum dependency; pinning the same version here just
