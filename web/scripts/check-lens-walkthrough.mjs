@@ -154,6 +154,54 @@ try {
     await shot('step-unresolved');
     assert.ok(mapResponses.length >= 1);
     assert.deepEqual(errors, [], `${profile}/${theme} browser errors`);
+
+    if (theme === 'light') {
+      const whole = Promise.withResolvers();
+      const snapshot = '/api/maps/snapshot/lens-fixture';
+      const map = JSON.parse(mapBytes);
+      await page.route('**/snapshot/lens-fixture?*', async route => {
+        if (!route.request().isNavigationRequest()) return route.fallback();
+        const response = await route.fetch();
+        const body = (await response.text()).replace('<head>', '<head><meta name="tolmap-personal">');
+        await route.fulfill({ response, body });
+      });
+      let wholeDelivered = false;
+      const earlyRequests = [];
+      await page.route(url => url.origin === origin && (url.pathname === snapshot || url.pathname.startsWith(`${snapshot}/`)), async route => {
+        const url = new URL(route.request().url());
+        const headers = { 'x-tolmap-snapshot': 'lens-fixture', 'x-tolmap-commit': commit };
+        if (url.pathname === snapshot && !url.search) {
+          await whole.promise;
+          wholeDelivered = true;
+          return route.fulfill({ body: mapBytes, contentType: 'application/json', headers });
+        }
+        if (url.searchParams.get('kind') === 'overview') {
+          const { repo, q, lang, names, districts, roads, coverage } = map;
+          const overview = { repo, q, lang, names, districts, roads, coverage, file_count: map.F.length,
+            has_parcels: !!map.P, map_sha256: 'lens-fixture', files: {}, landmarks: [], flows: [], summaries: {} };
+          return route.fulfill({ json: { kind: 'overview', data: overview }, headers });
+        }
+        if (url.pathname.includes('/lenses') && !wholeDelivered) earlyRequests.push(url.pathname);
+        if (url.searchParams.get('kind') === 'search') return route.fulfill({ json: { kind: 'search', data: [] }, headers });
+        return route.fallback();
+      });
+      const fetchingWhole = page.waitForRequest(request => new URL(request.url()).pathname === snapshot);
+      await page.goto(`${base}/snapshot/lens-fixture?lens=flask-request&path=${path.name}&step=2`);
+      try {
+        await fetchingWhole;
+        await page.getByRole('status').filter({ hasText: 'Loading map data' }).waitFor();
+        await settleCamera(page);
+        assert.deepEqual(earlyRequests, [], 'an active lens must wait for the complete map');
+        assert.equal(await walk.count(), 0, 'walkthrough must wait for the complete map');
+        assert.equal(params().get('file'), null, 'the delayed step must not select a sparse map file');
+      } finally {
+        whole.resolve();
+      }
+      await assertFramed(path.stops[1].spec, 2);
+      assert.deepEqual(earlyRequests, []);
+      assert.deepEqual(errors, [], `${profile} delayed personal lens browser errors`);
+      console.log(`${profile}: active lens and deep-link restore waited for the complete personal map`);
+    }
     await context.close();
   }
 } catch (error) {

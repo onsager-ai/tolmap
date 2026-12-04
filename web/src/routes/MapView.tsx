@@ -8,7 +8,7 @@ import { SourceReader } from "@/reader/SourceReader";
 import { useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { useNavigate, useParams, useRouter, useSearch } from "@tanstack/react-router";
 import { useCatalogue, useMapDocument, useDistrictSymbolsMap } from "@/data/queries";
-import { usePersonalMap } from "@/data/mapPieces";
+import { usePersonalMap, usePersonalOverview } from "@/data/mapPieces";
 import { personalWeb } from "@/host";
 import { MapCanvas, type MapCanvasHandle } from "@/map/MapCanvas";
 import type { FrameInsets, MapRendererCallbacks } from "@/map/MapRenderer";
@@ -65,7 +65,6 @@ export function MapView() {
 function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   const search = useSearch({ strict: false }) as MapSearch;
   const navigate = useNavigate();
-  const comparison = useComparison(owner, repo, { ...search, compare: search.compare && !search.lens_compare });
   const sourceActionRef = useRef<HTMLButtonElement>(null);
   const sourceWasOpen = useRef(!!search.read);
   useEffect(() => {
@@ -84,19 +83,27 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   const [indexTab, setIndexTab] = useState<"districts" | "folders">("districts");
   const [pathPick, setPathPick] = useState<PathPick | null>(null);
   const pin = { commit: search.base ?? search.commit ?? early.commit, wait: early.waiting };
-  const wantedDistricts = useMemo(() => requested.pin === pin.commit ? requested.ids : new Set<number>(), [requested, pin.commit]);
+  const overview = usePersonalOverview(owner, repo, pin);
+  const snapshot = overview.data?.snapshot ?? undefined;
+  const mapKey = personalWeb ? snapshot : pin.commit;
+  const wantedDistricts = useMemo(() => requested.pin === mapKey ? requested.ids : new Set<number>(), [requested, mapKey]);
   function setWantedDistricts(update: (ids: Set<number>) => Set<number>) {
     setRequested(current => {
-      const ids = update(current.pin === pin.commit ? current.ids : new Set<number>());
-      return ids === current.ids ? current : { pin: pin.commit, ids };
+      const ids = update(current.pin === mapKey ? current.ids : new Set<number>());
+      return ids === current.ids ? current : { pin: mapKey, ids };
     });
   }
   const full = search.layer !== "d" || !!(quality || indexTab === "folders" || pathPick || search.dir || search.lens || search.compare);
-  const personal = usePersonalMap(owner, repo, pin, wantedDistricts, search.file, search.d, full, hint?.pin === pin.commit ? hint : undefined);
+  const personal = usePersonalMap(overview, pin.wait, wantedDistricts, search.file, search.d, full, hint?.pin === mapKey ? hint : undefined);
   const legacy = useMapDocument(owner, repo, pin);
   const { data: doc, isLoading, isError, error, source, indexedCommit, mapSha256, repositoryId } = personalWeb ? personal : legacy;
-  const readOwner = personal.snapshot ? "snapshot" : owner;
-  const readRepo = personal.snapshot ?? repo;
+  const readOwner = snapshot ? "snapshot" : owner;
+  const readRepo = snapshot ?? repo;
+  const resolvedCommit = indexedCommit ?? pin.commit;
+  const comparison = useComparison(readOwner, readRepo, {
+    ...search,
+    compare: search.compare && !search.lens_compare && (!personalWeb || !!snapshot),
+  });
   const flows = personal.overview?.flows;
   const summaries = !personal.whole ? personal.overview?.summaries : undefined;
   const pieces = useMemo(() => flows ? {
@@ -112,8 +119,11 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     : undefined;
   const repoLabel = repositoryLabel ?? routeSlug;
 
-  const lenses = useLenses(readOwner, readRepo, indexedCommit ?? search.base ?? search.commit ?? early.commit, search.lens, !!doc && !early.waiting);
-  const lensComparison = useLensComparison(owner, repo, search, indexedCommit, mapSha256);
+  const completeMap = !!doc && !early.waiting && (!personalWeb || personal.whole);
+  // The picker can list saved names on an overview. An active lens needs the
+  // whole file and edge tables, even if its report is already in the cache.
+  const lenses = useLenses(readOwner, readRepo, resolvedCommit, search.lens, search.lens ? completeMap : !!doc && !early.waiting);
+  const lensComparison = useLensComparison(readOwner, readRepo, search, completeMap ? indexedCommit : undefined, mapSha256);
   // Issue #348: the debt lens draws only the finding chosen in the panel or
   // walkthrough (`path`); its suggested cuts recolour the roads instead.
   // Saved lenses keep every path.
@@ -127,11 +137,10 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   const walkRef = useRef<((name: string, step: number, anim?: boolean) => void) | null>(null);
   const walkRestored = useRef(false);
   useEffect(() => {
-    if (walkRestored.current || !lenses.data) return;
+    if (walkRestored.current || !completeMap || !lenses.data || !search.path || !search.step || search.lens_compare) return;
     walkRestored.current = true;
-    if (search.path && search.step && !search.lens_compare) walkRef.current?.(search.path, search.step, false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lenses.data]);
+    walkRef.current?.(search.path, search.step, false);
+  }, [completeMap, lenses.data, search.path, search.step, search.lens_compare]);
 
   // Issue #82 C2 scope item 1: districts whose symbols the map/sidebar
   // currently want. Two sources add to this set and it only ever grows for
@@ -171,13 +180,13 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       flushTimerRef.current = null;
       pendingDistrictsRef.current.clear();
     };
-  }, [pin.commit]);
+  }, [mapKey]);
   const legacySymbols = useDistrictSymbolsMap(
     readOwner,
     readRepo,
     personalWeb && !personal.whole ? undefined : source,
     [...wantedDistricts].filter(d => !personal.symbols?.has(d)),
-    { commit: indexedCommit ?? search.base ?? search.commit ?? early.commit, ready: !early.waiting && !early.detailPending },
+    { commit: resolvedCommit, ready: !early.waiting && !early.detailPending },
   );
   const districtSymbolsMap = useMemo(() => personal.symbols
     ? new Map([...personal.symbols, ...legacySymbols.map])
@@ -443,7 +452,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     if (selFileDistrict == null) return;
     setWantedDistricts((prev) => (prev.has(selFileDistrict) ? prev : new Set(prev).add(selFileDistrict)));
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selFileDistrict, pin.commit]);
+  }, [selFileDistrict, mapKey]);
 
   // Resolves a card tap's GLOBAL symbol index back to its file, across every
   // district currently loaded -- the renderer only ever reports a symbol it
@@ -499,7 +508,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   // no flag to thread through every caller.
   function selectFile(i: number, opts: { symbol?: number } = {}) {
     if (!doc?.N[i]) return;
-    if (personalWeb) setHint({ pin: pin.commit, path: doc.F[i], district: D_(doc, i) });
+    if (personalWeb) setHint({ pin: mapKey, path: doc.F[i], district: D_(doc, i) });
     if (!narrow) {
       const district = D_(doc, i);
       if (opts.symbol != null) {
@@ -560,7 +569,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       framePeekNow();
       canvasRef.current?.panToDistrict(pick.d);
     } else if (pick.path && pick.district != null && !doc?.N[pick.i]) {
-      setHint({ pin: pin.commit, path: pick.path, district: pick.district });
+      setHint({ pin: mapKey, path: pick.path, district: pick.district });
       updateSearch({ file: pick.path, sym: pick.kind === "symbol" ? pick.s : undefined, hsym: undefined, d: undefined, dir: undefined });
     } else {
       selectFile(pick.i, pick.kind === "symbol" ? { symbol: pick.s } : {});
@@ -1080,7 +1089,8 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
    * replaced, so Back never walks back through steps (docs/UX.md §3.4). */
   function goStep(name: string, step: number, anim = true) {
     const current = walkthroughStep(lenses.data?.report, name, step);
-    if (!doc || !current) return;
+    if (!completeMap || !doc || !current) return;
+    walkRestored.current = true;
     const { path, index, stop } = current;
     if (stop.target) {
       pickLensStop(stop.target);
@@ -1106,7 +1116,12 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   const lensPanel = <LensPanel compare={compareLens} lenses={lenses} name={search.lens} select={chooseLens} pick={pickLensStop} walk={narrow || search.lens_compare ? undefined : (path) => goStep(path, 1)} focus={search.path} show={showPath} mode={narrow ? "picker" : "full"} />;
   const activeLens = search.lens ? <LensPanel compare={compareLens} lenses={lenses} name={search.lens} select={chooseLens} pick={pickLensStop} walk={search.lens_compare ? undefined : (path) => goStep(path, 1)} focus={search.path} show={showPath} mode="sheet" details={detent === "peek" ? () => changeDetent("half") : undefined} /> : undefined;
 
-  const sourceReader = search.read && search.file ? <SourceReader key={JSON.stringify([owner, repo, search.source_commit ?? indexedCommit ?? search.base ?? search.commit ?? early.commit, search.file, search.line, search.end])} modal={narrow} owner={search.source_commit ? owner : readOwner} repo={search.source_commit ? repo : readRepo} repositoryLabel={repositoryLabel} path={search.file} commit={search.source_commit ?? indexedCommit ?? search.base ?? search.commit ?? early.commit} start={search.line} end={search.end} onClose={closeSource} /> : null;
+  const sourceCommit = search.source_commit ?? resolvedCommit;
+  const otherSnapshot = !!search.source_commit && search.source_commit !== resolvedCommit;
+  const sourceRepository = otherSnapshot && snapshot ? repositoryId : undefined;
+  const sourceOwner = sourceRepository ? "personal" : readOwner;
+  const sourceRepo = sourceRepository ?? readRepo;
+  const sourceReader = search.read && search.file ? <SourceReader key={JSON.stringify([sourceOwner, sourceRepo, sourceCommit, search.file, search.line, search.end])} modal={narrow} owner={sourceOwner} repo={sourceRepo} repositoryLabel={repositoryLabel} path={search.file} commit={sourceCommit} start={search.line} end={search.end} onClose={closeSource} /> : null;
   const sourceAction = !search.read && sel != null && (!search.compare || search.lens_compare) ? <button ref={sourceActionRef} className={`source-action${narrow ? " source-action-sheet" : ""}`} onClick={openSource}>Read selected source</button> : null;
 
   const mapInsets = search.compare
@@ -1141,7 +1156,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   const detailStatus = personal.selectionError ? "Saved detail could not be loaded." : personal.selectionPending ? "Loading detail…" : undefined;
   const mapCanvas = (
     <MapCanvas
-      key={personal.snapshot ?? `${owner}/${repo}:${search.base ?? search.commit ?? early.commit ?? ""}`}
+      key={mapKey ?? `${owner}/${repo}`}
       doc={doc}
       pieces={pieces}
       impactFiles={!comparison.isFetching && !comparison.error ? comparison.data?.report.files.map(f => f.base_path ?? f.path) : undefined}

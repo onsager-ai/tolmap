@@ -377,14 +377,13 @@ impl SearchIndex {
                 symbol: symbol_index.map(|i| row.symbols[i].clone()),
             }
         };
-        // A full path can be resolved directly. Short names still rank file
-        // and symbol matches together, keeping only the best 14 candidates.
-        if let Some(&file) = self.exact.get(q) {
-            return vec![hit(file, None)];
-        }
+        // Reserve the first slot for a case-sensitive path match. Rank the
+        // remaining file and symbol hits together as for any other query.
+        let exact = self.exact.get(q).copied();
+        let limit = 14 - usize::from(exact.is_some());
         let folded = q.to_lowercase();
         let q = folded.as_str();
-        let mut best = Vec::with_capacity(14);
+        let mut best = Vec::with_capacity(limit);
         let mut offer = |rank: f64, file: usize, symbol: Option<usize>| {
             let i = best.partition_point(|&(r, id, s): &(f64, usize, Option<usize>)| {
                 r.total_cmp(&rank)
@@ -392,8 +391,8 @@ impl SearchIndex {
                     .then_with(|| s.cmp(&symbol))
                     .is_lt()
             });
-            if i < 14 {
-                if best.len() == 14 {
+            if i < limit {
+                if best.len() == limit {
                     best.pop();
                 }
                 best.insert(i, (rank, file, symbol));
@@ -401,7 +400,7 @@ impl SearchIndex {
         };
         for (id, file) in self.files.iter().enumerate() {
             let path = &self.paths[id];
-            if path.contains(q) {
+            if exact != Some(id) && path.contains(q) {
                 let base = path.rsplit('/').next().unwrap_or(path);
                 let stem = base.rsplit_once('.').map_or(base, |(stem, _)| stem);
                 let tier = if stem == q || base == q {
@@ -430,8 +429,10 @@ impl SearchIndex {
                 }
             }
         }
-        best.into_iter()
-            .map(|(_, file, symbol)| hit(file, symbol))
+        exact
+            .into_iter()
+            .map(|file| hit(file, None))
+            .chain(best.into_iter().map(|(_, file, symbol)| hit(file, symbol)))
             .collect()
     }
 }
@@ -577,6 +578,45 @@ pub(crate) fn write_pieces(snapshot: &Path) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn exact_search_path_preserves_ranked_matches() {
+    let exact = "src/Map.rs";
+    let make_file = |path: String, fanin: f64| SearchFile {
+        path,
+        district: 0,
+        fanin,
+        symbols: Vec::new(),
+        references: Vec::new(),
+    };
+    let mut files = vec![
+        make_file("src/map.rs".into(), 500.0),
+        make_file(exact.into(), 0.0),
+    ];
+    files[1].symbols.push(SymbolRow((exact.into(), 0, 1, 2)));
+    files[1].references.push(0);
+    files.extend((0..14).map(|i| make_file(format!("copy{i}/src/Map.rs"), f64::from(i))));
+    let index = SearchIndex::new(files).unwrap();
+
+    let hits = index.search(exact);
+    assert_eq!(
+        hits.len(),
+        14,
+        "an exact path must still return related hits"
+    );
+    let identities: Vec<_> = hits
+        .iter()
+        .map(|hit| (hit.file, hit.symbol_index))
+        .collect();
+    let expected: Vec<_> = [(1, None), (1, Some(0)), (0, None)]
+        .into_iter()
+        .chain((5..16).rev().map(|file| (file, None)))
+        .collect();
+    assert_eq!(identities, expected);
+    assert_eq!(index.search("src/map.rs")[0].file, 0);
+    assert_eq!(index.search("SRC/MAP.RS")[0].symbol_index, Some(0));
 }
 
 #[cfg(test)]

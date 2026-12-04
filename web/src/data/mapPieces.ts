@@ -1,5 +1,5 @@
 import { useId, useMemo } from "react";
-import { useQueries, useQuery } from "@tanstack/react-query";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { MapOverview } from "@bindings/MapOverview";
 import type { MapDistrictDetail } from "@bindings/MapDistrictDetail";
 import type { MapFileDetail } from "@bindings/MapFileDetail";
@@ -64,27 +64,34 @@ export function useMapPieceSearch(mapPath: string | undefined, input: string) {
   });
 }
 
+export function usePersonalOverview(owner: string, repo: string, pin: { commit?: string; wait?: boolean }) {
+  const visit = useId();
+  const client = useQueryClient();
+  const route = `${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  const key = (commit?: string) => ["map-piece", owner, repo, "overview", commit, owner === "personal" ? visit : undefined];
+  const unpinned = client.getQueryData<Awaited<ReturnType<typeof getMapPiece<"overview">>>>(key());
+  // Writing the already resolved commit into the URL keeps this visit's
+  // snapshot. A fresh lookup by commit could find a newer build of the same code.
+  const commit = unpinned?.indexedCommit === pin.commit ? undefined : pin.commit;
+  return useQuery({
+    queryKey: key(commit),
+    queryFn: ({ signal }) => getMapPiece<"overview">(route, { kind: "overview", commit }, signal),
+    enabled: personalWeb && !!owner && !!repo && !pin.wait,
+    staleTime: Infinity,
+    refetchOnWindowFocus: false,
+    retry: false,
+  });
+}
+
 export function usePersonalMap(
-  owner: string,
-  repo: string,
-  pin: { commit?: string; wait?: boolean },
+  overview: ReturnType<typeof usePersonalOverview>,
+  waiting: boolean,
   wanted: ReadonlySet<number>,
   file: string | undefined,
   district: number | undefined,
   full: boolean,
   hint: { path: string; district: number } | undefined,
 ) {
-  const visit = useId();
-  const overview = useQuery({
-    queryKey: ["map-piece", owner, repo, "overview", pin.commit, owner === "personal" ? visit : undefined],
-    queryFn: ({ signal }) => getMapPiece<"overview">(
-      `${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
-      { kind: "overview", commit: pin.commit }, signal),
-    enabled: personalWeb && !!owner && !!repo && !pin.wait,
-    staleTime: Infinity,
-    refetchOnWindowFocus: false,
-    retry: false,
-  });
   const snapshot = overview.data?.snapshot;
   const mapPath = snapshot ? `snapshot/${encodeURIComponent(snapshot)}` : undefined;
   const whole = useQuery({
@@ -122,7 +129,7 @@ export function usePersonalMap(
   const detail = detailId == null ? undefined : details[ids.indexOf(detailId)];
   return {
     data: whole.data?.document ?? pieces?.document,
-    isLoading: overview.isLoading || !!pin.wait,
+    isLoading: overview.isLoading || waiting,
     isError: overview.isError,
     error: overview.error,
     wholePending: full && whole.isLoading,
@@ -133,7 +140,6 @@ export function usePersonalMap(
     mapSha256: overview.data?.data.map_sha256,
     source: overview.data ? "service" as const : undefined,
     mapPath,
-    snapshot,
     overview: overview.data?.data,
     loaded: pieces?.loaded,
     unavailable: new Set(ids.filter((_, index) => details[index].isError)),

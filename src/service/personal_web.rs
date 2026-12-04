@@ -784,12 +784,15 @@ fn snapshot_at(
     }
     let repository = match owner {
         "snapshot" => {
-            state
+            let snapshot = state
                 .library
                 .store
                 .personal_snapshot(id)?
-                .ok_or_else(|| ApiError::not_found("snapshot unavailable"))?
-                .repository
+                .ok_or_else(|| ApiError::not_found("snapshot unavailable"))?;
+            if snapshot.commit == commit {
+                return Ok(snapshot);
+            }
+            snapshot.repository
         }
         "personal" => id.to_owned(),
         _ => return Err(ApiError::not_found("personal map unavailable")),
