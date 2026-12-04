@@ -1192,4 +1192,29 @@ fn compare_routes_use_retained_base_snapshot() {
     assert_eq!(error["error"], "comparison_unavailable");
     let (status, _) = http(address, &format!("{owned}?base=main&head={head}")).unwrap();
     assert_eq!(status, 400);
+
+    // A newer build of the base commit must not replace the explicitly
+    // selected base, even though both snapshots have the same Git identity.
+    let store = Store::open(&data.join("tolmap.sqlite3")).unwrap();
+    let original = store.personal_snapshot(prior).unwrap().unwrap();
+    let newer = store.personal_snapshot(snapshot).unwrap().unwrap();
+    let mut map_bytes = std::fs::read(&original.map_path).unwrap();
+    let digest = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&map_bytes));
+    map_bytes.push(b'\n');
+    let rebuilt = PersonalSnapshot {
+        id: "rebuilt-base".into(),
+        map_path: root.path().join("rebuilt.json"),
+        source_path: newer.source_path,
+        ..original
+    };
+    std::fs::write(&rebuilt.map_path, map_bytes).unwrap();
+    store.personal_begin(repo, &rebuilt.id).unwrap();
+    store.personal_finish(&rebuilt.id, Ok(&rebuilt)).unwrap();
+    let pinned = format!("/api/compare/snapshot/{prior}?base={base}&head={head}");
+    let (status, comparison) = http(address, &pinned).unwrap();
+    assert_eq!(status, 200, "{comparison}");
+    assert_eq!(
+        comparison["provenance"]["base_map_sha256"], digest,
+        "comparison must use the map of the selected snapshot"
+    );
 }

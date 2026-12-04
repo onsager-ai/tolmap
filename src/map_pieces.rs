@@ -580,6 +580,45 @@ pub(crate) fn write_pieces(snapshot: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
+#[test]
+fn exact_search_path_preserves_ranked_matches() {
+    let exact = "src/Map.rs";
+    let make_file = |path: String, fanin: f64| SearchFile {
+        path,
+        district: 0,
+        fanin,
+        symbols: Vec::new(),
+        references: Vec::new(),
+    };
+    let mut files = vec![
+        make_file("src/map.rs".into(), 500.0),
+        make_file(exact.into(), 0.0),
+    ];
+    files[1].symbols.push(SymbolRow((exact.into(), 0, 1, 2)));
+    files[1].references.push(0);
+    files.extend((0..14).map(|i| make_file(format!("copy{i}/src/Map.rs"), f64::from(i))));
+    let index = SearchIndex::new(files).unwrap();
+
+    let hits = index.search(exact);
+    assert_eq!(
+        hits.len(),
+        14,
+        "an exact path must still return related hits"
+    );
+    let identities: Vec<_> = hits
+        .iter()
+        .map(|hit| (hit.file, hit.symbol_index))
+        .collect();
+    let expected: Vec<_> = [(1, None), (1, Some(0)), (0, None)]
+        .into_iter()
+        .chain((5..16).rev().map(|file| (file, None)))
+        .collect();
+    assert_eq!(identities, expected);
+    assert_eq!(index.search("src/map.rs")[0].file, 0);
+    assert_eq!(index.search("SRC/MAP.RS")[0].symbol_index, Some(0));
+}
+
+#[cfg(test)]
 mod benchmark_fixture {
     use super::*;
     use crate::{
