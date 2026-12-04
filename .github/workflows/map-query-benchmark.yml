@@ -1,8 +1,8 @@
-name: Measure the personal map query backend
+name: Trace two cold T3 Code map actions
 
 on:
   push:
-    branches: [t3/shared-map-query-backend]
+    branches: [t3/map-performance-diagnosis]
 
 permissions:
   contents: read
@@ -11,16 +11,18 @@ jobs:
   measure:
     if: >-
       ${{ github.repository == 'onsager-ai/tolmap' && !github.event.repository.private
-          && github.ref == 'refs/heads/t3/shared-map-query-backend'
-          && contains(github.event.head_commit.message, '[measure-map]') }}
+          && github.ref == 'refs/heads/t3/map-performance-diagnosis'
+          && contains(github.event.head_commit.message, '[trace-map]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     env:
+      FROZEN_CANDIDATE: 093b54644397906df19fc834ec1b072b7a49531c
       PREPARED_MAPPER: e05c01a92a62d056558b546d6b6bf617a6819b3d
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 3
       - uses: actions/checkout@v4
         with:
           ref: e05c01a92a62d056558b546d6b6bf617a6819b3d
@@ -30,12 +32,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24.21.0"
-      - name: Build the two exact binaries
+      - name: Build the frozen server with request logging and the exact mapper
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$FROZEN_CANDIDATE" HEAD
+          test -z "$(git diff --name-only "$FROZEN_CANDIDATE" -- . ':!.github/map-query-diagnosis' ':!.github/workflows/map-query-benchmark.yml')"
+          python3 -I -B .github/map-query-diagnosis/instrument.py
           test "$(git -C reviewed-mapper rev-parse HEAD)" = "$PREPARED_MAPPER"
           export LEIDEN_PREFIX="$RUNNER_TEMP/leiden"
-          printf 'Candidate %s; fixture mapper %s; runner %s (%s)\n' "$GITHUB_SHA" "$PREPARED_MAPPER" "$ImageOS" "$ImageVersion"
+          printf 'Candidate %s; instrumentation %s; fixture mapper %s; runner %s (%s)\n' "$FROZEN_CANDIDATE" "$GITHUB_SHA" "$PREPARED_MAPPER" "$ImageOS" "$ImageVersion"
           bash scripts/install-leiden.sh "$LEIDEN_PREFIX"
           cargo build --locked --release --bin tolmap
           set -o pipefail
@@ -51,7 +56,6 @@ jobs:
           corepack enable
           corepack prepare pnpm@9.15.9 --activate
           pnpm install --frozen-lockfile
-          pnpm exec tsc --project tsconfig.app.json --noEmit
           pnpm exec vite build
           pnpm exec playwright install --with-deps --only-shell chromium
       - name: Install the existing offline mapper launcher profile
@@ -70,21 +74,22 @@ jobs:
           CURATED_ELIGIBILITY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           install -d -m 700 "$RUNNER_TEMP/query-benchmark"
-          python3 -I -B .github/map-query-benchmark/prepare.py eligibility "$PWD/reviewed-mapper" "$RUNNER_TEMP/query-benchmark" "$RUNNER_TEMP"
+          python3 -I -B .github/map-query-diagnosis/prepare.py eligibility "$PWD/reviewed-mapper" "$RUNNER_TEMP/query-benchmark" "$RUNNER_TEMP"
       - name: Acquire, index and write pieces within existing bounds
         run: |
-          bash "$PWD/.github/map-query-benchmark/bounded.sh" "$PWD/.github/map-query-benchmark/prepare.py" "$PWD/reviewed-mapper" "$RUNNER_TEMP/query-benchmark" "$TOLMAP_QUERY_FIXTURE_TEST"
+          bash "$PWD/.github/map-query-diagnosis/bounded.sh" "$PWD/.github/map-query-diagnosis/prepare.py" "$PWD/reviewed-mapper" "$RUNNER_TEMP/query-benchmark" "$TOLMAP_QUERY_FIXTURE_TEST"
       - name: Verify pins again after acquisition
         env:
           CURATED_ELIGIBILITY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python3 -I -B .github/map-query-benchmark/prepare.py eligibility "$PWD/reviewed-mapper" "$RUNNER_TEMP/query-benchmark" "$RUNNER_TEMP"
+          python3 -I -B .github/map-query-diagnosis/prepare.py eligibility "$PWD/reviewed-mapper" "$RUNNER_TEMP/query-benchmark" "$RUNNER_TEMP"
       - name: Measure the actual tolmap web viewer on loopback
         run: |
           root="$RUNNER_TEMP/query-benchmark"
           umask 077
           export XDG_CONFIG_HOME="$root/config"
           export TOLMAP_STATIC_DIR="$PWD/web/dist"
+          export TOLMAP_TRACE_REQUESTS=1
           target/release/tolmap --data "$root/data" web --addr 127.0.0.1:8878 >"$root/server.log" 2>&1 &
           server=$!
           trap 'kill "$server" 2>/dev/null || true' EXIT
@@ -93,7 +98,14 @@ jobs:
             sleep 0.25
           done
           export TOLMAP_CLK_TCK="$(getconf CLK_TCK)"
-          timeout --kill-after=2s 1000s node .github/map-query-benchmark/measure.mjs http://127.0.0.1:8878 "$root" "$server"
+          timeout --kill-after=2s 180s node .github/map-query-diagnosis/measure.mjs http://127.0.0.1:8878 "$root" "$server"
+      - name: Publish the sanitized timing report
+        uses: actions/upload-artifact@v4
+        with:
+          name: t3-code-two-traces-sanitized
+          path: ${{ runner.temp }}/query-benchmark/timing.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Delete runner-only source, maps, browser profiles and logs
         if: always()
-        run: rm -rf -- "$RUNNER_TEMP/query-benchmark"
+        run: rm -rf -- "$RUNNER_TEMP/query-benchmark" "$RUNNER_TEMP/query-chromium"

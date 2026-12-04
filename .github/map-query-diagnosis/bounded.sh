@@ -17,7 +17,7 @@ fi
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
 [[ $GITHUB_REPOSITORY == onsager-ai/tolmap &&
    $GITHUB_REF == refs/heads/t3/map-performance-diagnosis &&
-   $GITHUB_WORKFLOW_REF == "onsager-ai/tolmap/.github/workflows/map-query-diagnosis.yml@$GITHUB_REF" ]]
+   $GITHUB_WORKFLOW_REF == "onsager-ai/tolmap/.github/workflows/map-query-benchmark.yml@$GITHUB_REF" ]]
 [[ $# == 4 && -x $4 ]]
 cgroot=/sys/fs/cgroup
 [[ $(stat -fc '%T' "$cgroot") == cgroup2fs ]]
