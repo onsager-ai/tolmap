@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useId, useMemo } from "react";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import type { MapOverview } from "@bindings/MapOverview";
 import type { MapDistrictDetail } from "@bindings/MapDistrictDetail";
@@ -9,13 +9,21 @@ import { personalWeb } from "@/host";
 
 function assemble(overview: MapOverview, districts: readonly MapDistrictDetail[]): MapDocument {
   const doc: MapDocument = {
-    ...overview.document,
+    repo: overview.repo,
+    q: overview.q,
+    lang: overview.lang,
+    names: overview.names,
+    districts: overview.districts,
+    coverage: overview.coverage,
+    excluded_tests: overview.excluded_tests,
+    L: overview.landmarks,
+    roads: overview.roads,
     // Holes are districts the reader hasn't opened. Keeping snapshot indices
     // lets imports, anchors, symbols and existing deep links refer to one ID.
     F: new Array(overview.file_count),
     N: new Array(overview.file_count),
     C: [],
-    P: overview.document.P ? {} : null,
+    P: overview.has_parcels ? {} : null,
     footprint_centroids: [],
     file_neighbourhoods: [],
     neighbourhoods: {},
@@ -64,28 +72,39 @@ export function usePersonalMap(
   file: string | undefined,
   district: number | undefined,
   full: boolean,
+  hint: { path: string; district: number } | undefined,
 ) {
+  const visit = useId();
   const overview = useQuery({
-    queryKey: ["map-piece", owner, repo, "overview", pin.commit],
+    queryKey: ["map-piece", owner, repo, "overview", pin.commit, owner === "personal" ? visit : undefined],
     queryFn: ({ signal }) => getMapPiece<"overview">(
       `${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
       { kind: "overview", commit: pin.commit }, signal),
     enabled: personalWeb && !!owner && !!repo && !pin.wait,
-    staleTime: owner === "snapshot" ? Infinity : 15_000,
+    staleTime: Infinity,
+    refetchOnWindowFocus: false,
     retry: false,
   });
   const snapshot = overview.data?.snapshot;
   const mapPath = snapshot ? `snapshot/${encodeURIComponent(snapshot)}` : undefined;
-  const find = useMapPieceSearch(mapPath, file ?? "");
+  const whole = useQuery({
+    queryKey: ["map-piece", mapPath, "whole"],
+    queryFn: () => getServiceMapSnapshot("snapshot", snapshot!),
+    enabled: !!snapshot && full,
+    staleTime: Infinity,
+    retry: false,
+  });
+  const hintedDistrict = file === hint?.path ? hint?.district : undefined;
+  const find = useMapPieceSearch(mapPath, hintedDistrict == null && !whole.data ? file ?? "" : "");
   const detailId = file
-    ? find.data?.data.find(hit => hit.path === file && hit.symbol_index == null)?.district
+    ? hintedDistrict ?? find.data?.data.find(hit => hit.path === file && hit.symbol_index == null)?.district
     : district;
   const ids = [...new Set(detailId == null ? wanted : [detailId, ...wanted])].sort((a, b) => a - b);
   const details = useQueries({
     queries: ids.map(d => ({
       queryKey: ["map-piece", mapPath, "district", d],
       queryFn: ({ signal }: { signal: AbortSignal }) => getMapPiece<"district">(mapPath!, { kind: "district", district: d }, signal),
-      enabled: !!mapPath,
+      enabled: !!mapPath && !whole.data,
       staleTime: Infinity,
       retry: false,
     })),
@@ -96,34 +115,31 @@ export function usePersonalMap(
     if (!overview.data) return undefined;
     const symbols = new Map<number, DistrictSymbols>();
     for (const detail of documents) if (detail.symbols) symbols.set(detail.district, detail.symbols);
-    return { document: assemble(overview.data.data, documents), symbols };
+    return { document: assemble(overview.data.data, documents), symbols, loaded: new Set(documents.map(part => part.district)) };
     // A loaded district is immutable within its snapshot.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [overview.data, key]);
-  const whole = useQuery({
-    queryKey: ["map-piece", mapPath, "whole"],
-    queryFn: () => getServiceMapSnapshot("snapshot", snapshot!),
-    enabled: !!snapshot && full,
-    staleTime: Infinity,
-    retry: false,
-  });
   const detail = detailId == null ? undefined : details[ids.indexOf(detailId)];
   return {
-    data: full && whole.data ? whole.data.document : pieces?.document,
-    isLoading: overview.isLoading || !!pin.wait || (full && whole.isLoading),
-    isError: overview.isError || (full && whole.isError),
-    error: overview.error ?? whole.error,
+    data: whole.data?.document ?? pieces?.document,
+    isLoading: overview.isLoading || !!pin.wait,
+    isError: overview.isError,
+    error: overview.error,
+    wholePending: full && whole.isLoading,
+    wholeError: full ? whole.error : null,
+    retryWhole: whole.refetch,
     indexedCommit: overview.data?.indexedCommit,
     repositoryId: overview.data?.repositoryId,
     mapSha256: overview.data?.data.map_sha256,
     source: overview.data ? "service" as const : undefined,
     mapPath,
     snapshot,
-    flows: overview.data?.data.flows,
-    loaded: new Set(documents.map(detail => detail.district)),
+    overview: overview.data?.data,
+    loaded: pieces?.loaded,
+    unavailable: new Set(ids.filter((_, index) => details[index].isError)),
     symbols: pieces?.symbols,
-    selectionPending: !full && !!(file || district != null) && (file ? find.isLoading || detail?.isLoading : detail?.isLoading),
-    selectionError: full ? null : detail?.error ?? find.error,
-    whole: full && !!whole.data,
+    selectionPending: !whole.data && !!(file || district != null) && (find.isLoading || detail?.isLoading),
+    selectionError: whole.data ? null : detail?.error ?? find.error,
+    whole: !!whole.data,
   };
 }

@@ -114,18 +114,21 @@ The response has a `kind` and a matching `data` value defined by the Rust
 `x-tolmap-repository-id`, and `x-tolmap-commit` and uses `Cache-Control: no-store`.
 
 - `kind=overview` returns district outlines, names, aggregate roads, landmark
-  summaries, coverage, and the original map digest. It omits the full file
+  summaries, precomputed folder and bridge facts, coverage, and the original
+  map digest. It omits the full file
   and symbol tables. The personal repository route may resolve the latest
   snapshot or accept a `commit` selector.
 - `kind=search&q=...` returns up to 14 file or symbol matches. An exact path
-  ranks first.
+  ranks first. The server reuses the latest queried snapshot index and keeps
+  at most 14 ranked candidates per query. Empty queries open no artifacts.
 - `kind=district&district=N` returns the district's file geometry, touching
   imports, and available symbol detail. File and symbol indices are stable
   within the snapshot.
 
 Search and district reads use the exact `snapshot/{snapshot_id}` route from
 the overview response. New snapshots write their pieces before publication.
-Older snapshots derive the same pieces from retained artifacts on demand.
+Older snapshots derive the same pieces from retained artifacts on demand and
+reuse the in-process search index.
 Whole-map reads remain available for features that use the full graph.
 
 Both map paths support `/symbols?district=N`, `/provenance`, `/source?commit=SHA&path=...`,

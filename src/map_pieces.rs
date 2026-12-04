@@ -4,6 +4,7 @@ use std::{
     fs::{self, File},
     io::{BufReader, BufWriter, Write},
     path::Path,
+    time::SystemTime,
 };
 
 use anyhow::{Context, Result};
@@ -11,11 +12,14 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ts_rs::TS;
 
+mod folders;
+
 use crate::schema::{
-    DistrictClass, DistrictSymbols, LandmarkRow, MapDocument, Neighbourhood, NodeRow, SymbolRow,
+    CoverageReport, District, DistrictClass, DistrictSymbols, LandmarkRow, MapDocument,
+    Neighbourhood, NodeRow, RoadRow, SymbolRow,
 };
 
-pub(crate) const DIRECTORY: &str = "query-v1";
+pub(crate) const DIRECTORY: &str = "query-v2";
 
 pub(crate) enum MapPieceQuery {
     Overview,
@@ -26,12 +30,36 @@ pub(crate) enum MapPieceQuery {
 #[derive(Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct MapOverview {
-    // The renderer's map header, with only landmark file rows retained separately.
-    pub document: MapDocument,
+    pub repo: String,
+    pub lang: String,
+    pub q: f64,
+    pub coverage: Option<CoverageReport>,
+    pub excluded_tests: Option<usize>,
+    pub names: BTreeMap<String, String>,
+    pub districts: BTreeMap<String, District>,
+    pub landmarks: Vec<LandmarkRow>,
+    pub roads: Vec<RoadRow>,
+    pub flows: Vec<DistrictFlow>,
     pub file_count: usize,
     pub map_sha256: String,
-    pub flows: Vec<DistrictFlow>,
+    pub has_parcels: bool,
     pub files: BTreeMap<usize, MapFileDetail>,
+    pub summaries: BTreeMap<usize, DistrictSummary>,
+}
+
+#[derive(Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DistrictSummary {
+    pub most_imported: Option<usize>,
+    pub mostly: Option<String>,
+    pub bridge_target: Option<usize>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct StoredOverview {
+    pub overview: MapOverview,
+    pub map_bytes: u64,
+    pub modified: SystemTime,
 }
 
 #[derive(Serialize, Deserialize, TS)]
@@ -66,6 +94,29 @@ pub struct MapDistrictDetail {
     pub uses: BTreeMap<String, Vec<usize>>,
     pub neighbourhoods: BTreeMap<String, Neighbourhood>,
     pub symbols: Option<DistrictSymbols>,
+}
+
+impl MapDistrictDetail {
+    pub(crate) fn fits(&self, overview: &MapOverview) -> bool {
+        self.files.iter().all(|(&id, row)| {
+            id < overview.file_count
+                && overview
+                    .districts
+                    .contains_key(&row.node.district().to_string())
+        }) && self
+            .edges
+            .iter()
+            .flatten()
+            .all(|id| self.files.contains_key(id))
+            && self.symbols.as_ref().is_none_or(|symbols| {
+                symbols.district == self.district
+                    && symbols.symbol_indices.len() == symbols.symbols.len()
+                    && symbols
+                        .symbols
+                        .iter()
+                        .all(|row| self.files.contains_key(&row.0 .0))
+            })
+    }
 }
 
 #[derive(Serialize, Deserialize, TS)]
@@ -122,9 +173,27 @@ impl MapFileDetail {
 
 pub(crate) fn overview(doc: &MapDocument, map_sha256: String) -> MapOverview {
     let mut flows = BTreeMap::new();
-    for &[from, to] in &doc.edges {
-        let from = doc.nodes[from].district();
-        let to = doc.nodes[to].district();
+    let bridges: BTreeMap<_, _> = doc
+        .landmarks
+        .iter()
+        .filter(|LandmarkRow((_, kind, ..))| kind == "bridge")
+        .map(|LandmarkRow((file, ..))| (*file, doc.nodes[*file].district()))
+        .collect();
+    let mut bridge_counts = BTreeMap::<usize, BTreeMap<usize, usize>>::new();
+    for &[from_file, to_file] in &doc.edges {
+        let from = doc.nodes[from_file].district();
+        let to = doc.nodes[to_file].district();
+        if from != to {
+            for (file, other) in [(from_file, to), (to_file, from)] {
+                if bridges.contains_key(&file) {
+                    *bridge_counts
+                        .entry(file)
+                        .or_default()
+                        .entry(other)
+                        .or_default() += 1;
+                }
+            }
+        }
         if from == to
             || ![from, to]
                 .iter()
@@ -147,44 +216,89 @@ pub(crate) fn overview(doc: &MapDocument, map_sha256: String) -> MapOverview {
             flow.ba += 1;
         }
     }
-    let files = doc
-        .landmarks
-        .iter()
-        .map(|LandmarkRow((id, ..))| {
-            let mut file = MapFileDetail::at(doc, *id, false);
+    let mut members = BTreeMap::<usize, Vec<usize>>::new();
+    for (file, node) in doc.nodes.iter().enumerate() {
+        members.entry(node.district()).or_default().push(file);
+    }
+    let mut summaries = BTreeMap::new();
+    let mut references = BTreeSet::new();
+    for (id, files) in members {
+        let landmarks: Vec<_> = doc
+            .landmarks
+            .iter()
+            .filter(|LandmarkRow((file, ..))| doc.nodes[*file].district() == id)
+            .collect();
+        let most_imported = landmarks
+            .iter()
+            .find_map(|LandmarkRow((file, kind, ..))| (kind == "hub").then_some(*file))
+            .or_else(|| {
+                files.iter().copied().max_by(|&a, &b| {
+                    let artifact = |id: usize| {
+                        matches!(
+                            doc.files[id].rsplit('/').next(),
+                            Some("__init__.py" | "exceptions.py" | "errors.py")
+                        )
+                    };
+                    artifact(b)
+                        .cmp(&artifact(a))
+                        .then_with(|| doc.nodes[a].fanin().total_cmp(&doc.nodes[b].fanin()))
+                        .then_with(|| b.cmp(&a))
+                })
+            });
+        let bridge_target = landmarks
+            .iter()
+            .find_map(|LandmarkRow((file, kind, ..))| (kind == "bridge").then_some(file))
+            .and_then(|file| bridge_counts.get(file))
+            .and_then(|counts| {
+                counts
+                    .iter()
+                    .max_by_key(|(target, count)| (*count, std::cmp::Reverse(*target)))
+            })
+            .map(|(target, _)| *target);
+        let mostly =
+            crate::map_pieces::folders::mostly(files.iter().map(|&i| doc.files[i].as_str()));
+        references.extend(most_imported);
+        references.extend(landmarks.iter().map(|LandmarkRow((file, ..))| *file));
+        summaries.insert(
+            id,
+            DistrictSummary {
+                most_imported,
+                mostly,
+                bridge_target,
+            },
+        );
+    }
+    // All hubs participate in name disambiguation and the common ring scale.
+    references.extend(
+        doc.nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(file, node)| (node.fanin() >= 30.0).then_some(file)),
+    );
+    let files = references
+        .into_iter()
+        .map(|id| {
+            let mut file = MapFileDetail::at(doc, id, false);
             file.symbols.clear();
-            (*id, file)
+            (id, file)
         })
         .collect();
-    let document = MapDocument {
+    MapOverview {
         repo: doc.repo.clone(),
-        excluded_tests: doc.excluded_tests,
-        test_files: None,
+        lang: doc.lang.clone(),
         q: doc.q,
+        coverage: doc.coverage.clone(),
+        excluded_tests: doc.excluded_tests,
         names: doc.names.clone(),
         districts: doc.districts.clone(),
-        files: Vec::new(),
-        nodes: Vec::new(),
-        code_lines: None,
-        edges: Vec::new(),
         landmarks: doc.landmarks.clone(),
-        symbols: BTreeMap::new(),
-        uses: BTreeMap::new(),
         roads: doc.roads.clone(),
-        lang: doc.lang.clone(),
-        coverage: doc.coverage.clone(),
-        parcels: doc.parcels.as_ref().map(|_| BTreeMap::new()),
-        footprint_centroids: None,
-        file_neighbourhoods: None,
-        neighbourhoods: None,
-        debt: None,
-    };
-    MapOverview {
-        document,
+        flows: flows.into_values().collect(),
         file_count: doc.files.len(),
         map_sha256,
-        flows: flows.into_values().collect(),
+        has_parcels: doc.parcels.is_some(),
         files,
+        summaries,
     }
 }
 
@@ -213,55 +327,48 @@ pub(crate) fn search_index(doc: &MapDocument) -> Vec<SearchFile> {
         .collect()
 }
 
-pub(crate) fn search(index: &[SearchFile], query: &str) -> Vec<MapSearchHit> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return Vec::new();
+pub(crate) struct SearchIndex {
+    files: Vec<SearchFile>,
+    paths: Vec<String>,
+    names: Vec<Vec<String>>,
+    exact: BTreeMap<String, usize>,
+}
+
+impl SearchIndex {
+    pub(crate) fn new(files: Vec<SearchFile>) -> Result<Self> {
+        anyhow::ensure!(
+            files
+                .iter()
+                .all(|file| file.symbols.len() == file.references.len()),
+            "invalid search symbol references"
+        );
+        let paths: Vec<_> = files.iter().map(|file| file.path.to_lowercase()).collect();
+        let names = files
+            .iter()
+            .map(|file| {
+                file.symbols
+                    .iter()
+                    .map(|SymbolRow((name, ..))| name.to_lowercase())
+                    .collect()
+            })
+            .collect();
+        let exact = paths
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, path)| (path.clone(), i))
+            .collect();
+        Ok(Self {
+            files,
+            paths,
+            names,
+            exact,
+        })
     }
-    let mut matches = Vec::new();
-    for (id, file) in index.iter().enumerate() {
-        let path = file.path.to_lowercase();
-        if path.contains(&q) {
-            let base = path.rsplit('/').next().unwrap_or(&path);
-            let stem = base.rsplit_once('.').map_or(base, |(stem, _)| stem);
-            let rank = if path == q {
-                f64::NEG_INFINITY
-            } else if stem == q || base == q {
-                -1000.0 - file.fanin
-            } else if base.starts_with(&q) {
-                -file.fanin
-            } else {
-                100.0 - file.fanin
-            };
-            matches.push((rank, id, None));
-        }
-        for (symbol, SymbolRow((name, _, start, end))) in file.symbols.iter().enumerate() {
-            let name = name.to_lowercase();
-            if name.contains(&q) {
-                let tier = if name == q {
-                    -2000.0
-                } else if name.starts_with(&q) {
-                    0.0
-                } else {
-                    100.0
-                };
-                let rank = tier
-                    - file.references[symbol] as f64 * 2.0
-                    - end.saturating_sub(*start) as f64 / 20.0;
-                matches.push((rank, id, Some(symbol)));
-            }
-        }
-    }
-    matches.sort_unstable_by(|a, b| {
-        a.0.total_cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
-    matches
-        .into_iter()
-        .take(14)
-        .map(|(_, file, symbol_index)| {
-            let row = &index[file];
+
+    pub(crate) fn search(&self, q: &str) -> Vec<MapSearchHit> {
+        let hit = |file: usize, symbol_index: Option<usize>| {
+            let row = &self.files[file];
             MapSearchHit {
                 file,
                 path: row.path.clone(),
@@ -269,8 +376,62 @@ pub(crate) fn search(index: &[SearchFile], query: &str) -> Vec<MapSearchHit> {
                 symbol_index,
                 symbol: symbol_index.map(|i| row.symbols[i].clone()),
             }
-        })
-        .collect()
+        };
+        // A full path can be resolved directly. Short names still rank file
+        // and symbol matches together, keeping only the best 14 candidates.
+        if let Some(&file) = self.exact.get(q) {
+            return vec![hit(file, None)];
+        }
+        let mut best = Vec::with_capacity(14);
+        let mut offer = |rank: f64, file: usize, symbol: Option<usize>| {
+            let i = best.partition_point(|&(r, id, s): &(f64, usize, Option<usize>)| {
+                r.total_cmp(&rank)
+                    .then_with(|| id.cmp(&file))
+                    .then_with(|| s.cmp(&symbol))
+                    .is_lt()
+            });
+            if i < 14 {
+                if best.len() == 14 {
+                    best.pop();
+                }
+                best.insert(i, (rank, file, symbol));
+            }
+        };
+        for (id, file) in self.files.iter().enumerate() {
+            let path = &self.paths[id];
+            if path.contains(q) {
+                let base = path.rsplit('/').next().unwrap_or(path);
+                let stem = base.rsplit_once('.').map_or(base, |(stem, _)| stem);
+                let tier = if stem == q || base == q {
+                    -1000.0
+                } else if base.starts_with(q) {
+                    0.0
+                } else {
+                    100.0
+                };
+                offer(tier - file.fanin, id, None);
+            }
+            for (symbol, name) in self.names[id].iter().enumerate() {
+                if name.contains(q) {
+                    let SymbolRow((_, _, start, end)) = &file.symbols[symbol];
+                    let tier = if name == q {
+                        -2000.0
+                    } else if name.starts_with(q) {
+                        0.0
+                    } else {
+                        100.0
+                    };
+                    let rank = tier
+                        - file.references[symbol] as f64 * 2.0
+                        - end.saturating_sub(*start) as f64 / 20.0;
+                    offer(rank, id, Some(symbol));
+                }
+            }
+        }
+        best.into_iter()
+            .map(|(_, file, symbol)| hit(file, symbol))
+            .collect()
+    }
 }
 
 pub(crate) fn district(
@@ -292,7 +453,13 @@ pub(crate) fn district(
         }
     }
     if let Some(symbols) = &symbols {
-        files.extend(symbols.symbols.iter().map(|row| row.0 .0));
+        files.extend(
+            symbols
+                .symbols
+                .iter()
+                .map(|row| row.0 .0)
+                .filter(|&file| file < doc.files.len()),
+        );
     }
     let uses = doc
         .uses
@@ -346,10 +513,29 @@ pub(crate) fn read_map(file: File) -> Result<(MapDocument, String)> {
         bytes.len() as u64 <= crate::service::worker_result::EARLY_MAP_MAX_BYTES,
         "map exceeds artifact limit"
     );
-    Ok((
-        serde_json::from_slice(&bytes)?,
-        format!("{:x}", Sha256::digest(&bytes)),
-    ))
+    let doc: MapDocument = serde_json::from_slice(&bytes)?;
+    let n = doc.files.len();
+    anyhow::ensure!(
+        doc.nodes.len() == n
+            && doc
+                .nodes
+                .iter()
+                .all(|row| doc.districts.contains_key(&row.district().to_string()))
+            && doc.edges.iter().flatten().all(|&i| i < n)
+            && doc.landmarks.iter().all(|LandmarkRow((i, ..))| *i < n)
+            && doc.uses.values().flatten().all(|&i| i < n)
+            && doc.code_lines.as_ref().is_none_or(|rows| rows.len() == n)
+            && doc
+                .footprint_centroids
+                .as_ref()
+                .is_none_or(|rows| rows.len() == n)
+            && doc
+                .file_neighbourhoods
+                .as_ref()
+                .is_none_or(|rows| rows.len() == n),
+        "invalid saved map indices"
+    );
+    Ok((doc, format!("{:x}", Sha256::digest(&bytes))))
 }
 
 fn write(path: &Path, data: &impl Serialize) -> Result<()> {
@@ -361,10 +547,19 @@ fn write(path: &Path, data: &impl Serialize) -> Result<()> {
 
 /// Called in private staging before the retained snapshot becomes visible.
 pub(crate) fn write_pieces(snapshot: &Path) -> Result<()> {
-    let (doc, digest) = read_map(File::open(snapshot.join("map.json"))?)?;
+    let map = File::open(snapshot.join("map.json"))?;
+    let metadata = map.metadata()?;
+    let (doc, digest) = read_map(map)?;
     let root = snapshot.join(DIRECTORY);
     fs::create_dir(&root)?;
-    write(&root.join("overview.json"), &overview(&doc, digest))?;
+    write(
+        &root.join("overview.json"),
+        &StoredOverview {
+            overview: overview(&doc, digest),
+            map_bytes: metadata.len(),
+            modified: metadata.modified()?,
+        },
+    )?;
     write(&root.join("search.json"), &search_index(&doc))?;
     for id in doc.districts.keys() {
         let id: usize = id.parse().context("invalid district ID")?;

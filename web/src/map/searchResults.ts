@@ -15,7 +15,7 @@ import { searchHits } from "./search";
 
 export type SearchKind = "district" | "file" | "symbol";
 
-export type SearchPick = { kind: "district"; d: number } | { kind: "file"; i: number; path?: string } | { kind: "symbol"; i: number; s: number; path?: string };
+export type SearchPick = { kind: "district"; d: number } | { kind: "file"; i: number; path?: string; district?: number } | { kind: "symbol"; i: number; s: number; path?: string; district?: number };
 
 export interface SearchItem {
   /** Stable within one result list: the listbox option's id suffix and the
@@ -200,13 +200,13 @@ function districtItem(doc: MapDocument, d: number, q: string): SearchItem {
   };
 }
 
-function fileItem(path: string, i: number, q: string, remote: boolean): SearchItem {
+function fileItem(path: string, i: number, q: string, district?: number): SearchItem {
   const dir = dirOf(path);
   const base = baseOf(path);
   const marks = findMarks(path, q);
   return {
     key: `f${i}`,
-    pick: { kind: "file", i, path: remote ? path : undefined },
+    pick: { kind: "file", i, path: district != null ? path : undefined, district },
     name: base,
     detail: dir || "(repo root)",
     aside: "",
@@ -235,13 +235,13 @@ export function groupResults(doc: MapDocument, q: string, options: { filesOnly?:
   const files: SearchItem[] = [];
   const symbols: SearchItem[] = [];
   const hits = options.hits?.map(hit => ({
-    i: hit.file, s: hit.symbol_index, path: hit.path, symbol: hit.symbol,
+    i: hit.file, s: hit.symbol_index, path: hit.path, symbol: hit.symbol, district: hit.district,
   })) ?? searchHits(doc, query).map(hit => ({
-    i: hit.i, s: hit.s, path: doc.F[hit.i], symbol: hit.s == null ? null : doc.S[hit.i]?.[hit.s],
+    i: hit.i, s: hit.s, path: doc.F[hit.i], symbol: hit.s == null ? null : doc.S[hit.i]?.[hit.s], district: undefined,
   }));
   for (const hit of hits) {
     if (hit.s == null) {
-      files.push(fileItem(hit.path, hit.i, query, !!options.hits));
+      files.push(fileItem(hit.path, hit.i, query, hit.district));
       continue;
     }
     if (options.filesOnly) continue;
@@ -256,7 +256,7 @@ export function groupResults(doc: MapDocument, q: string, options: { filesOnly?:
     const where = parent ? `${parent}/${base}` : base;
     symbols.push({
       key: `s${hit.i}:${hit.s}`,
-      pick: { kind: "symbol", i: hit.i, s: hit.s, path: options.hits ? path : undefined },
+      pick: { kind: "symbol", i: hit.i, s: hit.s, path: options.hits ? path : undefined, district: hit.district },
       name: sm[0],
       detail: `${kindWord(sm[1])} · ${where}:${sm[2]}`,
       aside: "",

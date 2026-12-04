@@ -301,8 +301,11 @@ function districtBreakdown(indices: readonly number[], fileParts: readonly (read
 /** All package/directory derivation for one document. MapView memoises this
  * by document reference, and every renderer/component consumer receives
  * these arrays, maps and sets directly rather than re-walking `F`. */
-export function buildPackageLayout(doc: MapDocument): PackageLayout {
-  const fileParts = doc.F.map(directoryParts);
+export function buildPackageLayout(doc: MapDocument, loaded?: ReadonlySet<number>): PackageLayout {
+  const fileParts: string[][] = [];
+  doc.F.forEach((path, index) => {
+    if (!loaded || loaded.has(D_(doc, index))) fileParts[index] = directoryParts(path);
+  });
   const maxDepth = fileParts.reduce((depth, parts) => Math.max(depth, parts.length), 1);
   const commonRootDepth = commonPrefixLength(fileParts.filter(() => true));
   const minDepth = Math.min(maxDepth, commonRootDepth + 1);
@@ -314,7 +317,7 @@ export function buildPackageLayout(doc: MapDocument): PackageLayout {
 
   const roots = new Map<string, MutableDirectoryNode>();
   const directoryMembers = new Map<string, number[]>();
-  directoryMembers.set(".", doc.F.flatMap((_, index) => [index]));
+  directoryMembers.set(".", fileParts.flatMap((_, index) => [index]));
   for (let index = 0; index < fileParts.length; index++) {
     const parts = fileParts[index];
     if (!parts) continue;
@@ -358,7 +361,7 @@ export function buildPackageLayout(doc: MapDocument): PackageLayout {
 
   const membersByDistrict = new Map<number, number[]>();
   for (let index = 0; index < doc.N.length; index++) {
-    if (!doc.N[index]) continue;
+    if (!fileParts[index]) continue;
     const district = D_(doc, index);
     const members = membersByDistrict.get(district);
     if (members) members.push(index);
@@ -386,7 +389,7 @@ export function buildPackageLayout(doc: MapDocument): PackageLayout {
     }
   }
   const unconnectedFiles = doc.N.flatMap((row, i) =>
-    districtClass(doc.districts[String(row[0])]) === "unconnected" ? [i] : []);
+    fileParts[i] && districtClass(doc.districts[String(row[0])]) === "unconnected" ? [i] : []);
   const groups = new Map<string, number[]>();
   for (const i of unconnectedFiles) {
     const path = doc.F[i].split("/").slice(0, -1).join("/") || ".";

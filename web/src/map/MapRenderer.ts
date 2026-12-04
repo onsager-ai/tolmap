@@ -171,7 +171,7 @@ function hollowTriangleGlyph(parent: [number, number], child: [number, number], 
 }
 
 export interface MapRenderState {
-  pieces?: { flows: readonly DistrictFlow[]; requested: ReadonlySet<number> };
+  pieces?: { flows: readonly DistrictFlow[]; requested: ReadonlySet<number>; loaded?: ReadonlySet<number> };
   lens?: LensReport;
   /** Issue #348: the debt lens's suggested cuts by directed district pair
    * (`cutRoads`). drawRoads paints those roads red, stronger with more cut
@@ -1711,9 +1711,9 @@ export class MapRenderer {
     // same float either way since it's the same deterministic computation,
     // just done once instead of N times.
     const dotZoom = Math.sqrt(zf0);
-    if (state.pieces && zf0 > 1.4) {
+    if (state.pieces?.loaded && zf0 > 1.4) {
       for (const [id, [left, top, right, bottom]] of this.districtWorldBounds) {
-        if (state.pieces.requested.has(id)) continue;
+        if (state.pieces.requested.has(id) || state.pieces.loaded.has(id)) continue;
         if (this.X(right) < 0 || this.X(left) > this.VW || this.Y(bottom) < 0 || this.Y(top) > this.VH) continue;
         const district = doc.districts[id];
         if (this.k * Math.sqrt(this.districtArea.get(id)! / district.size) >= 7) this.callbacks.onNeedDistrict?.(id);
@@ -1933,7 +1933,7 @@ export class MapRenderer {
     const filesNeedingCards: number[] = [];
     for (let i = 0; !outlinesOnly && i < doc.N.length; i++) {
       if (!doc.N[i]) continue;
-      if (this.unconnectedFile[i]) continue;
+      if (this.unconnectedFile[i] || !this.hasFileGeometry(i)) continue;
       if (CELL && doc.P![String(i)]) {
         const p = this.px(i);
         const cx = this.X(p[0]);
@@ -2849,6 +2849,7 @@ export class MapRenderer {
     const compact = compactMap(this.mapBoxW, this.mapBoxH);
     const rawCandidates: HubRingCandidate[] = [];
     for (const hub of hubs) {
+      if (!this.hasFileGeometry(hub.i)) continue;
       if (this.unconnectedFile[hub.i]) continue;
       const p = this.anchor(hub.i);
       const cx = this.X(p[0]);
@@ -4295,6 +4296,7 @@ export class MapRenderer {
       const shownRepeated = new Set<string>();
       let n = 0;
       for (const i of this.fileLabelOrder) {
+        if (!this.hasFileGeometry(i)) continue;
         if (n >= budget) break;
         // Issue #48: never label a file whose dot the density budget hid --
         // a floating name with nothing under it reads as a bug, not a
@@ -5140,6 +5142,12 @@ export class MapRenderer {
   // captured pointer, may never fire at all — a data attribute survives
   // both, because the browser resolves the click target itself and we just
   // read it back off whatever element (or its ancestor) is still there.
+  private hasFileGeometry(file: number) {
+    const state = this.state!;
+    const loaded = state.pieces?.loaded;
+    return !loaded || (loaded.has(D_(state.doc, file)) && (!state.doc.P || !!state.doc.P[file]));
+  }
+
   private outlinesOnly(zoom: number) {
     const state = this.state;
     return !!state?.pieces && zoom <= 1 && state.sel == null && state.selD == null;
@@ -5188,7 +5196,7 @@ export class MapRenderer {
       // painted edge can move at most 0.071 px from the indexed world edge.
       const boundaryTolerance = allowBatchBoundary ? 0.08 / this.k : 0;
       const i = hitTestFootprint(this.state.doc, this.footprintIndex, wx, wy, boundaryTolerance);
-      if (i != null) return "f:" + i;
+      if (i != null && this.hasFileGeometry(i)) return "f:" + i;
     }
     return kk;
   }

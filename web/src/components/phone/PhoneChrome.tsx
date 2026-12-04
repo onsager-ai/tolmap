@@ -1,3 +1,4 @@
+import type { DistrictSummary } from "@bindings/DistrictSummary";
 import { useAddRepository } from "@/components/AppShell";
 import { hostProfile } from "@/host";
 import { useEffect, useRef, type ReactNode } from "react";
@@ -28,6 +29,7 @@ export interface PhoneChromeProps {
   doc: MapDocument;
   mapPath?: string;
   detailStatus?: string;
+  summaries?: Record<number, DistrictSummary>;
   packageLayout: PackageLayout;
   packageGrouping: PackageGrouping;
   catalogue: CatalogueEntry[] | undefined;
@@ -181,6 +183,7 @@ export function PhoneChrome(p: PhoneChromeProps) {
   const overview = (
     <OverviewCard
       doc={p.doc}
+      summaries={p.summaries}
       slug={p.repoLabel}
       layer={p.layer}
       packageLayout={p.packageLayout}

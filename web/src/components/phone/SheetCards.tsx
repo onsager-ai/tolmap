@@ -1,3 +1,4 @@
+import type { DistrictSummary } from "@bindings/DistrictSummary";
 import { useMemo, useState, type ReactNode } from "react";
 import type { DistrictSymbols, MapDocument } from "@/types";
 import { CH, CODE_LINES, D_, LOC, districtClass, symbolsOf } from "@/map/geometry";
@@ -161,6 +162,7 @@ export function OverviewCard({
   slug,
   layer,
   packageLayout,
+  summaries,
   packageGrouping,
   activeDirectory,
   tab,
@@ -176,6 +178,7 @@ export function OverviewCard({
   slug: string;
   layer: Layer;
   packageLayout: PackageLayout;
+  summaries?: Record<number, DistrictSummary>;
   packageGrouping: PackageGrouping;
   activeDirectory?: string;
   tab: "districts" | "folders";
@@ -235,7 +238,7 @@ export function OverviewCard({
       {layer === "d" ? (
         <div className="-mx-5 mt-2.5 border-t border-[var(--rule)]">
           {tab === "districts" ? (
-            <DistrictIndexList doc={doc} packageLayout={packageLayout} onPickKeyFile={onPickKeyFile} onSelectDistrict={onSelectDistrict} />
+            <DistrictIndexList doc={doc} packageLayout={packageLayout} summaries={summaries} onPickKeyFile={onPickKeyFile} onSelectDistrict={onSelectDistrict} />
           ) : (
             <div className="px-5">
               <FolderBody layout={packageLayout} activeDirectory={activeDirectory} onSelectDirectory={onSelectDirectory} nested={false} />
@@ -847,6 +850,7 @@ export interface StructureCardState {
   key: string;
   lines: string[];
   detail: StructureDetail;
+  status?: string;
 }
 
 export function StructureSheetCard({
@@ -899,6 +903,7 @@ export function StructureSheetCard({
       ) : (
         <>
           <Section title={`${detail.pairTotal} import${detail.pairTotal === 1 ? "" : "s"} behind it`} />
+          {card.status && <p role="status" className="py-2 text-meta">{card.status}</p>}
           <div className="-mx-5 border-t border-[var(--rule)]">
             {detail.pairs.map(([a, b], n) => (
               <div key={n} className="flex min-h-[44px] items-center gap-1.5 border-b border-[var(--rule)] px-5 font-mono text-meta">
@@ -980,7 +985,6 @@ export interface SelectionCardProps {
  * Null when nothing is selected: the phone sheet then shows its overview,
  * and the inspector closes. */
 export function SelectionCard(p: SelectionCardProps) {
-  if (p.detailStatus) return <p role="status" className="p-4 text-small">{p.detailStatus}</p>;
   if (p.pathPick) {
     return <PathSheetCard doc={p.doc} pick={p.pathPick} route={p.route} ends={p.pathEnds} onCancel={p.onPathCancel} onSelectFile={p.onSelectFile} onDetent={p.onDetent} pointer={!!p.desktopPanel && !p.touchTargets} />;
   }
@@ -990,6 +994,7 @@ export function SelectionCard(p: SelectionCardProps) {
   if (p.quality) {
     return <QualityCard doc={p.doc} packageLayout={p.packageLayout} onClose={p.onCloseQuality} onSelectFile={p.onSelectFile} desktopPanel={p.desktopPanel} compactRows={p.compactRows} touchTargets={p.touchTargets} />;
   }
+  if (p.detailStatus) return <p role="status" className="p-4 text-small">{p.detailStatus}</p>;
   if (p.sel != null) {
     return (
       <FileSheetCard

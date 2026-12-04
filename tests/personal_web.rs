@@ -144,10 +144,11 @@ async fn legacy_queries_are_pinned_and_cannot_open_symlinked_artifacts() {
     assert_eq!(status, StatusCode::OK, "{response}");
     let overview: serde_json::Value = serde_json::from_str(&response).unwrap();
     assert_eq!(overview["kind"], "overview");
-    assert!(overview["data"]["document"]["F"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(overview["data"].get("document").is_none());
+    assert!(overview["data"]["summaries"]
+        .as_object()
+        .is_some_and(|rows| !rows.is_empty()));
+    assert!(overview["data"]["flows"].is_array());
     assert!(overview["data"]["file_count"].as_u64().unwrap() > 0);
     let (status, response) = request(
         &app,
@@ -193,6 +194,17 @@ async fn legacy_queries_are_pinned_and_cannot_open_symlinked_artifacts() {
     let (status, body) = request(&app, "GET", &format!("{prefix}?kind=overview"), "").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(!body.contains("outside"));
+    let (status, body) = request(&app, "GET", &format!("{prefix}?kind=search&q="), "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["data"],
+        serde_json::json!([])
+    );
+    let oversized = format!("{prefix}?kind=search&q={}", "x".repeat(4097));
+    assert_eq!(
+        request(&app, "GET", &oversized, "").await.0,
+        StatusCode::BAD_REQUEST
+    );
 }
 
 #[tokio::test]
@@ -952,13 +964,13 @@ fn real_local_repository_add_poll_done() {
     let repo = rows[0]["repository_id"].as_str().unwrap();
     let base = format!("/api/maps/{slug}/query");
     let sidecars = root.path().join(format!(
-        "data/repositories/{repo}/snapshots/{snapshot}/query-v1"
+        "data/repositories/{repo}/snapshots/{snapshot}/query-v2"
     ));
     assert!(sidecars.join("overview.json").is_file());
     assert!(sidecars.join("search.json").is_file());
     let (status, overview) = http(address, "GET", &format!("{base}?kind=overview"), "").unwrap();
     assert_eq!(status, 200, "{overview}");
-    assert_eq!(overview["data"]["document"]["F"], serde_json::json!([]));
+    assert!(overview["data"].get("document").is_none());
     let (status, search) = http(
         address,
         "GET",
@@ -994,6 +1006,12 @@ fn real_local_repository_add_poll_done() {
         "",
     )
     .unwrap();
+    assert_eq!(status, 404);
+    assert_eq!(error["message"], "saved map piece unavailable");
+    // A completed load cannot leave a corrupted search index visible through the cache.
+    let persisted_index = sidecars.join("search.json");
+    std::fs::write(&persisted_index, b"invalid index").unwrap();
+    let (status, error) = http(address, "GET", &format!("{base}?kind=search&q=pkg"), "").unwrap();
     assert_eq!(status, 404);
     assert_eq!(error["message"], "saved map piece unavailable");
     // A complete snapshot offers no retry; only a failed attempt does.

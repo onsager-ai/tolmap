@@ -78,19 +78,31 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   // (`?job=`) is pinned to that job's commit, and asks for symbols only once
   // the job is done.
   const early = useEarlyMapJob(search.job);
-  const [wantedDistricts, setWantedDistricts] = useState<Set<number>>(new Set());
+  const [requested, setRequested] = useState<{ pin?: string; ids: Set<number> }>({ ids: new Set() });
+  const [hint, setHint] = useState<{ pin?: string; path: string; district: number }>();
   const [quality, setQuality] = useState(false);
   const [indexTab, setIndexTab] = useState<"districts" | "folders">("districts");
   const [pathPick, setPathPick] = useState<PathPick | null>(null);
   const pin = { commit: search.base ?? search.commit ?? early.commit, wait: early.waiting };
+  const wantedDistricts = useMemo(() => requested.pin === pin.commit ? requested.ids : new Set<number>(), [requested, pin.commit]);
+  function setWantedDistricts(update: (ids: Set<number>) => Set<number>) {
+    setRequested(current => {
+      const ids = update(current.pin === pin.commit ? current.ids : new Set<number>());
+      return ids === current.ids ? current : { pin: pin.commit, ids };
+    });
+  }
   const full = search.layer !== "d" || !!(quality || indexTab === "folders" || pathPick || search.dir || search.lens || search.compare);
-  const personal = usePersonalMap(owner, repo, pin, wantedDistricts, search.file, search.d, full);
+  const personal = usePersonalMap(owner, repo, pin, wantedDistricts, search.file, search.d, full, hint?.pin === pin.commit ? hint : undefined);
   const legacy = useMapDocument(owner, repo, pin);
   const { data: doc, isLoading, isError, error, source, indexedCommit, mapSha256, repositoryId } = personalWeb ? personal : legacy;
   const readOwner = personal.snapshot ? "snapshot" : owner;
   const readRepo = personal.snapshot ?? repo;
-  const requested = useMemo(() => new Set(wantedDistricts), [wantedDistricts]);
-  const pieces = useMemo(() => personal.flows && !personal.whole ? { flows: personal.flows, requested } : undefined, [personal.flows, personal.whole, requested]);
+  const flows = personal.overview?.flows;
+  const summaries = !personal.whole ? personal.overview?.summaries : undefined;
+  const pieces = useMemo(() => flows ? {
+    flows, requested: wantedDistricts, loaded: personal.whole ? undefined : personal.loaded,
+  } : undefined, [flows, personal.whole, personal.loaded, wantedDistricts]);
+  const layer = personalWeb && full && !personal.whole ? "d" : search.layer;
 
   // Use the registration for display and keep the route's exact snapshot for reads.
   const routeSlug = `${owner}/${repo}`;
@@ -156,16 +168,20 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   useEffect(() => {
     return () => {
       if (flushTimerRef.current != null) clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+      pendingDistrictsRef.current.clear();
     };
-  }, []);
+  }, [pin.commit]);
   const legacySymbols = useDistrictSymbolsMap(
-    owner,
-    repo,
-    personalWeb ? undefined : source,
-    [...wantedDistricts],
+    readOwner,
+    readRepo,
+    personalWeb && !personal.whole ? undefined : source,
+    [...wantedDistricts].filter(d => !personal.symbols?.has(d)),
     { commit: indexedCommit ?? search.base ?? search.commit ?? early.commit, ready: !early.waiting && !early.detailPending },
   );
-  const districtSymbolsMap = personal.symbols ?? legacySymbols.map;
+  const districtSymbolsMap = useMemo(() => personal.symbols
+    ? new Map([...personal.symbols, ...legacySymbols.map])
+    : legacySymbols.map, [personal.symbols, legacySymbols.map]);
   const symbolsLoadingDistricts = legacySymbols.loading;
   // The job ended: the map's URL is the plain one again (a shared link
   // should not watch a finished job), while the commit stays pinned.
@@ -258,7 +274,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   const effectiveTheme = useEffectiveTheme();
   // effectiveTheme is a deliberate cache-busting key, not a value buildPackageLayout reads directly.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const packageLayout = useMemo(() => (doc ? buildPackageLayout(doc) : null), [doc, effectiveTheme]);
+  const packageLayout = useMemo(() => (doc ? buildPackageLayout(doc, pieces?.loaded) : null), [doc, pieces?.loaded, effectiveTheme]);
 
   // Fullscreen targets the whole desktop shell so its floating command bar,
   // actions, panel and controls stay present in both the API and CSS paths.
@@ -416,7 +432,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   const selSymbolsLoading =
     selFileDistrict != null &&
     !selSymbolsDoc &&
-    (personalWeb ? !personal.loaded.has(selFileDistrict) : !wantedDistricts.has(selFileDistrict) || symbolsLoadingDistricts.has(selFileDistrict));
+    (personalWeb && !personal.whole ? !personal.loaded?.has(selFileDistrict) && !personal.unavailable.has(selFileDistrict) : !wantedDistricts.has(selFileDistrict) || symbolsLoadingDistricts.has(selFileDistrict));
 
   // Spec item 1's other trigger ("or when a file in it is selected"): add
   // the selected file's district to `wantedDistricts` immediately, not on
@@ -426,7 +442,8 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   useEffect(() => {
     if (selFileDistrict == null) return;
     setWantedDistricts((prev) => (prev.has(selFileDistrict) ? prev : new Set(prev).add(selFileDistrict)));
-  }, [selFileDistrict]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selFileDistrict, pin.commit]);
 
   // Resolves a card tap's GLOBAL symbol index back to its file, across every
   // district currently loaded -- the renderer only ever reports a symbol it
@@ -481,7 +498,8 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   // target into view (at the CURRENT zoom) for the others -- one function,
   // no flag to thread through every caller.
   function selectFile(i: number, opts: { symbol?: number } = {}) {
-    if (!doc) return;
+    if (!doc?.N[i]) return;
+    if (personalWeb) setHint({ pin: pin.commit, path: doc.F[i], district: D_(doc, i) });
     if (!narrow) {
       const district = D_(doc, i);
       if (opts.symbol != null) {
@@ -541,7 +559,8 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       selectDistrict(pick.d);
       framePeekNow();
       canvasRef.current?.panToDistrict(pick.d);
-    } else if (pick.path && !doc?.N[pick.i]) {
+    } else if (pick.path && pick.district != null && !doc?.N[pick.i]) {
+      setHint({ pin: pin.commit, path: pick.path, district: pick.district });
       updateSearch({ file: pick.path, sym: pick.kind === "symbol" ? pick.s : undefined, hsym: undefined, d: undefined, dir: undefined });
     } else {
       selectFile(pick.i, pick.kind === "symbol" ? { symbol: pick.s } : {});
@@ -709,7 +728,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       clearPath();
     }
   };
-  const phoneHasSelection = sel != null || selD != null || !!search.dir || !!structure || !!pathPick;
+  const phoneHasSelection = sel != null || selD != null || (!!search.file && personal.selectionPending) || !!search.dir || !!structure || !!pathPick;
   // Source can finish loading before the map. Establish deep-link history
   // from its URL immediately, including files absent from the map document.
   const phoneHistorySelection = phoneHasSelection || (!!search.file && (!doc || !!search.read));
@@ -879,7 +898,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
 
   /** §4.7: the second file of a path. */
   function completePath(i: number) {
-    if (!doc || !pathPick || i === pathPick.anchor) return;
+    if (!doc || !pathPick || i === pathPick.anchor || (personalWeb && !personal.whole)) return;
     const ends: [number, number] = pathPick.dir === "from" ? [pathPick.anchor, i] : [i, pathPick.anchor];
     setPathEnds(ends);
     setRoute(findRoute(doc, adj, ends[0], ends[1]));
@@ -987,6 +1006,10 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       if (!narrow || !doc) return false;
       const detail = structureDetail(doc, key) ?? (key.startsWith("lh:") || key.startsWith("ln:") ? { kind: "lens" as const, pairs: [], pairTotal: 0, files: [], district: null } : null);
       if (!detail) return false;
+      const flow = flows?.find(({ a, b }) => key === `r:${a}:${b}`);
+      if (flow && !personal.whole && !personal.loaded?.has(flow.a) && !personal.loaded?.has(flow.b)) {
+        setWantedDistricts(previous => new Set(previous).add(flow.a));
+      }
       setStructure({ key, lines, detail });
       changeDetent("peek");
       return true;
@@ -1100,6 +1123,21 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       }
     : frameInsets;
 
+  const road = flows?.find(({ a, b }) => structure?.key === `r:${a}:${b}`);
+  let visibleStructure = structure;
+  if (structure && road && !personal.whole) {
+    const detail = structureDetail(doc, structure.key) ?? structure.detail;
+    const ready = personal.loaded?.has(road.a) || personal.loaded?.has(road.b);
+    const status = ready ? undefined : personal.unavailable.has(road.a) ? "Saved imports unavailable." : "Loading imports…";
+    visibleStructure = { ...structure, detail: { ...detail, pairTotal: road.total }, status };
+  }
+  const wholeNote = personal.wholePending || personal.wholeError ? (
+    <div className="pointer-events-auto rounded-md bg-[var(--chrome)] p-2 text-small" role="status">
+      {personal.wholePending ? "Loading map data…" : (
+        <button type="button" onClick={() => void personal.retryWhole()}>Map data unavailable. Retry</button>
+      )}
+    </div>
+  ) : null;
   const detailStatus = personal.selectionError ? "Saved detail could not be loaded." : personal.selectionPending ? "Loading detail…" : undefined;
   const mapCanvas = (
     <MapCanvas
@@ -1109,7 +1147,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       impactFiles={!comparison.isFetching && !comparison.error ? comparison.data?.report.files.map(f => f.base_path ?? f.path) : undefined}
       impactDistricts={!comparison.isFetching && !comparison.error ? comparison.data?.report.districts.map(d => d.id) : undefined}
       geo={search.geo}
-      layer={search.layer}
+      layer={layer}
       sel={sel}
       selSym={selSym}
       selD={selD}
@@ -1145,6 +1183,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
           style={{ left: `calc(${mapLeft} + 12px)`, right: "calc(68px + env(safe-area-inset-right, 0px))",
             top: `calc(${early.detailPending || early.detailFailed ? 72 : 122}px + env(safe-area-inset-top, 0px))` }}>
           <DetailStatusNote pending={early.detailPending} failed={early.detailFailed} narrow mapLeft={mapLeft} inline />
+          {wholeNote}
           <SnapshotFreshnessNote owner={readOwner} repo={readRepo} commit={indexedCommit} narrow mapLeft={mapLeft} inline />
         </div>
         {!search.lens_compare && comparisonChrome}
@@ -1156,6 +1195,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
           sourceAction={sourceAction}
           doc={doc}
           mapPath={personal.mapPath}
+          summaries={summaries}
           detailStatus={detailStatus}
           packageLayout={packageLayout}
           packageGrouping={packageGrouping}
@@ -1166,7 +1206,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
           repoSlug={repoSlug}
           repoLabel={repoLabel}
           registeredRepository={repositoryLabel != null}
-          layer={search.layer}
+          layer={layer}
           depthAuto={search.depth == null}
           maxCh={maxCh}
           maxCx={maxCx}
@@ -1206,12 +1246,12 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
             setQuality(open);
             changeDetent(open ? "full" : "peek");
           }}
-          indexTab={activeDirectory ? "folders" : indexTab}
+          indexTab={personalWeb && !personal.whole ? "districts" : activeDirectory ? "folders" : indexTab}
           onIndexTab={(t) => {
             setIndexTab(t);
             if (detent === "peek") changeDetent("half");
           }}
-          structure={structure}
+          structure={visibleStructure}
           onCloseStructure={() => setStructure(null)}
           pathPick={pathPick}
           pathEnds={pathEnds}
@@ -1271,7 +1311,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     compactRows: profile === "desktop",
     quality,
     onCloseQuality: () => setQuality(false),
-    structure,
+    structure: visibleStructure,
     onCloseStructure: () => setStructure(null),
     pathPick,
     pathEnds,
@@ -1324,7 +1364,8 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
         }}
       >
         <DetailStatusNote pending={early.detailPending} failed={early.detailFailed} narrow={false} inline />
-        <SnapshotFreshnessNote owner={readOwner} repo={readRepo} commit={indexedCommit} narrow={false} inline />
+        {wholeNote}
+          <SnapshotFreshnessNote owner={readOwner} repo={readRepo} commit={indexedCommit} narrow={false} inline />
       </div>
       {comparisonChrome}
       {!narrow && sourceAction}
@@ -1334,7 +1375,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
         mapPath={personal.mapPath}
         repoSlug={repoSlug}
         repoLabel={repoLabel}
-        layer={search.layer}
+        layer={layer}
         onLayer={(layer) => updateSearch({ layer })}
         touch={touch}
         panelTabLabel={panelTabLabel}
@@ -1359,6 +1400,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
         walkthrough={walkthrough}
         lenses={lensPanel}
         doc={doc}
+        summaries={summaries}
         repoLabel={repoLabel}
         registeredRepository={repositoryLabel != null}
         packageLayout={packageLayout}
@@ -1367,8 +1409,8 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
         panelOpen={desktopPanelOpen}
         panelTabLabel={panelTabLabel}
         views={desktopViews}
-        layer={search.layer}
-        indexTab={activeDirectory ? "folders" : indexTab}
+        layer={layer}
+        indexTab={personalWeb && !personal.whole ? "districts" : activeDirectory ? "folders" : indexTab}
         activeDirectory={activeDirectory}
         onIndexTab={setIndexTab}
         onPanelOpen={setDesktopPanelOpen}
