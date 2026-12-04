@@ -7,7 +7,7 @@
 # district, a file and a symbol each produce a card, on a phone and a
 # desktop -- is exercised by check-view-stability.mjs, so it runs here, and
 # screenshots are uploaded for review instead of taken on the laptop.
-name: Focused personal map browser controls
+name: Focused personal map regression controls
 
 on:
   workflow_dispatch:
@@ -16,9 +16,14 @@ on:
         type: string
         description: Commit to check out (omit for the frozen source plus tests)
 
+      suite:
+        type: choice
+        description: Regression checks to run
+        options: [browser, rust]
+        default: browser
 
 concurrency:
-  group: map-regression-control-${{ inputs.source_ref || 'frozen' }}
+  group: map-regression-control-${{ inputs.suite }}-${{ inputs.source_ref || 'frozen' }}
   cancel-in-progress: false
 
 permissions:
@@ -27,6 +32,7 @@ permissions:
 
 jobs:
   view:
+    if: inputs.suite == 'browser'
     name: check:view + screenshots (${{ matrix.profile }})
     runs-on: ubuntu-24.04
     strategy:
@@ -109,3 +115,36 @@ jobs:
       - name: Personal snapshot normalization regression
         if: success() || failure()
         run: node scripts/check-comparison-browser.mjs http://127.0.0.1:5176 --profile ${{ matrix.profile }}
+  rust:
+    if: inputs.suite == 'rust'
+    name: Search ranking and same-commit comparison
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      LEIDEN_PREFIX: ${{ github.workspace }}/.native/leiden
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+      - run: git rev-parse HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - uses: actions/cache@v4
+        id: leiden
+        with:
+          path: ${{ env.LEIDEN_PREFIX }}
+          key: leiden-${{ runner.os }}-${{ hashFiles('scripts/install-leiden.sh') }}
+      - if: steps.leiden.outputs.cache-hit != 'true'
+        run: bash scripts/install-leiden.sh "$LEIDEN_PREFIX"
+      - name: Exact-path search regression
+        run: cargo test --locked --release --lib map_pieces::exact_search_path_preserves_ranked_matches -- --exact
+      - name: Same-commit comparison regression
+        if: success() || failure()
+        run: cargo test --locked --release --test personal_web compare_routes_use_retained_base_snapshot -- --exact
