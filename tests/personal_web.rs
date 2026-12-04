@@ -131,6 +131,71 @@ async fn malformed_personal_map_query_returns_json_api_error() {
 }
 
 #[tokio::test]
+async fn legacy_queries_are_pinned_and_cannot_open_symlinked_artifacts() {
+    use std::os::unix::fs::symlink;
+
+    let (dir, app, state) = setup();
+    let cli = &state.library.store;
+    repo(cli, &dir.path().join("missing-checkout"));
+    publish(cli, dir.path(), "original");
+    publish(cli, dir.path(), "refreshed");
+    let prefix = "/api/maps/snapshot/original/query";
+    let (status, response) = request(&app, "GET", &format!("{prefix}?kind=overview"), "").await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let overview: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(overview["kind"], "overview");
+    assert!(overview["data"]["document"]["F"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(overview["data"]["file_count"].as_u64().unwrap() > 0);
+    let (status, response) = request(
+        &app,
+        "GET",
+        &format!("{prefix}?kind=search&q=httpx%2F_client.py"),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let search: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(search["data"][0]["path"], "httpx/_client.py");
+    let district = search["data"][0]["district"].as_u64().unwrap();
+    let snapshot = dir.path().join("repositories/repo-id/snapshots/original");
+    std::fs::remove_file(snapshot.join("symbols/0.json")).unwrap();
+    let detail = format!("{prefix}?kind=district&district={district}");
+    let (status, response) = request(&app, "GET", &detail, "").await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let piece: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(
+        piece["data"]["files"][search["data"][0]["file"].as_u64().unwrap().to_string()]["path"],
+        "httpx/_client.py"
+    );
+    for (path, expected) in [
+        (
+            "/api/maps/personal/repo-id/query?kind=search&q=httpx",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/maps/public/repo/query?kind=overview",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/api/maps/snapshot/original/query?kind=district&district=..%2Fmap.json",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(request(&app, "GET", path, "").await.0, expected);
+    }
+    let map = snapshot.join("map.json");
+    let outside = dir.path().join("outside.json");
+    std::fs::rename(&map, &outside).unwrap();
+    symlink(&outside, &map).unwrap();
+    let (status, body) = request(&app, "GET", &format!("{prefix}?kind=overview"), "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!body.contains("outside"));
+}
+
+#[tokio::test]
 async fn malformed_personal_index_bodies_return_json_api_errors() {
     let (_dir, app, _state) = setup();
 
@@ -882,6 +947,42 @@ fn real_local_repository_add_poll_done() {
         )
     );
     assert_eq!(rows[0]["snapshot_count"], 1);
+    let slug = done["slug"].as_str().unwrap();
+    let snapshot = rows[0]["latest_snapshot_id"].as_str().unwrap();
+    let repo = rows[0]["repository_id"].as_str().unwrap();
+    let base = format!("/api/maps/{slug}/query");
+    let sidecars = root.path().join(format!(
+        "data/repositories/{repo}/snapshots/{snapshot}/query-v1"
+    ));
+    assert!(sidecars.join("overview.json").is_file());
+    assert!(sidecars.join("search.json").is_file());
+    let (status, overview) = http(address, "GET", &format!("{base}?kind=overview"), "").unwrap();
+    assert_eq!(status, 200, "{overview}");
+    assert_eq!(overview["data"]["document"]["F"], serde_json::json!([]));
+    let (status, search) = http(
+        address,
+        "GET",
+        &format!("{base}?kind=search&q=pkg%2Ff0.py"),
+        "",
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{search}");
+    let hit = &search["data"][0];
+    assert_eq!(hit["path"], "pkg/f0.py");
+    let district = hit["district"].as_u64().unwrap();
+    let (status, detail) = http(
+        address,
+        "GET",
+        &format!("{base}?kind=district&district={district}"),
+        "",
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{detail}");
+    assert!(sidecars.join(format!("{district}.json")).is_file());
+    assert_eq!(
+        detail["data"]["files"][hit["file"].as_u64().unwrap().to_string()]["path"],
+        "pkg/f0.py"
+    );
     // A complete snapshot offers no retry; only a failed attempt does.
     let (status, freshness) = http(
         address,

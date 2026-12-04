@@ -171,6 +171,7 @@ function hollowTriangleGlyph(parent: [number, number], child: [number, number], 
 }
 
 export interface MapRenderState {
+  pieces?: { flows: readonly DistrictFlow[]; requested: ReadonlySet<number> };
   lens?: LensReport;
   /** Issue #348: the debt lens's suggested cuts by directed district pair
    * (`cutRoads`). drawRoads paints those roads red, stronger with more cut
@@ -227,6 +228,7 @@ export interface MapRendererCallbacks {
    * Set add on the caller's side) -- the renderer has no notion of "already
    * asked" beyond a per-document dedupe against redundant same-paint calls. */
   onNeedSymbols(district: number): void;
+  onNeedDistrict?(district: number): void;
   /** Fired once a drag has actually moved the map, so React can dismiss
    * transient chrome (the mobile drawer, a suggestion list) the way a real
    * map app does. */
@@ -626,16 +628,16 @@ export class MapRenderer {
    * ramps. Route-finding (BFS over the import graph) lives in map/graph.ts
    * and is called from React (MapView), not here — the renderer only draws
    * whatever Route object it's handed in render(state). */
-  loadDocument(doc: MapDocument) {
+  loadDocument(doc: MapDocument, flows?: readonly DistrictFlow[]) {
     // A render() still held from the previous document must never be
     // applied over this one (see renderGate.ts); fit(false, state) paints
     // the new document's state directly.
     this.renderGate.drop();
     this.overviewDistricts = null;
     this.clearOverviewDistrictHighlight();
-    this.maxLoc = Math.max(1, ...doc.N.map((r) => r[3]));
-    this.maxCh = Math.max(1, ...doc.N.map((r) => r[5]));
-    this.maxCx = Math.max(1, ...doc.N.map((r) => r[4]));
+    this.maxLoc = doc.N.reduce((max, row) => Math.max(max, row[3]), 1);
+    this.maxCh = doc.N.reduce((max, row) => Math.max(max, row[5]), 1);
+    this.maxCx = doc.N.reduce((max, row) => Math.max(max, row[4]), 1);
     // Desktop hover's import-link preview (scope item 4): built once here,
     // not per-hover -- see the HOVER fields' doc comment above.
     const { adj, radj } = buildAdj(doc);
@@ -658,10 +660,11 @@ export class MapRenderer {
     this.districtWorldBounds.clear();
     this.fileRank.clear();
     this.fileBasenames = doc.F.map((path) => path.split("/").pop()!);
-    this.fileLabelOrder = [...doc.N.keys()].sort((a, b) =>
+    this.fileLabelOrder = doc.N.flatMap((_, i) => [i]).sort((a, b) =>
       (FI(doc, b) + LOC(doc, b) / 50) - (FI(doc, a) + LOC(doc, a) / 50) || a - b);
     const basenameCounts = new Map<string, number>();
     for (let i = 0; i < doc.N.length; i++) {
+      if (!doc.N[i]) continue;
       const key = `${D_(doc, i)}\0${this.fileBasenames[i]}`;
       basenameCounts.set(key, (basenameCounts.get(key) ?? 0) + 1);
     }
@@ -679,7 +682,7 @@ export class MapRenderer {
       doc.districts[b].size - doc.districts[a].size || +a - +b);
     this.desktopLabelDistrictIds = [...this.drawableDistrictIds].sort((a, b) =>
       doc.districts[b].size - doc.districts[a].size || +a - +b);
-    this.roadFlows = aggregateDistrictFlows(doc);
+    this.roadFlows = flows ? new Map(flows.map(flow => [`${flow.a}-${flow.b}`, flow])) : aggregateDistrictFlows(doc);
     this.roadPlan = buildRoadPlan(doc, this.roadFlows);
     this.roadMaxTotal = Math.max(1, ...this.roadPlan.map((r) => r.total));
     this.hubSet = computeHubs(doc);
@@ -711,6 +714,7 @@ export class MapRenderer {
     const isLandmark = new Set(doc.L.map(([i]) => i));
     const byDistrict = new Map<number, number[]>();
     for (let i = 0; i < doc.N.length; i++) {
+      if (!doc.N[i]) continue;
       const d = D_(doc, i);
       this.unconnectedFile[i] = districtClass(doc.districts[String(d)]) === "unconnected" ? 1 : 0;
       if (!byDistrict.has(d)) byDistrict.set(d, []);
@@ -961,6 +965,7 @@ export class MapRenderer {
   }
 
   private applyRender(state: MapRenderState) {
+    if (this.state?.doc !== state.doc) this.loadDocument(state.doc, state.pieces?.flows);
     this.state = state;
     // Issue #51: a real state change (selection, layer, geo, a route...)
     // always gets a full paint(), never a transform -- preview() only ever
@@ -1176,6 +1181,7 @@ export class MapRenderer {
     };
     if (geo === "t") {
       for (let file = 0; file < doc.N.length; file++) {
+        if (!doc.N[file]) continue;
         if (!wanted.has(D_(doc, file))) continue;
         const [x, y, w, h] = RECT(doc, file);
         put(x, y);
@@ -1704,6 +1710,14 @@ export class MapRenderer {
     // same float either way since it's the same deterministic computation,
     // just done once instead of N times.
     const dotZoom = Math.sqrt(zf0);
+    if (state.pieces && zf0 > 1.4) {
+      for (const [id, [left, top, right, bottom]] of this.districtWorldBounds) {
+        if (state.pieces.requested.has(id)) continue;
+        if (this.X(right) < 0 || this.X(left) > this.VW || this.Y(bottom) < 0 || this.Y(top) > this.VH) continue;
+        const district = doc.districts[id];
+        if (this.k * Math.sqrt(this.districtArea.get(id)! / district.size) >= 7) this.callbacks.onNeedDistrict?.(id);
+      }
+    }
 
     // Selection links (a user-reported readability gap: hovering a file
     // showed its import neighbours, selecting one showed nothing). Only
@@ -1917,6 +1931,7 @@ export class MapRenderer {
       : null;
     const filesNeedingCards: number[] = [];
     for (let i = 0; i < doc.N.length; i++) {
+      if (!doc.N[i]) continue;
       if (this.unconnectedFile[i]) continue;
       if (CELL && doc.P![String(i)]) {
         const p = this.px(i);

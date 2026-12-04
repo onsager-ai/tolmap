@@ -249,7 +249,7 @@ export function DistrictBody({
   onToggleFolders(): void;
   onToggleFiles(): void;
 }) {
-  const files = [...doc.N.keys()].filter((i) => D_(doc, i) === d);
+  const files = doc.N.flatMap((row, i) => row[0] === d ? [i] : []);
   const landmarks = doc.L.filter(([i]) => D_(doc, i) === d);
   const top = files
     .slice()

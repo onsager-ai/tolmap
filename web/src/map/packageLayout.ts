@@ -131,7 +131,7 @@ function packagePath(parts: readonly string[], depth: number): string {
 function makeGrouping(fileParts: readonly (readonly string[])[], depth: number): PackageGrouping {
   const counts = new Map<string, number>();
   const paths = fileParts.map((parts) => packagePath(parts, depth));
-  for (const path of paths) counts.set(path, (counts.get(path) ?? 0) + 1);
+  paths.forEach(path => counts.set(path, (counts.get(path) ?? 0) + 1));
 
   const ranked = [...counts.entries()].sort((a, b) => b[1] - a[1] || compareText(a[0], b[0]));
   const shown = ranked.slice(0, PACKAGE_GROUP_LIMIT);
@@ -303,8 +303,8 @@ function districtBreakdown(indices: readonly number[], fileParts: readonly (read
  * these arrays, maps and sets directly rather than re-walking `F`. */
 export function buildPackageLayout(doc: MapDocument): PackageLayout {
   const fileParts = doc.F.map(directoryParts);
-  const maxDepth = Math.max(1, ...fileParts.map((parts) => parts.length));
-  const commonRootDepth = commonPrefixLength(fileParts);
+  const maxDepth = fileParts.reduce((depth, parts) => Math.max(depth, parts.length), 1);
+  const commonRootDepth = commonPrefixLength(fileParts.filter(() => true));
   const minDepth = Math.min(maxDepth, commonRootDepth + 1);
   const groupings = new Map<number, PackageGrouping>();
   for (let depth = minDepth; depth <= maxDepth; depth++) groupings.set(depth, makeGrouping(fileParts, depth));
@@ -314,9 +314,10 @@ export function buildPackageLayout(doc: MapDocument): PackageLayout {
 
   const roots = new Map<string, MutableDirectoryNode>();
   const directoryMembers = new Map<string, number[]>();
-  directoryMembers.set(".", doc.F.map((_, index) => index));
+  directoryMembers.set(".", doc.F.flatMap((_, index) => [index]));
   for (let index = 0; index < fileParts.length; index++) {
     const parts = fileParts[index];
+    if (!parts) continue;
     let children = roots;
     let prefix = "";
     for (const name of parts) {
@@ -357,6 +358,7 @@ export function buildPackageLayout(doc: MapDocument): PackageLayout {
 
   const membersByDistrict = new Map<number, number[]>();
   for (let index = 0; index < doc.N.length; index++) {
+    if (!doc.N[index]) continue;
     const district = D_(doc, index);
     const members = membersByDistrict.get(district);
     if (members) members.push(index);

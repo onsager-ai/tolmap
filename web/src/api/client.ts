@@ -227,3 +227,29 @@ export function getSnapshotFreshness(owner: string, repo: string, commit: string
     `/maps/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/freshness?commit=${encodeURIComponent(commit)}`,
   );
 }
+
+export type MapPieceRequest =
+  | { kind: "overview"; commit?: string }
+  | { kind: "search"; q: string }
+  | { kind: "district"; district: number };
+
+export async function getMapPiece<K extends MapPieceRequest["kind"]>(
+  mapPath: string,
+  request: Extract<MapPieceRequest, { kind: K }>,
+  signal?: AbortSignal,
+) {
+  const params = new URLSearchParams({ kind: request.kind });
+  if ("commit" in request && request.commit) params.set("commit", request.commit);
+  if ("q" in request) params.set("q", request.q);
+  if ("district" in request) params.set("district", String(request.district));
+  const response = await fetch(`${API_BASE}/maps/${mapPath}/query?${params}`, { signal });
+  if (!response.ok) throw new ApiRequestError(response.status, await parseErrorBody(response), "Saved map query failed");
+  const piece = await response.json() as import("@bindings/MapPiece").MapPiece;
+  if (piece.kind !== request.kind) throw new Error("Unexpected saved map query response");
+  return {
+    data: (piece as Extract<typeof piece, { kind: K }>).data,
+    snapshot: response.headers.get("x-tolmap-snapshot"),
+    indexedCommit: response.headers.get("x-tolmap-commit") ?? undefined,
+    repositoryId: response.headers.get("x-tolmap-repository-id") ?? undefined,
+  };
+}

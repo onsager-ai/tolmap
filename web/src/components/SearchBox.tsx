@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useMapPieceSearch } from "@/data/mapPieces";
 import type { MapDocument } from "@/types";
 import {
   groupResults,
@@ -17,6 +18,7 @@ import { BackIcon, ClearIcon, DistrictIcon, FileIcon, SearchIcon, SymbolIcon } f
 
 interface SearchBoxProps {
   doc: MapDocument;
+  mapPath?: string;
   onPick(pick: SearchPick): void;
   /** "overlay": the phone's full-screen search layer (docs/UX.md §4.8).
    * "float" (default): the desktop and tablet box with its dropdown (§5,
@@ -56,6 +58,7 @@ const PALETTE_PLACEHOLDER = "Search districts, files, classes, or type a command
  * whose file and symbol ranking is map/search.ts's, unchanged). */
 export function SearchBox({
   doc,
+  mapPath,
   onPick,
   variant = "float",
   onClose,
@@ -69,9 +72,12 @@ export function SearchBox({
   const [value, setValue] = useState("");
   const [cursor, setCursor] = useState(-1);
   const [open, setOpen] = useState(false);
+  const query = value.trim().toLowerCase();
+  const remote = useMapPieceSearch(mapPath, query);
+  const hits = mapPath ? remote.data?.data ?? [] : undefined;
   const results = useMemo(
-    () => variant === "palette" ? paletteResults(doc, value, commands, pathMode) : groupResults(doc, value),
-    [doc, value, variant, commands, pathMode],
+    () => variant === "palette" ? paletteResults(doc, query, commands, pathMode, hits) : groupResults(doc, query, { hits }),
+    [doc, query, variant, commands, pathMode, hits],
   );
   const inputRef = useRef<HTMLInputElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);

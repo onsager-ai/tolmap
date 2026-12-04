@@ -124,6 +124,7 @@ function InfoIcon() {
 export interface DesktopChromeProps {
   catalogue: CatalogueEntry[] | undefined;
   doc: MapDocument;
+  mapPath?: string;
   repoSlug: string;
   repoLabel: string;
   layer: Layer;
@@ -455,6 +456,7 @@ export function DesktopChrome(p: DesktopChromeProps) {
         <div ref={searchPopoverRef} data-desktop-search-shell className="absolute inset-0 z-[70]">
           <SearchBox
             doc={p.doc}
+            mapPath={p.mapPath}
             onPick={p.onSearchPick}
             onCommand={runCommand}
             commands={commands}

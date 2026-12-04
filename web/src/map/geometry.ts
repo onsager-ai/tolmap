@@ -76,6 +76,7 @@ export function worldBounds(doc: MapDocument, geo: Geo): [number, number, number
     a[3] = Math.max(a[3], y);
   };
   for (let i = 0; i < doc.N.length; i++) {
+    if (!doc.N[i]) continue;
     if (districtClass(doc.districts[String(D_(doc, i))]) === "unconnected") continue;
     const p = px(doc, geo, i);
     put(p[0], p[1]);
@@ -89,6 +90,7 @@ export function worldBounds(doc: MapDocument, geo: Geo): [number, number, number
     }
   } else {
     for (let i = 0; i < doc.N.length; i++) {
+      if (!doc.N[i]) continue;
       if (districtClass(doc.districts[String(D_(doc, i))]) === "unconnected") continue;
       const r = RECT(doc, i);
       put(r[0] + r[2], r[1] + r[3]);
@@ -120,6 +122,7 @@ export function mainlandBounds(doc: MapDocument, geo: Geo): [number, number, num
   };
   const isMainland = (i: number) => districtClass(doc.districts[String(D_(doc, i))]) === "mainland";
   for (let i = 0; i < doc.N.length; i++) {
+    if (!doc.N[i]) continue;
     if (!isMainland(i)) continue;
     const p = px(doc, geo, i);
     put(p[0], p[1]);
@@ -133,6 +136,7 @@ export function mainlandBounds(doc: MapDocument, geo: Geo): [number, number, num
     }
   } else {
     for (let i = 0; i < doc.N.length; i++) {
+      if (!doc.N[i]) continue;
       if (!isMainland(i)) continue;
       const r = RECT(doc, i);
       put(r[0] + r[2], r[1] + r[3]);
@@ -468,6 +472,7 @@ export function districtWorldArea(district: District): number {
 export function tmCentre(doc: MapDocument, d: number): [number, number] {
   const a: [number, number, number, number] = [1e9, 1e9, -1e9, -1e9];
   for (let i = 0; i < doc.N.length; i++) {
+    if (!doc.N[i]) continue;
     if (D_(doc, i) !== d) continue;
     const r = RECT(doc, i);
     a[0] = Math.min(a[0], r[0]);

@@ -922,6 +922,7 @@ export function StructureSheetCard({
 
 export interface SelectionCardProps {
   doc: MapDocument;
+  detailStatus?: string;
   repositoryLabel?: string;
   packageLayout: PackageLayout;
   sel: number | null;
@@ -978,6 +979,7 @@ export interface SelectionCardProps {
  * Null when nothing is selected: the phone sheet then shows its overview,
  * and the inspector closes. */
 export function SelectionCard(p: SelectionCardProps) {
+  if (p.detailStatus) return <p role="status" className="p-4 text-small">{p.detailStatus}</p>;
   if (p.pathPick) {
     return <PathSheetCard doc={p.doc} pick={p.pathPick} route={p.route} ends={p.pathEnds} onCancel={p.onPathCancel} onSelectFile={p.onSelectFile} onDetent={p.onDetent} pointer={!!p.desktopPanel && !p.touchTargets} />;
   }

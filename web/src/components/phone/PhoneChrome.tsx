@@ -26,6 +26,8 @@ export interface PhoneChromeProps {
   activeLens?: ReactNode;
   comparison?: ReactNode;
   doc: MapDocument;
+  mapPath?: string;
+  detailStatus?: string;
   packageLayout: PackageLayout;
   packageGrouping: PackageGrouping;
   catalogue: CatalogueEntry[] | undefined;
@@ -140,6 +142,7 @@ export function PhoneChrome(p: PhoneChromeProps) {
   const content = (
     <SelectionCard
       doc={p.doc}
+      detailStatus={p.detailStatus}
       repositoryLabel={p.registeredRepository ? p.repoLabel : undefined}
       packageLayout={p.packageLayout}
       sel={p.sel}
@@ -192,7 +195,7 @@ export function PhoneChrome(p: PhoneChromeProps) {
       onSelectDirectory={p.onSelectDirectory}
     />
   );
-  const somethingShown = !!p.pathPick || !!p.structure || p.quality || p.sel != null || p.selD != null;
+  const somethingShown = !!p.pathPick || !!p.structure || p.quality || p.sel != null || p.selD != null || !!p.detailStatus;
   const sheetContent = p.comparison && !somethingShown ? p.comparison : <>{p.comparison && <button className="min-h-11 py-2 underline" onClick={p.onClearSelection}>Back to comparison</button>}{!p.structure && !p.quality && !p.pathPick && p.walkthrough}{p.sourceAction && <div className={p.landscape ? "pb-3" : "pt-4 pb-3"}>{p.sourceAction}</div>}{somethingShown ? content : p.activeLens ?? overview}</>;
   // §9: in landscape the pill and the control column float over the map
   // beside the side sheet (the sheet's width plus the left safe inset when
@@ -378,7 +381,7 @@ export function PhoneChrome(p: PhoneChromeProps) {
           className="fixed inset-x-0 top-0 z-50 h-full bg-[var(--chrome)] text-[var(--on)]"
           style={searchBox ? { top: searchBox.top, height: searchBox.height } : undefined}
         >
-          <SearchBox doc={p.doc} variant="overlay" onPick={p.onSearchPick} onClose={p.onCloseSearch} />
+          <SearchBox doc={p.doc} mapPath={p.mapPath} variant="overlay" onPick={p.onSearchPick} onClose={p.onCloseSearch} />
         </section>
       )}
     </>

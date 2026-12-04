@@ -8,13 +8,14 @@
 // matcher returned. Districts are new to search (the spec's first group), so
 // their ranking is defined here, and tested.
 
+import type { MapSearchHit } from "@bindings/MapSearchHit";
 import type { MapDocument } from "@/types";
 import { KIND } from "./constants";
 import { searchHits } from "./search";
 
 export type SearchKind = "district" | "file" | "symbol";
 
-export type SearchPick = { kind: "district"; d: number } | { kind: "file"; i: number } | { kind: "symbol"; i: number; s: number };
+export type SearchPick = { kind: "district"; d: number } | { kind: "file"; i: number; path?: string } | { kind: "symbol"; i: number; s: number; path?: string };
 
 export interface SearchItem {
   /** Stable within one result list: the listbox option's id suffix and the
@@ -199,14 +200,13 @@ function districtItem(doc: MapDocument, d: number, q: string): SearchItem {
   };
 }
 
-function fileItem(doc: MapDocument, i: number, q: string): SearchItem {
-  const path = doc.F[i];
+function fileItem(path: string, i: number, q: string, remote: boolean): SearchItem {
   const dir = dirOf(path);
   const base = baseOf(path);
   const marks = findMarks(path, q);
   return {
     key: `f${i}`,
-    pick: { kind: "file", i },
+    pick: { kind: "file", i, path: remote ? path : undefined },
     name: base,
     detail: dir || "(repo root)",
     aside: "",
@@ -218,7 +218,7 @@ function fileItem(doc: MapDocument, i: number, q: string): SearchItem {
 /** The grouped results for `q` (docs/UX.md §4.8): District, Files, Symbols,
  * each omitted when empty. An empty query gives the empty state: the
  * largest districts, so the layer is never blank. */
-export function groupResults(doc: MapDocument, q: string, options: { filesOnly?: boolean } = {}): SearchResults {
+export function groupResults(doc: MapDocument, q: string, options: { filesOnly?: boolean; hits?: readonly MapSearchHit[] } = {}): SearchResults {
   const query = q.trim().toLowerCase();
   const groups: SearchGroup[] = [];
   if (!query && !options.filesOnly) {
@@ -234,15 +234,20 @@ export function groupResults(doc: MapDocument, q: string, options: { filesOnly?:
   const districts = options.filesOnly ? [] : districtHits(doc, query).map((d) => districtItem(doc, d, query));
   const files: SearchItem[] = [];
   const symbols: SearchItem[] = [];
-  for (const hit of searchHits(doc, query)) {
+  const hits = options.hits?.map(hit => ({
+    i: hit.file, s: hit.symbol_index, path: hit.path, symbol: hit.symbol,
+  })) ?? searchHits(doc, query).map(hit => ({
+    i: hit.i, s: hit.s, path: doc.F[hit.i], symbol: hit.s == null ? null : doc.S[hit.i]?.[hit.s],
+  }));
+  for (const hit of hits) {
     if (hit.s == null) {
-      files.push(fileItem(doc, hit.i, query));
+      files.push(fileItem(hit.path, hit.i, query, !!options.hits));
       continue;
     }
     if (options.filesOnly) continue;
-    const sm = doc.S?.[String(hit.i)]?.[hit.s];
+    const sm = hit.symbol;
     if (!sm) continue;
-    const path = doc.F[hit.i];
+    const path = hit.path;
     const dir = dirOf(path);
     const base = baseOf(path);
     // The file as its parent folder and name ("workflow/types.ts"): enough
@@ -251,7 +256,7 @@ export function groupResults(doc: MapDocument, q: string, options: { filesOnly?:
     const where = parent ? `${parent}/${base}` : base;
     symbols.push({
       key: `s${hit.i}:${hit.s}`,
-      pick: { kind: "symbol", i: hit.i, s: hit.s },
+      pick: { kind: "symbol", i: hit.i, s: hit.s, path: options.hits ? path : undefined },
       name: sm[0],
       detail: `${kindWord(sm[1])} · ${where}:${sm[2]}`,
       aside: "",
@@ -274,9 +279,10 @@ export function paletteResults(
   q: string,
   commands: readonly SearchCommandDefinition[],
   pathMode = false,
+  hits?: readonly MapSearchHit[],
 ): PaletteResults {
   const query = q.trim().toLowerCase();
-  const search = groupResults(doc, query, { filesOnly: pathMode });
+  const search = groupResults(doc, query, { filesOnly: pathMode, hits });
   const groups: PaletteGroup[] = search.groups.map((group) => ({ ...group }));
   if (!pathMode) {
     const commandItems: SearchCommandItem[] = commands.flatMap((command) => {

@@ -157,6 +157,7 @@ function mostImportedFile(doc: MapDocument, d: number): { file: number; fi: numb
     let file = -1;
     let fi = -1;
     for (let i = 0; i < doc.N.length; i++) {
+      if (!doc.N[i]) continue;
       if (D_(doc, i) !== d) continue;
       if (excludeArtifacts && isNamespaceArtifact(doc.F[i])) continue;
       const candidateFi = FI(doc, i);
