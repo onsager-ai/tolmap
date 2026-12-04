@@ -100,7 +100,7 @@ async function checkPersonalSnapshot(page) {
   assert.ok(compareRequests.length && compareRequests.every(path => path === `/api/compare${exact}`));
   assert.deepEqual(overviewRequests.slice(openingRequests), [], 'Compare must retain the resolved base map');
   assert.equal(await canvas.getAttribute('data-snapshot-test'), 'original');
-  const changed = panel.locator('li').filter({ has: panel.getByRole('button', { name: paths[0], exact: true }) });
+  const changed = panel.locator('li').filter({ has: page.getByRole('button', { name: paths[0], exact: true }) });
   await changed.getByRole('link', { name: 'base source' }).click();
   await page.locator('.cm-content').waitFor();
   assert.deepEqual(sourceRequests, [`/api/maps${exact}/source`, `/api/maps${exact}/source`]);
