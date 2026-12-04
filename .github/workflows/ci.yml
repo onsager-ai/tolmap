@@ -1384,6 +1384,9 @@ jobs:
       # Same pin as the Dockerfile: the lockfile is pnpm 9's format.
       - run: corepack enable && corepack prepare pnpm@9.15.9 --activate
       - run: pnpm install --frozen-lockfile
+      # Reuse the build's TypeScript check before lint and fixtures. The
+      # final build recollects maps after the symbol fixture rewrites them.
+      - run: pnpm exec tsc -b
       - run: pnpm lint
       - run: node scripts/check-collect-symbols.mjs
       # Issue #110 P2: map/referenceCoverage.ts's pure summarising function
