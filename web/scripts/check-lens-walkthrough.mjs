@@ -167,7 +167,7 @@ try {
       });
       let wholeDelivered = false;
       const earlyRequests = [];
-      await page.route(`**${snapshot}**`, async route => {
+      await page.route(url => url.origin === origin && (url.pathname === snapshot || url.pathname.startsWith(`${snapshot}/`)), async route => {
         const url = new URL(route.request().url());
         const headers = { 'x-tolmap-snapshot': 'lens-fixture', 'x-tolmap-commit': commit };
         if (url.pathname === snapshot && !url.search) {
