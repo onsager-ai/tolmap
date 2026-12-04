@@ -22,7 +22,6 @@ jobs:
     env:
       PREPARED_MAPPER: e05c01a92a62d056558b546d6b6bf617a6819b3d
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
-      LEIDEN_PREFIX: ${{ runner.temp }}/leiden
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,6 +36,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24.21.0"
+      - name: Set the native build prefix
+        run: printf 'LEIDEN_PREFIX=%s\n' "$RUNNER_TEMP/leiden" >> "$GITHUB_ENV"
       - uses: actions/cache/restore@v4
         with:
           path: |
@@ -48,7 +49,7 @@ jobs:
       - uses: actions/cache@v4
         id: leiden
         with:
-          path: ${{ env.LEIDEN_PREFIX }}
+          path: ${{ runner.temp }}/leiden
           key: leiden-${{ runner.os }}-${{ hashFiles('scripts/install-leiden.sh') }}
       - name: Install native Leiden libraries
         if: steps.leiden.outputs.cache-hit != 'true'
