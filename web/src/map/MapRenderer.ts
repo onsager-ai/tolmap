@@ -1,3 +1,4 @@
+import type { DistrictSummary } from "@bindings/DistrictSummary";
 import type { LensComparison } from "@bindings/LensComparison";
 import type { LensReport } from "@bindings/LensReport";
 import type { LensTarget } from "@bindings/LensTarget";
@@ -171,7 +172,7 @@ function hollowTriangleGlyph(parent: [number, number], child: [number, number], 
 }
 
 export interface MapRenderState {
-  pieces?: { flows: readonly DistrictFlow[]; requested: ReadonlySet<number>; loaded?: ReadonlySet<number> };
+  pieces?: { flows: readonly DistrictFlow[]; requested: ReadonlySet<number>; loaded?: ReadonlySet<number>; summaries?: Record<number, DistrictSummary> };
   lens?: LensReport;
   /** Issue #348: the debt lens's suggested cuts by directed district pair
    * (`cutRoads`). drawRoads paints those roads red, stronger with more cut
@@ -4867,6 +4868,7 @@ export class MapRenderer {
       lensComparison,
       lensRoads: this.state!.lensRoads,
       districtPaths,
+      districtSummaries: this.state!.pieces?.summaries,
       roadPlan: this.drawnRoads,
       streetCache: this.streetCache,
       inAdj: this.inAdj,

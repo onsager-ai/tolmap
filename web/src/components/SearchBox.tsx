@@ -73,7 +73,7 @@ export function SearchBox({
   const [cursor, setCursor] = useState(-1);
   const [open, setOpen] = useState(false);
   const query = value.trim().toLowerCase();
-  const remote = useMapPieceSearch(mapPath, query);
+  const remote = useMapPieceSearch(mapPath, value);
   const hits = mapPath ? remote.data?.data ?? [] : undefined;
   const results = useMemo(
     () => variant === "palette" ? paletteResults(doc, query, commands, pathMode, hits) : groupResults(doc, query, { hits }),

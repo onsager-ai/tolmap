@@ -352,12 +352,12 @@ impl SearchIndex {
                     .collect()
             })
             .collect();
-        let exact = paths
+        let exact: BTreeMap<_, _> = files
             .iter()
             .enumerate()
-            .rev()
-            .map(|(i, path)| (path.clone(), i))
+            .map(|(i, file)| (file.path.clone(), i))
             .collect();
+        anyhow::ensure!(exact.len() == files.len(), "duplicate search path");
         Ok(Self {
             files,
             paths,
@@ -382,6 +382,8 @@ impl SearchIndex {
         if let Some(&file) = self.exact.get(q) {
             return vec![hit(file, None)];
         }
+        let folded = q.to_lowercase();
+        let q = folded.as_str();
         let mut best = Vec::with_capacity(14);
         let mut offer = |rank: f64, file: usize, symbol: Option<usize>| {
             let i = best.partition_point(|&(r, id, s): &(f64, usize, Option<usize>)| {

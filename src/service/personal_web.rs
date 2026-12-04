@@ -299,11 +299,7 @@ fn read_history(state: &WebState, id: &str) -> Result<Json<RepositoryHistory>, A
     let repo = state.repository(id)?;
     let history = state.library.store.personal_history(id)?;
     let mut unreadable = false;
-    let reopen = history
-        .first()
-        .filter(|s| snapshot_overview(state, s).is_ok())
-        .map(|s| action(map_url(s), ActionMethod::Get));
-    let snapshots = history
+    let snapshots: Vec<_> = history
         .iter()
         .map(|s| {
             let doc = snapshot_overview(state, s).ok();
@@ -320,6 +316,9 @@ fn read_history(state: &WebState, id: &str) -> Result<Json<RepositoryHistory>, A
             })
         })
         .collect::<Result<_, ApiError>>()?;
+    let reopen = snapshots
+        .first()
+        .and_then(|snapshot| snapshot.reopen.clone());
     let status = repository_status(state, &repo)?;
     let status = match status {
         Some(active @ RepositoryStatus::Indexing { .. }) => Some(active),
@@ -330,7 +329,7 @@ fn read_history(state: &WebState, id: &str) -> Result<Json<RepositoryHistory>, A
         status => status,
     };
     Ok(Json(RepositoryHistory {
-        repository_id: id.clone(),
+        repository_id: id.to_owned(),
         name: repo.name.clone(),
         status,
         current_core_revision: None,
@@ -1107,7 +1106,7 @@ async fn query_map(
                 return Err(ApiError::invalid_request("search query exceeds 4096 bytes"));
             }
             MapPieceQuery::Search {
-                q: q.trim().to_lowercase(),
+                q: q.trim().to_owned(),
             }
         }
         (PieceKind::District, None, Some(district)) => MapPieceQuery::District { district },

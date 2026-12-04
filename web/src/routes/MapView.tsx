@@ -100,8 +100,8 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   const flows = personal.overview?.flows;
   const summaries = !personal.whole ? personal.overview?.summaries : undefined;
   const pieces = useMemo(() => flows ? {
-    flows, requested: wantedDistricts, loaded: personal.whole ? undefined : personal.loaded,
-  } : undefined, [flows, personal.whole, personal.loaded, wantedDistricts]);
+    flows, requested: wantedDistricts, loaded: personal.whole ? undefined : personal.loaded, summaries,
+  } : undefined, [flows, personal.whole, personal.loaded, wantedDistricts, summaries]);
   const layer = personalWeb && full && !personal.whole ? "d" : search.layer;
 
   // Use the registration for display and keep the route's exact snapshot for reads.

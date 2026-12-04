@@ -54,7 +54,7 @@ function assemble(overview: MapOverview, districts: readonly MapDistrictDetail[]
 }
 
 export function useMapPieceSearch(mapPath: string | undefined, input: string) {
-  const q = input.trim().toLowerCase();
+  const q = input.trim();
   return useQuery({
     queryKey: ["map-piece", mapPath, "search", q],
     queryFn: ({ signal }) => getMapPiece<"search">(mapPath!, { kind: "search", q }, signal),

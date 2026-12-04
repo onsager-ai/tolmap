@@ -1,3 +1,4 @@
+import type { DistrictSummary } from "@bindings/DistrictSummary";
 import type { LensComparison } from "@bindings/LensComparison";
 import type { LensReport } from "@bindings/LensReport";
 import type { MapDocument } from "@/types";
@@ -39,6 +40,7 @@ export interface HoverContentContext {
   /** Issue #348: the debt lens's suggested cuts, by directed district pair. */
   readonly lensRoads?: readonly CutRoad[];
   readonly districtPaths: ReadonlyMap<number, readonly { path: string | null; share: number; other: boolean }[]>;
+  readonly districtSummaries?: Record<number, DistrictSummary>;
   readonly roadPlan: readonly RoadPlan[];
   readonly streetCache: { readonly intra: readonly StreetFlow[]; readonly cross: readonly CrossFlow[] } | null;
   readonly inAdj: Readonly<AdjMap>;
@@ -75,9 +77,9 @@ export function hoverContent(key: string, context: HoverContentContext): HoverCa
     const district = doc.districts[String(d)];
     if (!district) return null;
     const largestFolder = context.districtPaths.get(d)?.find((row) => !row.other);
-    const mostly = largestFolder && largestFolder.share >= MOSTLY_SHARE_THRESHOLD
-      ? formatDirectory(largestFolder.path ?? ".")
-      : null;
+    const summary = context.districtSummaries?.[d];
+    const path = summary ? summary.mostly : largestFolder && largestFolder.share >= MOSTLY_SHARE_THRESHOLD ? largestFolder.path ?? "." : null;
+    const mostly = path == null ? null : formatDirectory(path);
     // §5 linked hover: name, files, mostly-folder -- the prototype's title
     // line and one quiet subline, mono only for the data in it.
     return {
