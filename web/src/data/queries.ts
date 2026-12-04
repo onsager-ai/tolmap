@@ -170,7 +170,7 @@ export function useMapDocument(owner: string, repo: string, pin: MapDocumentPin 
   const serviceQuery = useQuery({
     queryKey: pin.commit ? ["map", "service", owner, repo, pin.commit] : ["map", "service", owner, repo],
     queryFn: () => getServiceMapSnapshot(owner, repo, pin.commit),
-    enabled: available === true && !!owner && !!repo && !pin.wait,
+    enabled: !personalWeb && available === true && !!owner && !!repo && !pin.wait,
     staleTime: 15_000,
     // A 404 from the service just means this repo hasn't been indexed there
     // yet — fall through to the static copy, don't retry a request that
