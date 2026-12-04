@@ -556,6 +556,7 @@ export interface DesktopPanelProps {
   walkthrough?: ReactNode;
   lenses?: ReactNode;
   doc: MapDocument;
+  mapContext: string;
   summaries?: Record<number, DistrictSummary>;
   repoLabel: string;
   registeredRepository: boolean;
@@ -621,7 +622,7 @@ export function DesktopPanel(p: DesktopPanelProps) {
   useEffect(() => {
     setDistrictFoldersExpanded(false);
     setDistrictFilesExpanded(false);
-  }, [p.doc]);
+  }, [p.mapContext]);
 
   useEffect(() => {
     onHighlightDistrictsRef.current(null);

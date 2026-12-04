@@ -116,6 +116,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
 
   // Use the registration for display and keep the route's exact snapshot for reads.
   const routeSlug = `${owner}/${repo}`;
+  const mapContext = (personalWeb ? snapshot : mapSha256 ?? resolvedCommit) ?? routeSlug;
   const repoSlug = repositoryId && owner === "snapshot" ? `personal/${repositoryId}` : routeSlug;
   const repositoryLabel = owner === "personal" || owner === "snapshot"
     ? catalogue.find((entry) => entry.repository_id && entry.slug === repoSlug)?.label
@@ -217,7 +218,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   const [sideOpen, setSideOpen] = useState(true);
   // §5/§9: the floating panel starts open above 900 px, hidden below.
   const [desktopPanelOpen, setDesktopPanelOpen] = useState(() => typeof window === "undefined" || window.innerWidth >= 900);
-  const [desktopViews, dispatchDesktopView] = useReducer(desktopPanelReducer, DESKTOP_PANEL_OVERVIEW);
+  const [desktopTrail, dispatchDesktopView] = useReducer(desktopPanelReducer, DESKTOP_PANEL_OVERVIEW);
   const [desktopSearchOpen, setDesktopSearchOpen] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const desktopIndexFocusRef = useRef<HTMLElement | null>(null);
@@ -378,6 +379,14 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     && (row[1] === walkStop!.symbol!.name || walkStop!.symbol!.name.endsWith(`.${row[1]}`))
     && row[3] === walkStop!.symbol!.start) ?? -1;
   const renderHSym = selHSym ?? (walkSymbols && walkLocal >= 0 ? walkSymbols.symbol_indices[walkLocal] : null);
+  const selectedHierarchy = sel != null && selHSym != null && doc ? districtSymbolsMap.get(D_(doc, sel)) : undefined;
+  const selectedHierRow = selHSym == null ? undefined : selectedHierarchy?.symbols[selectedHierarchy.symbol_indices.indexOf(selHSym)];
+  const selectedSymbolLabel = selHSym == null ? flatSymbol?.[0] : selectedHierRow && rowName(selectedHierRow);
+  // A symbol name can arrive after its selection. Update the crumb without replacing the trail.
+  const desktopViews = useMemo(() => selectedSymbolLabel ? desktopTrail.map(view =>
+    view.type === "symbol" && view.file === sel && view.hierarchicalSymbol === (selHSym ?? undefined) &&
+      (selHSym != null || view.symbol === (selSym ?? undefined)) ? { ...view, label: selectedSymbolLabel } : view,
+  ) : desktopTrail, [desktopTrail, sel, selHSym, selSym, selectedSymbolLabel]);
   const desktopReaderEntry = useRef(false);
   function sourceRange(file: number, symbol?: number | null, hierarchical?: number | null) {
     const h = doc && hierarchical != null ? districtSymbolsMap.get(D_(doc, file)) : undefined;
@@ -821,24 +830,21 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   // Landscape also opens its collapsed side sheet (§9). Desktop selections
   // restart the panel trail below.
   const selKey = `${sel}|${selSym}|${selHSym}|${selD}|${search.dir ?? ""}`;
-  const prevSelKeyRef = useRef<string | null>(null);
+  const previousSelection = useRef<{ key: string; map: string } | null>(null);
   useEffect(() => {
     if (!doc) return;
-    if (narrow && prevSelKeyRef.current == null) {
-      prevSelKeyRef.current = selKey;
-      return;
-    }
-    const changed = prevSelKeyRef.current !== selKey;
-    prevSelKeyRef.current = selKey;
+    const previous = previousSelection.current;
+    const changed = previous?.key !== selKey;
+    previousSelection.current = { key: selKey, map: mapContext };
     if (!narrow) {
+      // Pieces and the whole map share a selection. Keep the view pushed above it.
+      if (!changed && previous?.map === mapContext) return;
       if (sel != null && selHSym != null) {
         const d = D_(doc, sel);
-        const raw = districtSymbolsMap.get(d);
-        const local = raw?.symbol_indices.indexOf(selHSym) ?? -1;
-        dispatchDesktopView({ type: "map-symbol", district: d, file: sel, label: raw && local >= 0 ? rowName(raw.symbols[local]) : "Symbol", hierarchicalSymbol: selHSym });
+        dispatchDesktopView({ type: "map-symbol", district: d, file: sel, label: selectedSymbolLabel ?? "Symbol", hierarchicalSymbol: selHSym });
       } else if (sel != null && selSym != null) {
         const d = D_(doc, sel);
-        dispatchDesktopView({ type: "map-symbol", district: d, file: sel, label: doc.S?.[String(sel)]?.[selSym]?.[0] ?? "Symbol", symbol: selSym });
+        dispatchDesktopView({ type: "map-symbol", district: d, file: sel, label: selectedSymbolLabel ?? "Symbol", symbol: selSym });
       } else if (sel != null) {
         dispatchDesktopView({ type: "map-file", district: D_(doc, sel), file: sel });
       } else if (selD != null) {
@@ -846,15 +852,11 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       } else {
         dispatchDesktopView({ type: "overview" });
       }
-      if (changed) {
-        setQuality(false);
-        setPathPick(null);
-        setPathEnds(null);
-        setRoute(null);
-      }
+      setQuality(false);
+      clearPath();
       return;
     }
-    if (!changed) return;
+    if (!previous || !changed) return;
     setQuality(false);
     setStructure(null);
     if (restoreComparisonRef.current) {
@@ -865,7 +867,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     }
     if (sel != null || selD != null) setSideOpen(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selKey, doc]);
+  }, [selKey, mapContext, doc]);
   // Map quality is a Full-sheet view on a phone; the sheet leaving
   // Half/Full ends it. The desktop view stack owns its own card history.
   useEffect(() => {
@@ -1426,6 +1428,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
         walkthrough={walkthrough}
         lenses={lensPanel}
         doc={doc}
+        mapContext={mapContext}
         summaries={summaries}
         repoLabel={repoLabel}
         registeredRepository={repositoryLabel != null}
