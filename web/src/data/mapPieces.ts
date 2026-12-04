@@ -21,7 +21,9 @@ function assemble(overview: MapOverview, districts: readonly MapDistrictDetail[]
     neighbourhoods: {},
     E: [], S: {}, U: {},
   };
+  const tests = new Set<number>();
   function add(id: number, row: MapFileDetail) {
+    if (row.is_test) tests.add(id);
     doc.F[id] = row.path;
     doc.N[id] = row.node;
     if (row.code_lines != null) doc.C![id] = row.code_lines;
@@ -39,6 +41,7 @@ function assemble(overview: MapOverview, districts: readonly MapDistrictDetail[]
     Object.assign(doc.neighbourhoods!, district.neighbourhoods);
   }
   doc.E = [...edges.values()];
+  if (tests.size) doc.test_files = [...tests];
   return doc;
 }
 

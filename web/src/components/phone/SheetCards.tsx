@@ -602,6 +602,7 @@ export function FileSheetCard({
               <>
                 <SheetTitle mono>{doc.F[i].split("/").pop()}</SheetTitle>
                 <p className="mt-1 truncate font-mono text-meta text-[var(--dim)]">{doc.F[i]}</p>
+                {doc.test_files?.includes(i) && <span className="text-meta text-[var(--dim)]" data-file-test>Test file</span>}
               </>
             )}
           </div>

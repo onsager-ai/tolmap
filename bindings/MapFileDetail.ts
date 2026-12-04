@@ -2,4 +2,4 @@
 import type { NodeRow } from "./NodeRow";
 import type { SymbolRow } from "./SymbolRow";
 
-export type MapFileDetail = { path: string, node: NodeRow, code_lines: number | null, parcel: Array<[number, number]> | null, centroid: [number, number] | null, neighbourhood: string | null, symbols: Array<SymbolRow>, };
+export type MapFileDetail = { path: string, node: NodeRow, code_lines: number | null, is_test: boolean, parcel: Array<[number, number]> | null, centroid: [number, number] | null, neighbourhood: string | null, symbols: Array<SymbolRow>, };

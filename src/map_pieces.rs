@@ -50,6 +50,7 @@ pub struct MapFileDetail {
     pub path: String,
     pub node: NodeRow,
     pub code_lines: Option<usize>,
+    pub is_test: bool,
     pub parcel: Option<Vec<[f64; 2]>>,
     pub centroid: Option<[f64; 2]>,
     pub neighbourhood: Option<String>,
@@ -102,6 +103,10 @@ impl MapFileDetail {
             path: doc.files[id].clone(),
             node: doc.nodes[id].clone(),
             code_lines: doc.code_lines.as_ref().map(|rows| rows[id]),
+            is_test: doc
+                .test_files
+                .as_ref()
+                .is_some_and(|files| files.contains(&id)),
             parcel: geometry
                 .then(|| doc.parcels.as_ref()?.get(&key).cloned())
                 .flatten(),
@@ -154,6 +159,7 @@ pub(crate) fn overview(doc: &MapDocument, map_sha256: String) -> MapOverview {
     let document = MapDocument {
         repo: doc.repo.clone(),
         excluded_tests: doc.excluded_tests,
+        test_files: None,
         q: doc.q,
         names: doc.names.clone(),
         districts: doc.districts.clone(),
@@ -374,4 +380,102 @@ pub(crate) fn write_pieces(snapshot: &Path) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod benchmark_fixture {
+    use super::*;
+    use crate::{
+        personal::Library,
+        service::store::{PersonalSnapshot, Repository},
+    };
+
+    #[derive(Deserialize)]
+    struct Input {
+        name: String,
+        commit: String,
+        files: usize,
+        tests: usize,
+    }
+
+    // The benchmark prepares exactly the approved public pins in a disposable
+    // runner. Use the real snapshot store and writer without exposing a CLI
+    // path for importing prebuilt third-party maps into personal libraries.
+    #[test]
+    #[ignore = "runner-only private fixture"]
+    fn install() -> Result<()> {
+        let root = std::env::var("TOLMAP_QUERY_BENCHMARK_ROOT")?;
+        let root = Path::new(&root);
+        let input: Vec<Input> = read(File::open(root.join("inputs.json"))?)?;
+        let library = Library::open(Some(&root.join("data")))?;
+        let mut cases = Vec::new();
+        for case in input {
+            let input = root.join("maps").join(&case.name);
+            let repository = uuid::Uuid::new_v4().to_string();
+            let snapshot = uuid::Uuid::new_v4().to_string();
+            let destination = root
+                .join("data/repositories")
+                .join(&repository)
+                .join("snapshots")
+                .join(&snapshot);
+            let map_path = destination.join("map.json");
+            let (doc, _) = read_map(File::open(input.join("map.json"))?)?;
+            let tests = doc.test_files.context("map lacks test labels")?;
+            anyhow::ensure!(
+                doc.files.len() == case.files && tests.len() == case.tests,
+                "curated pin counts changed"
+            );
+            let test = tests
+                .into_iter()
+                .find(|i| {
+                    !doc.landmarks
+                        .iter()
+                        .any(|LandmarkRow((landmark, ..))| landmark == i)
+                        && doc.code_lines.as_ref().is_some_and(|rows| rows[*i] > 0)
+                        && doc.districts[&doc.nodes[*i].district().to_string()].class
+                            == DistrictClass::Mainland
+                })
+                .context("no actionable test path in a mainland district")?;
+            let mut districts: BTreeMap<_, Vec<&str>> = BTreeMap::new();
+            for LandmarkRow((i, ..)) in &doc.landmarks {
+                districts
+                    .entry(doc.nodes[*i].district())
+                    .or_default()
+                    .push(&doc.files[*i]);
+            }
+            let names: BTreeMap<_, _> = districts
+                .keys()
+                .map(|id| (*id, &doc.names[&id.to_string()]))
+                .collect();
+            crate::personal::private(destination.parent().context("snapshot parent missing")?)?;
+            fs::rename(input, &destination)?;
+            write_pieces(&destination)?;
+            library.store.register(&Repository {
+                id: repository.clone(),
+                name: case.name.clone(),
+                kind: "local".into(),
+                location: root.join("offline-checkout").display().to_string(),
+                observed_head: None,
+                observed_at: None,
+            })?;
+            library.store.personal_begin(&repository, &snapshot)?;
+            library.store.personal_finish(
+                &snapshot,
+                Ok(&PersonalSnapshot {
+                    id: snapshot.clone(),
+                    repository,
+                    commit: case.commit,
+                    map_path,
+                    source_path: root.join("offline-source.git"),
+                    indexed_at: String::new(),
+                }),
+            )?;
+            cases.push(serde_json::json!({
+                "name": case.name, "snapshot": snapshot, "path": doc.files[test], "file": test,
+                "district": doc.nodes[test].district(), "districts": names, "landmarks": districts,
+                "mappedFiles": case.files, "mappedTests": case.tests,
+            }));
+        }
+        write(&root.join("cases.json"), &cases)
+    }
 }
