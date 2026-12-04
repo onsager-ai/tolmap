@@ -10,8 +10,12 @@
 name: Frozen map query regression controls
 
 on:
-  push:
-    branches: [t3/map-query-regressions-control]
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        type: string
+        description: Commit to check out (omit for the frozen source plus tests)
+
 
 concurrency:
   group: viewer-check-${{ github.event.pull_request.number || github.ref }}
@@ -26,6 +30,9 @@ jobs:
       LEIDEN_PREFIX: ${{ github.workspace }}/.native/leiden
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+      - run: git rev-parse HEAD
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/cache@v4
         with:
@@ -51,11 +58,11 @@ jobs:
         with:
           name: lens-fixtures
           path: web/lens-fixtures/
-      - name: Exact-path search red control
-        continue-on-error: true
+      - name: Exact-path search regression
+        continue-on-error: ${{ inputs.source_ref == '' }}
         run: cargo test --locked --release --lib map_pieces::exact_search_path_preserves_ranked_matches -- --exact
-      - name: Same-commit comparison red control
-        continue-on-error: true
+      - name: Same-commit comparison regression
+        continue-on-error: ${{ inputs.source_ref == '' }}
         run: cargo test --locked --release --test personal_web compare_routes_use_retained_base_snapshot -- --exact
   view:
     needs: lens-fixtures
@@ -71,6 +78,9 @@ jobs:
         working-directory: web
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+      - run: git rev-parse HEAD
       - uses: actions/setup-node@v4
         with:
           node-version: "24.21.0"
@@ -125,8 +135,8 @@ jobs:
         with:
           name: lens-fixtures
           path: web/lens-fixtures
-      - name: Delayed full-map lens red control
+      - name: Delayed full-map lens regression
         run: node scripts/check-lens-walkthrough.mjs http://127.0.0.1:5176 --profile ${{ matrix.profile }}
-      - name: Personal snapshot normalization red control
+      - name: Personal snapshot normalization regression
         if: success() || failure()
         run: node scripts/check-comparison-browser.mjs http://127.0.0.1:5176 --profile ${{ matrix.profile }}
