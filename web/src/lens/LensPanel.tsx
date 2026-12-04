@@ -25,7 +25,7 @@ export function useLenses(owner: string, repo: string, commit: string | undefine
     queryFn: ({ signal }) => resource<LensResponse>(isDebtLens(name) ? `${map}/debt${suffix}` : `${root}/${encodeURIComponent(name!)}${suffix}`, signal) });
   // A response from another snapshot must never paint over this map.
   const mismatch = resolved.data && (resolved.data.name !== name || (commit && resolved.data.commit !== commit));
-  return { list, resolved, data: mismatch ? undefined : resolved.data, error: ready && !commit ? new Error("Lenses require a map with a pinned service snapshot.") : mismatch ? new Error("Lens snapshot does not match this map.") : list.error ?? resolved.error };
+  return { list, resolved, data: ready && !mismatch ? resolved.data : undefined, error: ready && !commit ? new Error("Lenses require a map with a pinned service snapshot.") : mismatch ? new Error("Lens snapshot does not match this map.") : list.error ?? resolved.error };
 }
 
 export function LensPanel({ lenses, name, select, pick, mode = "full", details, compare, walk, focus, show }: {

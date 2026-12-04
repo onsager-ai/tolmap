@@ -1,3 +1,4 @@
+import type { DistrictSummary } from "@bindings/DistrictSummary";
 import { useEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import type { CatalogueEntry, MapDocument } from "@/types";
@@ -124,6 +125,7 @@ function InfoIcon() {
 export interface DesktopChromeProps {
   catalogue: CatalogueEntry[] | undefined;
   doc: MapDocument;
+  mapPath?: string;
   repoSlug: string;
   repoLabel: string;
   layer: Layer;
@@ -455,6 +457,7 @@ export function DesktopChrome(p: DesktopChromeProps) {
         <div ref={searchPopoverRef} data-desktop-search-shell className="absolute inset-0 z-[70]">
           <SearchBox
             doc={p.doc}
+            mapPath={p.mapPath}
             onPick={p.onSearchPick}
             onCommand={runCommand}
             commands={commands}
@@ -553,6 +556,8 @@ export interface DesktopPanelProps {
   walkthrough?: ReactNode;
   lenses?: ReactNode;
   doc: MapDocument;
+  mapContext: string;
+  summaries?: Record<number, DistrictSummary>;
   repoLabel: string;
   registeredRepository: boolean;
   packageLayout: PackageLayout;
@@ -591,8 +596,8 @@ export function DesktopPanel(p: DesktopPanelProps) {
     const ids = districtIndexDistrictIds(p.doc).sort((a, b) =>
       p.doc.districts[String(b)].size - p.doc.districts[String(a)].size || a - b,
     );
-    return ids.map((id) => buildDistrictIndexRow(p.doc, p.packageLayout, id));
-  }, [p.doc, p.packageLayout]);
+    return ids.map((id) => buildDistrictIndexRow(p.doc, p.packageLayout, id, p.summaries?.[id]));
+  }, [p.doc, p.packageLayout, p.summaries]);
   const filesByDistrict = useMemo(() => {
     const files = new Map<number, number[]>();
     p.doc.N.forEach((row, index) => {
@@ -603,8 +608,8 @@ export function DesktopPanel(p: DesktopPanelProps) {
     return files;
   }, [p.doc]);
   const [maxCh, maxCx] = useMemo(() => [
-    Math.max(1, ...p.doc.N.map((row) => row[5])),
-    Math.max(1, ...p.doc.N.map((row) => row[4])),
+    p.doc.N.reduce((max, row) => Math.max(max, row[5]), 1),
+    p.doc.N.reduce((max, row) => Math.max(max, row[4]), 1),
   ], [p.doc]);
 
   useEffect(() => {
@@ -617,7 +622,7 @@ export function DesktopPanel(p: DesktopPanelProps) {
   useEffect(() => {
     setDistrictFoldersExpanded(false);
     setDistrictFilesExpanded(false);
-  }, [p.doc]);
+  }, [p.mapContext]);
 
   useEffect(() => {
     onHighlightDistrictsRef.current(null);
@@ -724,7 +729,7 @@ export function DesktopPanel(p: DesktopPanelProps) {
         <div key={`${top.type}-${JSON.stringify(top)}`} data-panel-content data-selection-panel={top.type === "overview" ? undefined : ""} className="min-h-0 overflow-y-auto px-4 pb-4 pt-1 [overscroll-behavior:contain] panel-enter" style={{ scrollbarWidth: "thin" }}>
           {(top.type === "overview" || top.type === "file" || top.type === "symbol") && p.walkthrough}
           {top.type === "overview" && p.lenses}
-          {top.type === "overview" ? (
+          {top.type === "overview" && p.cardProps.detailStatus ? <SelectionCard {...p.cardProps} desktopPanel /> : top.type === "overview" ? (
             <>
               {p.layer === "d" ? (
                 <div data-desktop-overview data-overview-layer="d">

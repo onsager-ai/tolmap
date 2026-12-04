@@ -131,6 +131,83 @@ async fn malformed_personal_map_query_returns_json_api_error() {
 }
 
 #[tokio::test]
+async fn legacy_queries_are_pinned_and_cannot_open_symlinked_artifacts() {
+    use std::os::unix::fs::symlink;
+
+    let (dir, app, state) = setup();
+    let cli = &state.library.store;
+    repo(cli, &dir.path().join("missing-checkout"));
+    publish(cli, dir.path(), "original");
+    publish(cli, dir.path(), "refreshed");
+    let prefix = "/api/maps/snapshot/original/query";
+    let (status, response) = request(&app, "GET", &format!("{prefix}?kind=overview"), "").await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let overview: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(overview["kind"], "overview");
+    assert!(overview["data"].get("document").is_none());
+    assert!(overview["data"]["summaries"]
+        .as_object()
+        .is_some_and(|rows| !rows.is_empty()));
+    assert!(overview["data"]["flows"].is_array());
+    assert!(overview["data"]["file_count"].as_u64().unwrap() > 0);
+    let (status, response) = request(
+        &app,
+        "GET",
+        &format!("{prefix}?kind=search&q=httpx%2F_client.py"),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let search: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(search["data"][0]["path"], "httpx/_client.py");
+    let district = search["data"][0]["district"].as_u64().unwrap();
+    let snapshot = dir.path().join("repositories/repo-id/snapshots/original");
+    std::fs::remove_file(snapshot.join("symbols/0.json")).unwrap();
+    let detail = format!("{prefix}?kind=district&district={district}");
+    let (status, response) = request(&app, "GET", &detail, "").await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let piece: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(
+        piece["data"]["files"][search["data"][0]["file"].as_u64().unwrap().to_string()]["path"],
+        "httpx/_client.py"
+    );
+    for (path, expected) in [
+        (
+            "/api/maps/personal/repo-id/query?kind=search&q=httpx",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/maps/public/repo/query?kind=overview",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/api/maps/snapshot/original/query?kind=district&district=..%2Fmap.json",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(request(&app, "GET", path, "").await.0, expected);
+    }
+    let map = snapshot.join("map.json");
+    let outside = dir.path().join("outside.json");
+    std::fs::rename(&map, &outside).unwrap();
+    symlink(&outside, &map).unwrap();
+    let (status, body) = request(&app, "GET", &format!("{prefix}?kind=overview"), "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!body.contains("outside"));
+    let (status, body) = request(&app, "GET", &format!("{prefix}?kind=search&q="), "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["data"],
+        serde_json::json!([])
+    );
+    let oversized = format!("{prefix}?kind=search&q={}", "x".repeat(4097));
+    assert_eq!(
+        request(&app, "GET", &oversized, "").await.0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
 async fn malformed_personal_index_bodies_return_json_api_errors() {
     let (_dir, app, _state) = setup();
 
@@ -882,6 +959,61 @@ fn real_local_repository_add_poll_done() {
         )
     );
     assert_eq!(rows[0]["snapshot_count"], 1);
+    let slug = done["slug"].as_str().unwrap();
+    let snapshot = rows[0]["latest_snapshot_id"].as_str().unwrap();
+    let repo = rows[0]["repository_id"].as_str().unwrap();
+    let base = format!("/api/maps/{slug}/query");
+    let sidecars = root.path().join(format!(
+        "data/repositories/{repo}/snapshots/{snapshot}/query-v2"
+    ));
+    assert!(sidecars.join("overview.json").is_file());
+    assert!(sidecars.join("search.json").is_file());
+    let (status, overview) = http(address, "GET", &format!("{base}?kind=overview"), "").unwrap();
+    assert_eq!(status, 200, "{overview}");
+    assert!(overview["data"].get("document").is_none());
+    let (status, search) = http(
+        address,
+        "GET",
+        &format!("{base}?kind=search&q=pkg%2Ff0.py"),
+        "",
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{search}");
+    let hit = &search["data"][0];
+    assert_eq!(hit["path"], "pkg/f0.py");
+    let district = hit["district"].as_u64().unwrap();
+    let (status, detail) = http(
+        address,
+        "GET",
+        &format!("{base}?kind=district&district={district}"),
+        "",
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{detail}");
+    assert!(sidecars.join(format!("{district}.json")).is_file());
+    assert_eq!(
+        detail["data"]["files"][hit["file"].as_u64().unwrap().to_string()]["path"],
+        "pkg/f0.py"
+    );
+    let district_file = sidecars.join(format!("{district}.json"));
+    let outside = root.path().join("outside.json");
+    std::fs::rename(&district_file, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &district_file).unwrap();
+    let (status, error) = http(
+        address,
+        "GET",
+        &format!("{base}?kind=district&district={district}"),
+        "",
+    )
+    .unwrap();
+    assert_eq!(status, 404);
+    assert_eq!(error["message"], "saved map piece unavailable");
+    // A completed load cannot leave a corrupted search index visible through the cache.
+    let persisted_index = sidecars.join("search.json");
+    std::fs::write(&persisted_index, b"invalid index").unwrap();
+    let (status, error) = http(address, "GET", &format!("{base}?kind=search&q=pkg"), "").unwrap();
+    assert_eq!(status, 404);
+    assert_eq!(error["message"], "saved map piece unavailable");
     // A complete snapshot offers no retry; only a failed attempt does.
     let (status, freshness) = http(
         address,
@@ -993,6 +1125,8 @@ fn compare_routes_use_retained_base_snapshot() {
         "from .f1 import value\ndef value():\n    return 100\n",
     )
     .unwrap();
+    std::fs::write(checkout.join("pkg/new_only.py"), "from .f0 import value\n").unwrap();
+    git(&["add", "pkg/new_only.py"]);
     git(&["commit", "-qam", "head"]);
     let head = git(&["rev-parse", "HEAD"]);
     tolmap(&["refresh", "repo"]);
@@ -1023,6 +1157,26 @@ fn compare_routes_use_retained_base_snapshot() {
     }
     let (_, rows) = http(address, "/api/maps").unwrap();
     let snapshot = rows[0]["latest_snapshot_id"].as_str().unwrap();
+    let repo = rows[0]["repository_id"].as_str().unwrap();
+    let (_, history) = http(address, &format!("/api/repositories/{repo}/history")).unwrap();
+    let prior = history["snapshots"][1]["id"].as_str().unwrap();
+    assert_eq!(history["snapshots"][1]["commit"], base);
+    for (id, expected) in [(prior, false), (snapshot, true)] {
+        let (status, hits) = http(
+            address,
+            &format!("/api/maps/snapshot/{id}/query?kind=search&q=pkg%2Fnew_only.py"),
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            hits["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["path"] == "pkg/new_only.py"),
+            expected,
+        );
+    }
     let owned = format!("/api/compare/snapshot/{snapshot}");
     let (status, comparison) = http(address, &format!("{owned}?base={base}&head={head}")).unwrap();
     assert_eq!(status, 200, "{comparison}");
@@ -1038,4 +1192,29 @@ fn compare_routes_use_retained_base_snapshot() {
     assert_eq!(error["error"], "comparison_unavailable");
     let (status, _) = http(address, &format!("{owned}?base=main&head={head}")).unwrap();
     assert_eq!(status, 400);
+
+    // A newer build of the base commit must not replace the explicitly
+    // selected base, even though both snapshots have the same Git identity.
+    let store = Store::open(&data.join("tolmap.sqlite3")).unwrap();
+    let original = store.personal_snapshot(prior).unwrap().unwrap();
+    let newer = store.personal_snapshot(snapshot).unwrap().unwrap();
+    let mut map_bytes = std::fs::read(&original.map_path).unwrap();
+    let digest = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&map_bytes));
+    map_bytes.push(b'\n');
+    let rebuilt = PersonalSnapshot {
+        id: "rebuilt-base".into(),
+        map_path: root.path().join("rebuilt.json"),
+        source_path: newer.source_path,
+        ..original
+    };
+    std::fs::write(&rebuilt.map_path, map_bytes).unwrap();
+    store.personal_begin(repo, &rebuilt.id).unwrap();
+    store.personal_finish(&rebuilt.id, Ok(&rebuilt)).unwrap();
+    let pinned = format!("/api/compare/snapshot/{prior}?base={base}&head={head}");
+    let (status, comparison) = http(address, &pinned).unwrap();
+    assert_eq!(status, 200, "{comparison}");
+    assert_eq!(
+        comparison["provenance"]["base_map_sha256"], digest,
+        "comparison must use the map of the selected snapshot"
+    );
 }

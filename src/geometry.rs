@@ -977,6 +977,7 @@ fn compact(
     MapDocument {
         repo: name,
         excluded_tests: None,
+        test_files: None,
         q: layout.modularity,
         names,
         districts,

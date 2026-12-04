@@ -1,3 +1,4 @@
+import type { MapPiece } from "@bindings/MapPiece";
 // The one module with the API base and every request the site makes to the
 // job/index service. See docs/ARCHITECTURE.md, "MVP: a site that maps any
 // public repository" and the API contract in the milestone brief.
@@ -226,4 +227,37 @@ export function getSnapshotFreshness(owner: string, repo: string, commit: string
   return request<import("@bindings/SnapshotFreshness").SnapshotFreshness>(
     `/maps/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/freshness?commit=${encodeURIComponent(commit)}`,
   );
+}
+
+type MapPieceData<K extends MapPiece["kind"]> = Extract<MapPiece, { kind: K }>["data"];
+
+export type MapPieceRequest =
+  | { kind: "overview"; commit?: string }
+  | { kind: "search"; q: string }
+  | { kind: "district"; district: number };
+
+export async function getMapPiece<K extends MapPieceRequest["kind"]>(
+  mapPath: string,
+  request: Extract<MapPieceRequest, { kind: K }>,
+  signal?: AbortSignal,
+): Promise<{
+  data: MapPieceData<K>;
+  snapshot: string | null;
+  indexedCommit?: string;
+  repositoryId?: string;
+}> {
+  const params = new URLSearchParams({ kind: request.kind });
+  if ("commit" in request && request.commit) params.set("commit", request.commit);
+  if ("q" in request) params.set("q", request.q);
+  if ("district" in request) params.set("district", String(request.district));
+  const response = await fetch(`${API_BASE}/maps/${mapPath}/query?${params}`, { signal });
+  if (!response.ok) throw new ApiRequestError(response.status, await parseErrorBody(response), "Saved map query failed");
+  const piece = await response.json() as MapPiece;
+  if (piece.kind !== request.kind) throw new Error("Unexpected saved map query response");
+  return {
+    data: piece.data as MapPieceData<K>,
+    snapshot: response.headers.get("x-tolmap-snapshot"),
+    indexedCommit: response.headers.get("x-tolmap-commit") ?? undefined,
+    repositoryId: response.headers.get("x-tolmap-repository-id") ?? undefined,
+  };
 }

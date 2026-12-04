@@ -9,6 +9,31 @@
     <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#151c21" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>tolmap</title>
+    <style>
+      .boot-progress {
+        position: fixed;
+        inset: 0;
+        display: grid;
+        margin: 0;
+        place-items: center;
+        background: #eef1ee;
+        color: #121a1e;
+        font: 1rem system-ui, sans-serif;
+      }
+      #root:not(:empty) + .boot-progress {
+        display: none;
+      }
+      :root[data-theme="dark"] .boot-progress {
+        background: #151c21;
+        color: #dce4e4;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme]) .boot-progress {
+          background: #151c21;
+          color: #dce4e4;
+        }
+      }
+    </style>
     <!-- docs/UX.md §8.1: Archivo for UI text, IBM Plex Mono for identifiers
          and data. Self-hosted from web/public/fonts (the copyright holders'
          own release files, unmodified; @font-face in src/index.css), so a
@@ -45,6 +70,7 @@
   </head>
   <body>
     <div id="root"></div>
+    <p class="boot-progress" data-map-progress="boot" role="status">Opening tolmap…</p>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

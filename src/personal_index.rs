@@ -432,6 +432,7 @@ fn run_configured(
         // Unclaimed worker output is not part of the checked artifact set.
         std::fs::remove_dir_all(staging.join("output"))?;
         copy_artifacts(&staging, &dir)?;
+        crate::map_pieces::write_pieces(&dir)?;
         crate::naming::save_cache(&dir.join("names.json"), &adopted.names)?;
         publish_snapshot(&s, id, prepared, &commit, sequence, cancel.as_ref())
     })();

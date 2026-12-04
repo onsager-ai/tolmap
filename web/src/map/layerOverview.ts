@@ -126,6 +126,7 @@ function compareDistrictNames(a: { name: string; district: number }, b: { name: 
 function metricFiles(doc: MapDocument, column: 4 | 5, districtIds: ReadonlySet<number>): MetricFileRow[] {
   const files: MetricFileRow[] = [];
   for (let file = 0; file < doc.F.length; file++) {
+    if (!doc.F[file]) continue;
     const district = D_(doc, file);
     if (!districtIds.has(district)) continue;
     const value = metricValue(doc, file, column);
@@ -145,6 +146,7 @@ export function buildLayerOverview(doc: MapDocument, grouping: PackageGrouping):
   const islandDistrictIds = new Set(indexClasses.islands.map(Number));
   const districtFiles = new Map<number, number[]>();
   for (let file = 0; file < doc.N.length; file++) {
+    if (!doc.N[file]) continue;
     const district = D_(doc, file);
     if (!indexDistrictIds.has(district)) continue;
     const members = districtFiles.get(district);
@@ -232,6 +234,7 @@ export function buildLayerOverview(doc: MapDocument, grouping: PackageGrouping):
   const packageGroups: PackageOverviewRow[] = grouping.groups.map((group) => {
     const members: number[] = [];
     for (let file = 0; file < doc.F.length; file++) {
+      if (!doc.F[file]) continue;
       const filePackage = grouping.filePackages[file];
       const matches = group.path == null ? !shownPackages.has(filePackage) : filePackage === group.path;
       if (matches) members.push(file);
@@ -256,6 +259,7 @@ export function buildLayerOverview(doc: MapDocument, grouping: PackageGrouping):
 
   const packagesByDistrict = new Map<number, Set<string | null>>();
   for (let file = 0; file < doc.F.length; file++) {
+    if (!doc.F[file]) continue;
     const district = D_(doc, file);
     if (!indexDistrictIds.has(district)) continue;
     const filePackage = grouping.filePackages[file];

@@ -230,6 +230,7 @@ export function DistrictBody({
   doc,
   d,
   paths,
+  detailStatus,
   onSelectFile,
   onSelectDistrict,
   onSelectDirectory,
@@ -241,6 +242,7 @@ export function DistrictBody({
   doc: MapDocument;
   d: number;
   paths: readonly DistrictPathRow[];
+  detailStatus?: string;
   onSelectFile: Props["onSelectFile"];
   onSelectDistrict: Props["onSelectDistrict"];
   onSelectDirectory: Props["onSelectDirectory"];
@@ -249,10 +251,9 @@ export function DistrictBody({
   onToggleFolders(): void;
   onToggleFiles(): void;
 }) {
-  const files = [...doc.N.keys()].filter((i) => D_(doc, i) === d);
   const landmarks = doc.L.filter(([i]) => D_(doc, i) === d);
-  const top = files
-    .slice()
+  const top = detailStatus ? [] : doc.N
+    .flatMap((row, i) => row[0] === d ? [i] : [])
     .sort((a, b) => FI(doc, b) + LOC(doc, b) / 60 - (FI(doc, a) + LOC(doc, a) / 60))
     .slice(0, 6);
   // which districts it actually borders, by edge weight — a fact about the
@@ -273,6 +274,24 @@ export function DistrictBody({
     // what check-view-stability's "no mostly line below 40%"/"wide fan-out
     // keeps the parent as mostly" checks read.
     <div className="mt-1.5 space-y-1 text-meta">
+      {landmarks.length > 0 && (
+        <div>
+          <p className="px-1 pt-1 text-[var(--dim)]">Landmarks</p>
+          <ul aria-label="Landmarks">
+            {landmarks.map(([i]) => (
+              <li key={i}>
+                <button
+                  type="button"
+                  onClick={() => onSelectFile(i)}
+                  className="w-full break-all rounded-[8px] px-1 py-1 text-left font-mono text-[var(--on)] hover:bg-[var(--chrome-hover)] touch:min-h-[44px]"
+                >
+                  {doc.F[i]}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {nb.length > 0 && (
         <p className="truncate text-[var(--dim)]">
           near{" "}
@@ -286,7 +305,7 @@ export function DistrictBody({
           ))}
         </p>
       )}
-      {paths.length > 0 && (
+      {(detailStatus || paths.length > 0) && (
         <div data-district-path-breakdown>
           <button
             type="button"
@@ -296,9 +315,9 @@ export function DistrictBody({
             className="flex w-full items-center gap-1.5 rounded-[8px] px-1 py-1 text-left text-[var(--on)] hover:bg-[var(--chrome-hover)] touch:min-h-[44px] touch:text-small"
           >
             <ChevronIcon className={`shrink-0 text-[var(--dim)] transition-transform ${foldersExpanded ? "rotate-90" : ""}`} />
-            folders ({paths.filter((path) => !path.other).length})
+            folders{!detailStatus && ` (${paths.filter((path) => !path.other).length})`}
           </button>
-          {foldersExpanded && paths.map((path, index) =>
+          {foldersExpanded && !detailStatus && paths.map((path, index) =>
             path.other ? (
               <div
                 key="other"
@@ -334,7 +353,7 @@ export function DistrictBody({
           className="flex w-full items-center gap-1.5 rounded-[8px] px-1 py-1 text-left text-[var(--on)] hover:bg-[var(--chrome-hover)] touch:min-h-[44px] touch:text-small"
         >
           <ChevronIcon className={`shrink-0 text-[var(--dim)] transition-transform ${filesExpanded ? "rotate-90" : ""}`} />
-          key files ({top.length})
+          key files{!detailStatus && ` (${top.length})`}
         </button>
         {filesExpanded && top.map((i) => (
           <button
@@ -349,24 +368,7 @@ export function DistrictBody({
           </button>
         ))}
       </div>
-      {landmarks.length > 0 && (
-        <div>
-          <p className="px-1 pt-1 text-[var(--dim)]">Landmarks</p>
-          <ul aria-label="Landmarks">
-            {landmarks.map(([i]) => (
-              <li key={i}>
-                <button
-                  type="button"
-                  onClick={() => onSelectFile(i)}
-                  className="w-full break-all rounded-[8px] px-1 py-1 text-left font-mono text-[var(--on)] hover:bg-[var(--chrome-hover)] touch:min-h-[44px]"
-                >
-                  {doc.F[i]}
-                </button>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
+      {detailStatus && (foldersExpanded || filesExpanded) && <p role="status">{detailStatus}</p>}
     </div>
   );
 }
