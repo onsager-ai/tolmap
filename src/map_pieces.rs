@@ -651,7 +651,11 @@ mod benchmark_fixture {
                 id: repository.clone(),
                 name: case.name.clone(),
                 kind: "local".into(),
-                location: root.join("offline-checkout").display().to_string(),
+                location: root
+                    .join("offline-checkouts")
+                    .join(&case.name)
+                    .display()
+                    .to_string(),
                 observed_head: None,
                 observed_at: None,
             })?;
