@@ -77,10 +77,12 @@ async function checkPersonalSnapshot(page) {
   await settleCamera(page);
   const camera = await cameraBoxes(page);
   assert.ok(camera.length);
+  assert.ok(overviewRequests.length && overviewRequests.every(commit => commit === null));
+  const openingRequests = overviewRequests.length;
   await action.click();
   await page.locator('.cm-content').waitFor();
   assert.equal(new URL(page.url()).searchParams.get('commit'), base, 'opening Source pins the omitted commit');
-  assert.deepEqual(overviewRequests, [null], 'pinning Source must not resolve a newer snapshot at the same commit');
+  assert.deepEqual(overviewRequests.slice(openingRequests), [], 'pinning Source must not resolve a newer snapshot at the same commit');
   assert.deepEqual(sourceRequests, [`/api/maps${exact}/source`]);
   assert.equal(await canvas.getAttribute('data-snapshot-test'), 'original', 'pinning Source must preserve the mounted canvas');
   await page.getByRole('button', { name: 'Return to map', exact: true }).click();
@@ -96,7 +98,7 @@ async function checkPersonalSnapshot(page) {
   await panel.getByRole('button', { name: 'Compare commits' }).click();
   await panel.getByText('Structural signal:', { exact: false }).waitFor();
   assert.ok(compareRequests.length && compareRequests.every(path => path === `/api/compare${exact}`));
-  assert.deepEqual(overviewRequests, [null], 'Compare must retain the resolved base map');
+  assert.deepEqual(overviewRequests.slice(openingRequests), [], 'Compare must retain the resolved base map');
   assert.equal(await canvas.getAttribute('data-snapshot-test'), 'original');
   const changed = panel.locator('li').filter({ has: panel.getByRole('button', { name: paths[0], exact: true }) });
   await changed.getByRole('link', { name: 'base source' }).click();

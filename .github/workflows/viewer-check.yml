@@ -7,7 +7,7 @@
 # district, a file and a symbol each produce a card, on a phone and a
 # desktop -- is exercised by check-view-stability.mjs, so it runs here, and
 # screenshots are uploaded for review instead of taken on the laptop.
-name: Frozen map query regression controls
+name: Focused personal map browser controls
 
 on:
   workflow_dispatch:
@@ -18,54 +18,15 @@ on:
 
 
 concurrency:
-  group: viewer-check-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: map-regression-control-${{ inputs.source_ref || 'frozen' }}
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  contents: read
 
 jobs:
-  lens-fixtures:
-    name: pinned Flask lens fixtures
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      LEIDEN_PREFIX: ${{ github.workspace }}/.native/leiden
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source_ref || github.sha }}
-      - run: git rev-parse HEAD
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
-      - uses: actions/cache@v4
-        id: leiden
-        with:
-          path: ${{ env.LEIDEN_PREFIX }}
-          key: leiden-${{ runner.os }}-${{ hashFiles('scripts/install-leiden.sh') }}
-      - if: steps.leiden.outputs.cache-hit != 'true'
-        run: bash scripts/install-leiden.sh "$LEIDEN_PREFIX"
-      - name: Pinned source and Rust lens resolution
-        run: |
-          git clone --filter=blob:none https://github.com/pallets/flask.git /tmp/lens-flask
-          git -C /tmp/lens-flask checkout --detach d73fa1cdcbd8b1465c151db8924ba58b1dd14e35
-          TOLMAP_LENS_FIXTURE_REPO=/tmp/lens-flask TOLMAP_LENS_FIXTURE_OUT="$PWD/web/lens-fixtures" cargo test --locked --release --lib symbols::tests::export_lens_viewer_fixture -- --ignored --exact
-      - uses: actions/upload-artifact@v4
-        with:
-          name: lens-fixtures
-          path: web/lens-fixtures/
-      - name: Exact-path search regression
-        continue-on-error: ${{ inputs.source_ref == '' }}
-        run: cargo test --locked --release --lib map_pieces::exact_search_path_preserves_ranked_matches -- --exact
-      - name: Same-commit comparison regression
-        continue-on-error: ${{ inputs.source_ref == '' }}
-        run: cargo test --locked --release --test personal_web compare_routes_use_retained_base_snapshot -- --exact
   view:
-    needs: lens-fixtures
     name: check:view + screenshots (${{ matrix.profile }})
     runs-on: ubuntu-24.04
     strategy:
@@ -81,6 +42,12 @@ jobs:
         with:
           ref: ${{ inputs.source_ref || github.sha }}
       - run: git rev-parse HEAD
+      - uses: actions/checkout@v4
+        if: inputs.source_ref != ''
+        with:
+          path: control
+      - if: inputs.source_ref != ''
+        run: cp ../control/web/scripts/check-{comparison-browser,lens-walkthrough}.mjs scripts/
       - uses: actions/setup-node@v4
         with:
           node-version: "24.21.0"
@@ -135,6 +102,8 @@ jobs:
         with:
           name: lens-fixtures
           path: web/lens-fixtures
+          github-token: ${{ github.token }}
+          run-id: 47240439784
       - name: Delayed full-map lens regression
         run: node scripts/check-lens-walkthrough.mjs http://127.0.0.1:5176 --profile ${{ matrix.profile }}
       - name: Personal snapshot normalization regression

@@ -181,7 +181,10 @@ try {
             has_parcels: !!map.P, map_sha256: 'lens-fixture', files: {}, landmarks: [], flows: [], summaries: {} };
           return route.fulfill({ json: { kind: 'overview', data: overview }, headers });
         }
-        if (url.pathname.includes('/lenses') && !wholeDelivered) earlyRequests.push(url.pathname);
+        if (url.pathname.includes('/lenses') && !wholeDelivered) {
+          earlyRequests.push(url.pathname);
+          await whole.promise;
+        }
         if (url.searchParams.get('kind') === 'search') return route.fulfill({ json: { kind: 'search', data: [] }, headers });
         return route.fallback();
       });
