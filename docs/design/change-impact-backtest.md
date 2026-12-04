@@ -1,5 +1,9 @@
 # Back-testing change impact before push
 
+Do not build a Tolmap stale-reference checker or affected-test selector.
+Direct Tolmap imports added no known failing test file beyond the files
+already changed in the diff. Keep the existing grep and typecheck guidance.
+
 Six historical heads across three PRs provide eight primary failure sites. The
 experiment asks whether a read-only diff scan points to the repair site and
 whether an actual Tolmap reference graph adds a useful line. CI logs, the
@@ -214,3 +218,269 @@ report digest, remove the `seconds` key, serialize the result using Python
 UTF-8 bytes. The graph digest can vary with the release, extraction scope,
 retained Git history or worktree basename. Match the setup above to reproduce
 the checksums. Keep raw reports and graphs in scratch.
+
+## Follow-up on test selection
+
+The follow-up starts from seven requested pull requests. Five are public.
+The private evidence has separate access controls. One private case stopped
+at independent review while its PR heads had green CI. It contributes review
+evidence and a passing CI comparison. It contributes zero known CI failures
+to test recall.
+
+For each historical head, the PR comparison uses the PR's original branch
+point and the submitted head. The immediate parent comparison shows what
+would have been visible in the last push alone. CI can test a synthetic merge
+or a separately pinned baseline. The oracle records the tested tree and that
+run's base independently. A failed compile step has no failing test file.
+Browser profiles, repeated jobs and multiple assertions in a file count once
+per exact head and test-bearing file. The all-files denominator includes
+browser entry points and inline Rust tests. The conventional-path denominator
+includes only files the shared path predicate admits.
+
+The selectors run on identical tracked paths from the submitted diff before the
+CI labels are joined. They all start with changed test paths that survive at
+head. The shared candidate predicate recognizes code files under `tests`,
+`test`, `__tests__`, `specs`, `spec` or `e2e` directories, and conventional
+`test_`, `spec_`, `.test.`, `.spec.` and related filename forms in the
+[scanner](../../eval/impact_backtest.py). Fixtures and helpers that look like
+test paths can still enter the pool.
+
+- Naming adds candidates whose test marker can be removed to give the exact
+  stem of a changed non-test file. Two directories can contain the same stem.
+- Import grep adds candidates with an import, include or require line
+  containing a changed non-test stem as a token. The rule sees lexical
+  matches, including collisions, and does not recurse through helpers.
+- The experimental Tolmap rule adds test paths returned by direct
+  `tolmap deps --direction in` from a map built at the exact head. It makes
+  no transitive walk. The scanner checks membership against the map's file
+  list because the pinned release can return zero rows for unmapped paths.
+  It probes every changed path. Deleted and unmapped inputs add no
+  dependent files. Each lookup has room for the entire tracked tree, and
+  the scanner rejects a truncated response.
+
+Tolmap 0.2.3 ships `check` and `deps`. Its top-level help, `check --help`,
+and the [CLI usage skill](../../skills/tolmap-use/SKILL.md) expose no
+affected-tests command. The shipped selector is N/A. The experiment uses
+the CLI's actual direct imports, with a test-path filter applied to its
+output. The `check --report-only` JSON provides changed paths, district
+impact, coverage and out-of-graph paths. An exit of 0 indicates an advisory
+report was produced. Those fields supply structural context. They carry no
+prediction about whether a test passes.
+
+The stale-reference comparison also searches the current test paths for
+old-side diff terms, reusing the original lexical extractor. Broad matches
+at a failed test's name, retained field or shared token count as location
+evidence only. A concrete stale assertion requires an old expectation
+that conflicts with the candidate contract.
+
+### Public failures and controls
+
+The matrix gives full submitted heads, first parents, branch points, CI
+checkouts and tree identities. Rank a structural signal as partly useful
+when it shows the changed production area or an import boundary. A verdict
+of yes for pre-push replay requires running the relevant test and observing
+the same failure. CI-only evidence of a failure is labeled separately.
+
+| Case and head | First CI failure and source evidence | What the diff could tell a reviewer before push |
+| --- | --- | --- |
+| Ostrom #931 `315a4bcd` | The PWA gate rejects the candidate after its audit finds 14 dark Home findings per viewport and 2 light / 20 dark Analytics findings per viewport. Base Analytics has zero. The workflow invokes the browser audit at `scripts/pwa-gate/run.sh:81`. [PWA job](https://github.com/onsager-ai/ostrom/actions/runs/47237941524/job/144721740931) | **No** for selecting the failing browser gate or predicting contrast. The visual-file route in the workflow supplies a direct signal at `run.sh:30`. A selected unit test is a different oracle. |
+| Ostrom #931 `8f980247` | Repeating the PWA gate leaves 14 dark Home findings per viewport. Analytics findings are zero. The audit samples SVG fill where a line needs its stroke at `scripts/pwa-gate-audit.mjs:130`. The following patch fixes both the audit and SVG line attributes. It has green regular CI. [PWA job](https://github.com/onsager-ai/ostrom/actions/runs/47241293410/job/144733133063) · [follow-up patch](https://github.com/onsager-ai/ostrom/commit/f58c3f761faf5ac346ee3ae8e69219ef62cb436c) | **No** for the browser gate. Selecting a dashboard unit test supplies no evidence about computed SVG colors. The audit's conditional and the line element need semantic review or browser execution. The next head's regular CI does not establish a rerun of the same PWA job. |
+| Ostrom #934 `3a46d519` | Preflight reports 74 failures in `src/platform/dashboard.test.ts`. The first at `:1186` calls the preview helper at `:1103`. Its fake `DateTimeFormat` is a class while the browser code calls the native API as a function. [Preflight job](https://github.com/onsager-ai/ostrom/actions/runs/47248613670/job/144758206119) | **Yes** for file selection through the changed test. The changed fake and invocation offer a concrete review site. No removed text or renamed field is needed to cause the failure. |
+| Ostrom #934 `0c67e567` | Linux Node 24.22.2 returns `UTC+0` where `src/platform/api.test.ts:128` and `src/platform/store.test.ts:2320` expect `UTC`. The subsequent patch handles the zero-offset ICU label. [CI job](https://github.com/onsager-ai/ostrom/actions/runs/47251839066/job/144769525623) · [repair](https://github.com/onsager-ai/ostrom/commit/dcfcc4fa4f133a65304d0f391531619fa041a1cc) | **Yes** for selection from the cumulative PR diff. The old expectation remains the intended contract. Grep cannot establish the environment's returned label. The matrix also records the last-push comparison. |
+| AWB #315 `3d0b430a` and `7b145501` | The installed-layout observation test at `tests/policy-hook.test.mjs:1727` parses empty stdout at `:1748`. Linux, macOS and Windows report the same retained-suite failure. The green patch removes the fixture's `agent_id` input and asserts nonempty output before parsing. [First Linux job](https://github.com/onsager-ai/agent-workbench/actions/runs/47247190881/job/144753347167) · [second Linux job](https://github.com/onsager-ai/agent-workbench/actions/runs/47248900410/job/144759197326) · [green patch](https://github.com/onsager-ai/agent-workbench/commit/5033523a31b25c5da34737e6d3587a55ae0eb9a6) | **Yes** for file selection on both cumulative diffs, because the test itself changed. The explicit map covers neither the hook nor its test. The empty result depends on the fixture path through the hook. A literal hit on the test description is incidental. |
+| Kirzner #286 `35c41247`, `39feece8`, `7341722d` | Clippy stops on E0277 at `src/campaigns_track/publish_bluesky.rs:106` on the first two heads. The next head stops on E0716 at `src/main.rs:1690`. [First job](https://github.com/onsager-ai/kirzner/actions/runs/47245165163/job/144746479634) · [second job](https://github.com/onsager-ai/kirzner/actions/runs/47245380923/job/144747221475) · [third job](https://github.com/onsager-ai/kirzner/actions/runs/47245565642/job/144747833673) | **Partly** for structural orientation in changed, mapped Rust. The conversion and borrow diagnostics require type analysis. N/A for test selection because no test assertion ran. |
+| Kirzner #286 `ee6060fd` | The inline test unwrap at `src/campaigns_track/publish_bluesky.rs:523` receives an invalid reply reference. The repair changes the test CIDs. CI ran on a newer base than the PR branch point. [Cargo job](https://github.com/onsager-ai/kirzner/actions/runs/47246574583/job/144751240416) · [repair](https://github.com/onsager-ai/kirzner/commit/4d1ca24c4ce064be11463ade6284b874ce07ef58) | **Partly** for identifying changed Rust. The inline test shares the production path, which the test-path predicate excludes. A reference to the fixture text gives no evidence of CID validity. |
+| Tolmap #457 `0e7a9590` | Three workflows hit the same web compile failure. The first diagnostic is TS2345 at `web/src/components/SearchBox.tsx:79`. Additional diagnostics at `web/src/data/mapPieces.ts:77` onward use an unnarrowed result union. [Storybook job](https://github.com/onsager-ai/tolmap/actions/runs/47232802609/job/144704001308) · [Curated job](https://github.com/onsager-ai/tolmap/actions/runs/47232802662/job/144704001758) · [image job](https://github.com/onsager-ai/tolmap/actions/runs/47232802428/job/144704000685) | **Partly** for changed web paths and direct imports. No assertion ran. Typecheck supplies the union diagnostic. The missing Storybook artifact follows the failed build. |
+| Tolmap #457 `3cc03c38` | The benchmark's ignored fixture test `map_pieces::benchmark_fixture::install` rejects a repeated SQLite location. The registration at `src/map_pieces.rs:457` uses the same path for each fixture. The control checks out a separate baseline. [Benchmark job](https://github.com/onsager-ai/tolmap/actions/runs/47233855425/job/144707669473) · [passing benchmark](https://github.com/onsager-ai/tolmap/actions/runs/47237264651) | **Partly** for changed Rust. All path selectors omit the inline benchmark test. The benchmark is invoked by a dedicated workflow with multiple fixtures and an explicit test filter. |
+| Tolmap #457 `3f1466cc` | Rust fails with E0308 at `src/service/personal_web.rs:333`. The field wants `String` and `id.clone()` returns `&str`. The trimmed mapper and benchmark builds show the same compilation failure. [Mapper job](https://github.com/onsager-ai/tolmap/actions/runs/47236733369/job/144717705455) · [benchmark job](https://github.com/onsager-ai/tolmap/actions/runs/47236728909/job/144717693561) · [image job](https://github.com/onsager-ai/tolmap/actions/runs/47236733152/job/144717704479) | **Partly** for changed Rust. The first diagnostic comes from compilation, so test recall is N/A. |
+| Tolmap #457 `8649a22e` | Both profiles detect an extra overview request after opening pinned Source at `web/scripts/check-comparison-browser.mjs:83`. Actual requests are `[null, null]` and the fixture expects `[null]`. [Desktop job](https://github.com/onsager-ai/tolmap/actions/runs/47242394783/job/144740321034) · [phone job](https://github.com/onsager-ai/tolmap/actions/runs/47242394783/job/144740321031) | **No** for selection by the frozen test-path rule. The browser harness and route mocks observe a network request count, which an import lookup cannot decide. The two profiles count once. |
+
+The passing comparisons include the AWB and Kirzner repair heads, the
+Tolmap benchmark repair, and Ostrom #934's green preflight, check and PWA
+jobs. Each green result verifies the suite that ran. Relevance for the
+additional selected files remains unadjudicated. [Ostrom #934 CI](https://github.com/onsager-ai/ostrom/actions/runs/47255004281)
+
+### Native runner capability
+
+The historical manifests and failing steps establish the runner in use.
+Node's test runner accepts explicit filenames and name filters. Python
+`unittest` accepts discovery patterns and `-k`. Cargo accepts target and test
+name filters. None of those runners exposes a Git-changed or
+source-related test selector in the measured projects, so native recall,
+extras and selector timing are N/A. Installing an alternative runner would
+measure a different project configuration.
+
+Ostrom's workflow has its own fixed preflight list and a Git-diff dispatch
+rule for the PWA audit. AWB's `node .github/validate.mjs tests` runs its
+retained list. Tolmap's viewer and benchmark workflows name their own
+harnesses and arguments. These routes are evidence for how CI reached a
+failure. The runner's ability to execute a file supplied by a selector
+adds no independent selection evidence.
+
+### Recall, additional selections and coverage
+
+The public cumulative diffs comprise 14 failed heads and five passing
+controls. The failed heads contain ten unique head/test-file pairs with
+observed failures. Five fit the frozen file predicate. The other five are
+browser entry points or inline Rust tests. Five separate compile-only heads
+have no failing test file.
+
+| Selector | Public recall, all files | Public recall, conventional paths | Additional files on 14 failed heads | Selected files on five passing controls |
+| --- | ---: | ---: | ---: | ---: |
+| Changed test paths alone | 5/10 | 5/5 | 15 | 9 |
+| Naming | 5/10 | 5/5 | 23 | 12 |
+| Import grep | 5/10 | 5/5 | 143 | 65 |
+| Direct Tolmap reverse rule | 5/10 | 5/5 | 15 | 9 |
+| Shipped Tolmap or project-native related tests | N/A | N/A | N/A | N/A |
+
+An additional selection is a head/file outside the verified failure set.
+It may be relevant, an incidental match, a helper, or a file that the cited
+gate never ran. The counts measure extra selection work. They provide no
+estimate of unrelated tests or false positives. Import grep's 48 files on
+an Ostrom #934 cumulative diff, for instance, include many matches to
+generic import tokens. Naming also selects `src/store/store.test.ts`
+because `src/platform/store.ts` changed. The API and store assertions in
+CI are both under `src/platform`.
+
+Across the two private cases and the public cases together, the three
+non-map rules each find 6/11 confirmed head/file pairs and 6/6 with
+conventional paths. Counting the two inconclusive browser gates as
+rejected gate entries expands the all-file denominator to 13 and leaves
+the numerator at six. The experimental Tolmap result stays 5/10 on the
+public cases where a map could be built. The private repository fell below
+the automatic source floor. The explicit supported-language build also
+failed because its extraction yielded no graph to blend. Mark reverse
+selection N/A for that repository. Independent review sites have a
+separate evidence set and are outside both recall denominators.
+On all 17 rejected heads, the three non-map rules select 17, 25 and 145
+additional files, respectively. These counts include selected helpers
+and files without an outcome label.
+
+The 19 public head maps contain no path admitted by the frozen test-path
+predicate. In Ostrom #934 the advisory report maps four changed production
+files and reports six paths outside the graph on each cumulative diff.
+The direct lookups find 36 unique incoming files there, while the three
+failing test-file pairs all come from the shared changed-test term. Ostrom
+#931 and AWB #315 have no mapped changed path in their cumulative diffs.
+Kirzner and Tolmap report mapped production files and incoming imports.
+The `0e7a9590` incoming query for `web/src/data/mapPieces.ts` returns
+`web/src/components/SearchBox.tsx`, which imports it at line 2 and calls
+`useMapPieceSearch` at line 76. That identifies the direct caller the
+compiler later flags. The query cannot infer the union narrowing needed
+at line 79.
+
+The immediate-parent comparisons add no known failing test beyond the
+changed files. They expose a practical difference in context. The newest
+Ostrom #931 edit alone selects zero tests by all three file rules, while the
+cumulative diff selects two. Kirzner's last failing push leaves its inline
+failure anchor outside the last diff. The incoming query for
+`src/campaign/bluesky.rs` reaches `src/campaigns_track/publish_bluesky.rs`,
+whose inline test still falls outside the file predicate.
+The old-term pass reaches one of the two Ostrom zero-offset assertion
+anchors in the cumulative diff. The expected `UTC` value is still correct.
+The other public benchmark, browser, compiler and fixture anchors have
+zero old-term line hits in their cumulative comparisons. None establishes a
+concrete stale identifier that Tolmap adds beyond grep.
+
+### Selection and index wall time
+
+These ranges cover three-run medians across the public PR and parent
+comparisons. Naming, import grep, and direct Tolmap probes were timed in
+separate stages after the identical Git diff and test-path census. The
+direct query includes startup for every `deps` subprocess. The map
+membership check used to classify empty results is reported from the
+recorded map file list.
+
+| Public case | Warm naming | Warm import grep | Warm Tolmap probe | Uncached head map build |
+| --- | ---: | ---: | ---: | ---: |
+| AWB #315 | 0.00012–0.00037 s | 0.017–0.034 s | 0.015–0.120 s | 0.172–0.227 s |
+| Kirzner #286 | 0.00008–0.00015 s | 0.058–0.090 s | 0.029–0.233 s | 3.282–3.527 s |
+| Ostrom #931 | 0.00066–0.00158 s | 0.151–0.211 s | 0.056–0.213 s | 5.483–7.535 s |
+| Ostrom #934 | 0.00049–0.00225 s | 0.026–0.047 s | 0.053–0.391 s | 5.355–5.861 s |
+| Tolmap #457 | 0.00020–0.00199 s | 0.025–0.125 s | 0.048–2.296 s | 8.636–15.991 s |
+
+The shared diff and census took 0.010–0.073 s. The launcher, checkout
+validation and JSON output added 0.202–0.453 s to a three-method invocation.
+Observed detached worktree creation took 0.057–0.922 s after fetch.
+Public source fetches took 1.15–3.88 s. The advisory `check` took
+0.341–14.638 s and is separate from the indexed `deps` probes.
+These are shared-host measurements with one low-priority measurement
+job. They do not include a fresh package download or test execution.
+
+### Test execution and environment
+
+Focused public replays ran sequentially on a shared Linux host using CI's
+Node releases and explicit filenames or a test-name filter. Each command ran
+three times. The host OS and suite scope differ from the original Actions
+jobs. A reproduction below means the same assertion or exception appeared
+under the focused command. Wall time includes runner startup.
+
+| Head | Focused test scope | Exits, three runs | Median wall time | Observed replay |
+| --- | --- | --- | ---: | --- |
+| `3a46d519` | Dashboard file, Node 24.22.2 | 1, 1, 1 | 17.296 s | The first CI exception and all 74 dashboard failures recur. |
+| `0c67e567` | API and store files, Node 24.22.2 | 1, 1, 1 | 45.235 s | Both CI assertions receive `UTC+0`. |
+| `dcfcc4fa` | Same API and store files | 0, 0, 0 | 42.659 s | The 127 focused tests pass. |
+| `3d0b430a` | Installed-layout test by name, Node 22.20.0 | 1, 1, 1 | 0.948 s | The same empty-stdout JSON error recurs. |
+| `7b145501` | Same installed-layout test | 1, 1, 1 | 1.373 s | The same JSON error recurs. |
+| `5033523a` | Same installed-layout test | 0, 0, 0 | 1.354 s | The repair passes. |
+
+The Node 24 and Node 22 archives took 2.435 s and 4.660 s to unpack on
+the replay host. Warm empty Node startup medians were 0.093 s and 0.074 s.
+Ostrom's one `npm ci --ignore-scripts --no-audit --no-fund` took 35.426 s.
+The three Ostrom heads have identical lockfiles and share that installation.
+The focused AWB fixture uses the repository and Node without an install.
+The private conventional test assertion also reproduced under an explicit
+test filter. Neither the private browser gates nor the review cases were
+replayed.
+
+On `0c67e567`, the naming selector's six-file set completed three runs
+with exit 1 and a median of 86.298 s. The direct Tolmap rule selected four
+files, the same set as the changed-test baseline. Import grep selected 48.
+The shared-host replay stopped before repeat measurements finished for
+the four-file set and before the 48-file set ran. Their execution wall
+times are N/A. This study cannot rank those sets by end-to-end test time.
+
+Original Actions step durations provide separate measurements for the
+unreplayed jobs. The Ostrom #931 PWA steps took 291 s and 313 s including
+previews, the pinned Duhem sidecar and Chromium audit. The Kirzner Cargo
+step took 54 s including compile, and its runner reported 0.31 s of test
+execution. The Tolmap benchmark fixture installation step took 223 s.
+Its runner reported 0.54 s for the failing fixture test. The Tolmap viewer's
+comparison checks took 5 s on desktop and 4 s on phone after setup.
+These snapshots were available as CI logs. Reproducing them on the
+measurement host would require their pinned browser and app runtimes or,
+for the Rust cases, the build and fixture setup. Their focused replay
+times are unmeasured. Compiler-only jobs likewise stay outside the focused
+test timings.
+
+### Reproduce the follow-up
+
+Use the same pinned Tolmap package and thread settings as the original
+scan. The public heads and bases are in the matrix's `test-selection` rows.
+Its `stale-references` rows keep the ten original comparisons and report
+digests. A dash means that a metric does not apply or was unavailable.
+
+```sh
+git -C "$repo" worktree add --detach "$scratch/tree-$head" "$head"
+tolmap build "$scratch/tree-$head" --all-sources --name head --out "$scratch/map"
+tolmap check "$scratch/tree-$head" --base "$base" --head "$head" \
+  --all-sources --report-only --format json
+python3 "$prototype" "$repo" "$base" "$head" --worktree-dir "$scratch" \
+  --select-tests --map "$scratch/map/head.json"
+```
+
+The public AWB comparisons use `--pkg . --lang ts` for `build` and
+`check` after automatic detection falls below the source floor. When a
+map is unavailable, omit `--map` and the scanner reports a null reverse
+selection. Run the selector three times on the same worktree and map.
+The matrix digest uses the same sorted, compact JSON encoding as the
+original study with `seconds` removed. The `check` times cover the full
+advisory comparison and remain separate from selection.
+
+The Ostrom focused runs used `node --test --test-timeout=60000
+--test-concurrency=1` with `src/platform/dashboard.test.ts` on the first
+head and `src/platform/api.test.ts src/platform/store.test.ts` on the
+next and repair heads. The AWB runs used the equivalent of
+`node --test --test-name-pattern='worker\.dispatch observes repository would-deny'
+tests/policy-hook.test.mjs`. The historical CI jobs linked above give the
+original broader invocations and environment.

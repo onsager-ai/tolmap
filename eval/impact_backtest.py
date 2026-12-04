@@ -25,6 +25,16 @@ TEST_PATH = re.compile(
     r"(?:^|/)(?:__tests__|tests?|fixtures?|specs?|qa)(?:/|$)"
     r"|(?:^|/)(?:test_|spec_)|(?:[._](?:test|spec|fixture))\."
 )
+RUNNABLE_TEST_PATH = re.compile(
+    r"(?:^|/)(?:__tests__|tests?|specs?|e2e)(?:/|$)"
+    r"|(?:^|/)(?:test_|spec_)|[._-](?:test|spec|e2e)\.[^./]+$"
+)
+CODE_SUFFIXES = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".rs", ".go"}
+TEST_NAME_MARKER = re.compile(r"^(?:test|spec)[_-]|[._-](?:test|spec|e2e)$")
+IMPORT_LINE = re.compile(
+    r"^\s*(?:(?:import|from|use|mod|source|\.)\s|export\b.*\bfrom\s)"
+    r"|\b(?:require|import|include|include_str|include_bytes)!?\s*\("
+)
 
 
 def git(repo, *args):
@@ -173,17 +183,103 @@ def pinned_tree(root, revision):
     return tree
 
 
+def selection(repo, base, head, tree, binary, map_path):
+    """Run three offline file selectors before joining any CI failure labels."""
+    start = time.perf_counter()
+    files = tree_files(repo, head)
+    changed = set(filter(None, output(
+        repo, "diff", "--name-only", "-z", "--no-renames", base, head,
+    ).split("\0")))
+    tests = {
+        path for path, size in files.items()
+        if 0 < size <= FILE_LIMIT and Path(path).suffix in CODE_SUFFIXES
+        and RUNNABLE_TEST_PATH.search(path)
+    }
+    changed_tests = changed & tests
+    changed_stems = {Path(path).stem for path in changed - changed_tests}
+    after_inputs = time.perf_counter()
+
+    naming = changed_tests | {
+        path for path in tests if TEST_NAME_MARKER.sub("", Path(path).stem) in changed_stems
+    }
+    after_naming = time.perf_counter()
+
+    # An import-line grep is lexical. A package segment or alias can collide,
+    # and multiline, dynamic, transitive and framework inputs can be missed.
+    grep = changed_tests.copy()
+    for path in sorted(tests - changed_tests):
+        with (tree / path).open(encoding="utf-8", errors="replace") as source:
+            for line in source:
+                if IMPORT_LINE.search(line) and changed_stems.intersection(
+                    re.findall(r"[\w-]+", line)
+                ):
+                    grep.add(path)
+                    break
+    after_grep = time.perf_counter()
+
+    dependents = {}
+    unmapped = None
+    coverage = None
+    map_sha256 = None
+    if map_path:
+        for path in sorted(changed):
+            raw = subprocess.check_output([
+                binary, "deps", "--direction", "in", "--format", "json",
+                "--limit", str(len(files) or 1), "--map", str(map_path), "--", path,
+            ])
+            result = json.loads(raw)
+            if result["truncated"]:
+                raise SystemExit(f"Tolmap truncated dependency rows for {path}")
+            coverage = result["coverage"]
+            map_sha256 = result["map"]["sha256"]
+            dependents[path] = sorted(row["path"] for row in result["results"])
+    after_deps = time.perf_counter()
+    if map_path:
+        # A zero-row deps response can mean an unmapped path or no imports.
+        mapped = set(json.loads(map_path.read_bytes())["F"])
+        unmapped = sorted(changed - mapped)
+        dependents = {path: paths for path, paths in dependents.items() if path in mapped}
+    reverse_tests = tests.intersection(
+        path for paths in dependents.values() for path in paths
+    )
+    print(json.dumps({
+        "base": base, "head": head, "changed": sorted(changed),
+        "test_paths": sorted(tests), "changed_tests": sorted(changed_tests),
+        "naming": sorted(naming), "import_grep": sorted(grep),
+        "tolmap_reverse_rule": sorted(changed_tests | reverse_tests) if map_path else None,
+        "tolmap_incoming": dependents if map_path else None,
+        "tolmap_unmapped": unmapped,
+        "tolmap_coverage": coverage,
+        "tolmap_map_sha256": map_sha256,
+        "seconds": {
+            "inputs": round(after_inputs - start, 6),
+            "naming": round(after_naming - after_inputs, 6),
+            "import_grep": round(after_grep - after_naming, 6),
+            "tolmap_deps": round(after_deps - after_grep, 6) if map_path else None,
+        },
+    }, separators=(",", ":")))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo", type=Path)
     parser.add_argument("base")
     parser.add_argument("head")
-    parser.add_argument("--graph-dir", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--graph-dir", type=Path)
+    mode.add_argument("--select-tests", action="store_true")
+    parser.add_argument("--tolmap", default="tolmap")
+    parser.add_argument("--map", type=Path)
     parser.add_argument("--worktree-dir", type=Path, required=True)
     args = parser.parse_args()
+    if args.map and not args.select_tests:
+        parser.error("--map requires --select-tests")
     repo = args.repo
     base, head = (output(repo, "rev-parse", f"{rev}^{{commit}}").strip()
                   for rev in (args.base, args.head))
+    if args.select_tests:
+        selection(repo, base, head, pinned_tree(args.worktree_dir, head), args.tolmap, args.map)
+        return
     start = time.perf_counter()
     base_tree = pinned_tree(args.worktree_dir, base)
     head_tree = pinned_tree(args.worktree_dir, head)
