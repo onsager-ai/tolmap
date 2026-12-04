@@ -59,6 +59,10 @@ import { rowName } from "@/map/symbolCards";
  * ever receive it as props and report gestures back through callbacks. */
 export function MapView() {
   const { owner, repo } = useParams({ strict: false }) as { owner: string; repo: string };
+  return <RepositoryMap key={`${owner}/${repo}`} owner={owner} repo={repo} />;
+}
+
+function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   const search = useSearch({ strict: false }) as MapSearch;
   const navigate = useNavigate();
   const comparison = useComparison(owner, repo, { ...search, compare: search.compare && !search.lens_compare });

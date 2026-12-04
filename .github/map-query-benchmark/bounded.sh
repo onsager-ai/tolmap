@@ -1,11 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ ${1:-} == --inside ]]; then
+  [[ $# == 7 && $(cut -d: -f3 /proc/self/cgroup) == "/${7##*/}" ]]
+  umask 077
+  /usr/bin/time -f 'acquisition_and_index_wall=%e cpu_user=%U cpu_sys=%S max_rss_kib=%M' \
+    python3 -I -B "$2" maps "$3" "$4" "$5"
+  export TOLMAP_QUERY_BENCHMARK_ROOT="$4"
+  export XDG_CONFIG_HOME="$4/config"
+  export LD_LIBRARY_PATH="$5/leiden/lib"
+  /usr/bin/time -f 'fixture_write_wall=%e cpu_user=%U cpu_sys=%S max_rss_kib=%M' \
+    "$6" map_pieces::benchmark_fixture::install --ignored --exact
+  exit
+fi
+
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
 [[ $GITHUB_REPOSITORY == onsager-ai/tolmap &&
    $GITHUB_REF == refs/heads/t3/shared-map-query-backend &&
    $GITHUB_WORKFLOW_REF == "onsager-ai/tolmap/.github/workflows/map-query-benchmark.yml@$GITHUB_REF" ]]
-[[ $# == 3 ]]
+[[ $# == 4 && -x $4 ]]
 cgroot=/sys/fs/cgroup
 [[ $(stat -fc '%T' "$cgroot") == cgroup2fs ]]
 group="$cgroot/tolmap-query-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -29,8 +42,7 @@ result=0
 timeout --kill-after=1s 598s sudo --preserve-env=RUNNER_TEMP bash -ceu '
   printf "%s\n" "$$" >"$1/cgroup.procs"
   exec setpriv --reuid "$2" --regid "$3" --init-groups env -i HOME="$4" PATH=/usr/bin:/bin LANG=C.UTF-8 \
-    /usr/bin/time -f "acquisition_and_index_wall=%e cpu_user=%U cpu_sys=%S max_rss_kib=%M" \
-    python3 -I -B "$5" maps "$6" "$7" "$8"
-' bounded "$group" "$(id -u)" "$(id -g)" "$HOME" "$1" "$2" "$3" "$RUNNER_TEMP" || result=$?
+    bash "$5" --inside "$6" "$7" "$8" "$9" "${10}" "$1"
+' bounded "$group" "$(id -u)" "$(id -g)" "$HOME" "$0" "$1" "$2" "$3" "$RUNNER_TEMP" "$4" || result=$?
 cat "$group/cpu.stat" "$group/memory.peak" "$group/memory.events"
 exit "$result"

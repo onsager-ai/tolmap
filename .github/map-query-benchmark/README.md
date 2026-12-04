@@ -10,7 +10,7 @@ public identity, default and pinned opt-out markers, the pinned trees, source
 and test counts, blob hashes, and the existing intake and mapper ceilings.
 The offline stream has a 64 MiB aggregate cap, 1 MiB parts, and a 300 s
 receiver deadline per map. The mapper has 32 MiB of scratch and a 20 MiB
-per-file ceiling, and the acquisition and indexing phase runs under a one CPU,
+per-file ceiling, and the acquisition and indexing phase, including the piece writer, runs under a one CPU,
 2 GiB cgroup. The real snapshot store and piece writer install the resulting
 files on the runner. This isolates the serving measurement from the indexer and
 preserves the tests-included corpus without changing default CLI extraction.
@@ -50,7 +50,8 @@ require their own completed 200 query transfer. The overview fails validation
 if it requests the full map, search, or district pieces. CDP joins events by
 request ID and reports completed encoded transfer bytes, including headers as
 accounted for by Chromium. Cancellations retain phase, operation, response
-status, and separately observed body bytes. Background cancellations are
+status, and separately observed body bytes. The byte totals include requests
+that settle after the UI outcome. Background cancellations are
 counted independently from the action query and cannot produce a pass when
 the visible outcome fails. The idle server window lasts 750 ms. Linux
 `/proc` captures server user + system CPU deltas, RSS at the boundary, RSS

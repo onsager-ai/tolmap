@@ -905,13 +905,11 @@ fn snapshot_dir(data: &FsPath, snapshot: &PersonalSnapshot) -> io::Result<File> 
         "snapshots",
         &snapshot.id,
     ] {
-        if !matches!(
-            FsPath::new(component)
-                .components()
-                .collect::<Vec<_>>()
-                .as_slice(),
-            [std::path::Component::Normal(_)]
-        ) {
+        if FsPath::new(component)
+            .file_name()
+            .and_then(|leaf| leaf.to_str())
+            != Some(component)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid retained snapshot path",

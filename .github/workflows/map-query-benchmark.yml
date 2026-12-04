@@ -38,7 +38,11 @@ jobs:
           printf 'Candidate %s; fixture mapper %s; runner %s (%s)\n' "$GITHUB_SHA" "$PREPARED_MAPPER" "$ImageOS" "$ImageVersion"
           bash scripts/install-leiden.sh "$LEIDEN_PREFIX"
           cargo build --locked --release --bin tolmap
-          cargo test --locked --release --lib --no-run
+          set -o pipefail
+          fixture_test=$(cargo test --locked --release --lib --no-run --message-format=json |
+            jq -r 'select(.reason=="compiler-artifact" and .target.name=="tolmap" and .profile.test and .executable!=null) | .executable')
+          test -x "$fixture_test"
+          printf 'TOLMAP_QUERY_FIXTURE_TEST=%s\n' "$fixture_test" >> "$GITHUB_ENV"
           CARGO_TARGET_DIR="$PWD/reviewed-mapper/target" cargo build --locked --release --bin tolmap --manifest-path reviewed-mapper/Cargo.toml
           printf 'LEIDEN_PREFIX=%s\nPLAYWRIGHT_BROWSERS_PATH=%s\n' "$LEIDEN_PREFIX" "$RUNNER_TEMP/query-chromium" >> "$GITHUB_ENV"
       - name: Build the production viewer and install Chromium
@@ -67,21 +71,14 @@ jobs:
         run: |
           install -d -m 700 "$RUNNER_TEMP/query-benchmark"
           python3 -I -B .github/map-query-benchmark/prepare.py eligibility "$PWD/reviewed-mapper" "$RUNNER_TEMP/query-benchmark" "$RUNNER_TEMP"
-      - name: Acquire and index approved files within existing bounds
+      - name: Acquire, index and write pieces within existing bounds
         run: |
-          bash .github/map-query-benchmark/bounded.sh "$PWD/.github/map-query-benchmark/prepare.py" "$PWD/reviewed-mapper" "$RUNNER_TEMP/query-benchmark"
+          bash "$PWD/.github/map-query-benchmark/bounded.sh" "$PWD/.github/map-query-benchmark/prepare.py" "$PWD/reviewed-mapper" "$RUNNER_TEMP/query-benchmark" "$TOLMAP_QUERY_FIXTURE_TEST"
       - name: Verify pins again after acquisition
         env:
           CURATED_ELIGIBILITY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python3 -I -B .github/map-query-benchmark/prepare.py eligibility "$PWD/reviewed-mapper" "$RUNNER_TEMP/query-benchmark" "$RUNNER_TEMP"
-      - name: Install runner-local snapshots with the production piece writer
-        run: |
-          umask 077
-          export TOLMAP_QUERY_BENCHMARK_ROOT="$RUNNER_TEMP/query-benchmark"
-          export XDG_CONFIG_HOME="$TOLMAP_QUERY_BENCHMARK_ROOT/config"
-          /usr/bin/time -f 'fixture_write_wall=%e cpu_user=%U cpu_sys=%S max_rss_kib=%M' \
-            cargo test --locked --release --lib map_pieces::benchmark_fixture::install -- --ignored --exact
       - name: Measure the actual tolmap web viewer on loopback
         run: |
           root="$RUNNER_TEMP/query-benchmark"

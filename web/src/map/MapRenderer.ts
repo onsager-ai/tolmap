@@ -1699,6 +1699,7 @@ export class MapRenderer {
     // each re-call it when one value serves the whole frame.
     const fs = this.fitScale();
     const zf0 = this.k / fs;
+    const outlinesOnly = this.outlinesOnly(zf0);
     // Issue #63: the zoom-out anchor for islandFadeOpacity's V curve -- see
     // that method's own comment. `fullScale()` is bounds()-cached the same
     // way `fitScale()` is (issue #64), so this is one more O(1) division,
@@ -1875,7 +1876,7 @@ export class MapRenderer {
     // today, since footprint mode's own `geo !== "t"` covers "r" and "p"
     // both -- CELL keeps first-match priority defensively, not because a
     // real conflict is expected).
-    const FOOTPRINTS = this.hasFootprints && geo !== "t";
+    const FOOTPRINTS = !outlinesOnly && this.hasFootprints && geo !== "t";
     // Perf follow-up: only the district ("d") layer's fill is a pure
     // function of (district, shade) -- see the per-file loop's own comment
     // on batchFootprint/footprint for why churn/complexity/package stay
@@ -1930,7 +1931,7 @@ export class MapRenderer {
         })()
       : null;
     const filesNeedingCards: number[] = [];
-    for (let i = 0; i < doc.N.length; i++) {
+    for (let i = 0; !outlinesOnly && i < doc.N.length; i++) {
       if (!doc.N[i]) continue;
       if (this.unconnectedFile[i]) continue;
       if (CELL && doc.P![String(i)]) {
@@ -2090,7 +2091,7 @@ export class MapRenderer {
       g.appendChild(node);
     }
 
-    const reservedHubCandidates = reserveMarkers ? this.hubCandidates() : null;
+    const reservedHubCandidates = outlinesOnly ? [] : reserveMarkers ? this.hubCandidates() : null;
     const reservedMarkerBoxes = (reservedHubCandidates ?? []).map(
       ({ cx, cy, r }): [number, number, number, number] => [cx - r - 1, cy - r - 1, 2 * (r + 1), 2 * (r + 1)],
     );
@@ -2292,7 +2293,7 @@ export class MapRenderer {
     // A5: folder labels, then hub labels, then file labels -- the tail of
     // the old drawLabels(), now reusing the SAME `placed` list rather than a
     // fresh local one (see placeDistrictLabels's own call above for why).
-    this.placeContentLabels(g, placed, alwaysDrawn, zf0, hubCandidates, desktopLabels, reserveMarkers, desktopRoomDistricts, desktopRoomExceptions);
+    if (!outlinesOnly) this.placeContentLabels(g, placed, alwaysDrawn, zf0, hubCandidates, desktopLabels, reserveMarkers, desktopRoomDistricts, desktopRoomExceptions);
 
     // Issue #82 C2 scope item 4: reference lines for the selected symbol (if
     // any), topmost so they read over labels and hub rings -- a fresh,
@@ -5139,6 +5140,11 @@ export class MapRenderer {
   // captured pointer, may never fire at all — a data attribute survives
   // both, because the browser resolves the click target itself and we just
   // read it back off whatever element (or its ancestor) is still there.
+  private outlinesOnly(zoom: number) {
+    const state = this.state;
+    return !!state?.pieces && zoom <= 1 && state.sel == null && state.selD == null;
+  }
+
   /** Bug fix #3's own data-k walk, extended (perf follow-up, issue #82): a
    * BATCHED footprint (batchFootprint/flushFootprintBatches) has no element
    * of its own to carry a data-k, and is pointer-events:none by design, so
@@ -5174,7 +5180,7 @@ export class MapRenderer {
     while (t && t !== this.svg && !t.getAttribute?.("data-k")) t = t.parentNode as Element | null;
     const kk = t && t !== this.svg ? t.getAttribute?.("data-k") : null;
     const isBarePolygon = !!t && t !== this.svg && t.tagName?.toLowerCase() === "path" && !!kk?.startsWith("d:");
-    if (this.hasFootprints && this.footprintIndex && this.state && (kk == null || isBarePolygon)) {
+    if (this.hasFootprints && this.footprintIndex && this.state && !this.outlinesOnly(this.k / this.fitScale()) && (kk == null || isBarePolygon)) {
       const [sx, sy] = this.toSvg({ clientX, clientY });
       const wx = (sx - this.tx) / this.k;
       const wy = (sy - this.ty) / this.k;

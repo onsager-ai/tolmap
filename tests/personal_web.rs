@@ -983,6 +983,19 @@ fn real_local_repository_add_poll_done() {
         detail["data"]["files"][hit["file"].as_u64().unwrap().to_string()]["path"],
         "pkg/f0.py"
     );
+    let district_file = sidecars.join(format!("{district}.json"));
+    let outside = root.path().join("outside.json");
+    std::fs::rename(&district_file, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &district_file).unwrap();
+    let (status, error) = http(
+        address,
+        "GET",
+        &format!("{base}?kind=district&district={district}"),
+        "",
+    )
+    .unwrap();
+    assert_eq!(status, 404);
+    assert_eq!(error["message"], "saved map piece unavailable");
     // A complete snapshot offers no retry; only a failed attempt does.
     let (status, freshness) = http(
         address,
@@ -1094,6 +1107,8 @@ fn compare_routes_use_retained_base_snapshot() {
         "from .f1 import value\ndef value():\n    return 100\n",
     )
     .unwrap();
+    std::fs::write(checkout.join("pkg/new_only.py"), "from .f0 import value\n").unwrap();
+    git(&["add", "pkg/new_only.py"]);
     git(&["commit", "-qam", "head"]);
     let head = git(&["rev-parse", "HEAD"]);
     tolmap(&["refresh", "repo"]);
@@ -1124,6 +1139,26 @@ fn compare_routes_use_retained_base_snapshot() {
     }
     let (_, rows) = http(address, "/api/maps").unwrap();
     let snapshot = rows[0]["latest_snapshot_id"].as_str().unwrap();
+    let repo = rows[0]["repository_id"].as_str().unwrap();
+    let (_, history) = http(address, &format!("/api/repositories/{repo}/history")).unwrap();
+    let prior = history["snapshots"][1]["id"].as_str().unwrap();
+    assert_eq!(history["snapshots"][1]["commit"], base);
+    for (id, expected) in [(prior, false), (snapshot, true)] {
+        let (status, hits) = http(
+            address,
+            &format!("/api/maps/snapshot/{id}/query?kind=search&q=pkg%2Fnew_only.py"),
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            hits["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["path"] == "pkg/new_only.py"),
+            expected,
+        );
+    }
     let owned = format!("/api/compare/snapshot/{snapshot}");
     let (status, comparison) = http(address, &format!("{owned}?base={base}&head={head}")).unwrap();
     assert_eq!(status, 200, "{comparison}");
