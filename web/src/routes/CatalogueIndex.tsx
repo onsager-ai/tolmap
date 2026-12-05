@@ -4,7 +4,7 @@ import { SubmitRepoForm } from "@/components/SubmitRepoForm";
 import { ChevronIcon } from "@/components/phone/icons";
 import type { CatalogueEntry } from "@/types";
 import { RepositoryRowActions } from "@/components/RepositoryRowActions";
-import { AppShell, FirstRepositoryAction } from "@/components/AppShell";
+import { FirstRepositoryAction } from "@/components/AppShell";
 import { hostProfile, personalWeb } from "@/host";
 import { IndexedTime, RepositoryState } from "@/components/RepositoryMeta";
 
@@ -50,64 +50,57 @@ export function CatalogueIndex() {
   const { data, isLoading, isError, serviceAvailable, refetch } = useCatalogue();
 
   return (
-    <div className="h-full overflow-y-auto bg-[var(--chrome)] text-[var(--on)]">
-      <div
-        className="mx-auto flex w-full max-w-[640px] flex-col gap-8 px-5 pb-10"
-        style={{ paddingTop: "calc(28px + env(safe-area-inset-top, 0px))" }}
-      >
-        <AppShell />
+    <div className="mx-auto flex w-full max-w-[640px] flex-col gap-8 px-5 pb-10 pt-7">
+      {!hostProfile && <div className="flex flex-col gap-3">
+        <h1 className="text-title">Map a codebase</h1>
+        <p className="text-body text-[var(--dim)]">
+          tolmap groups a repository's files into districts by how they import each other and change together, so
+          you can see its structure and find what to optimize.
+        </p>
+        <SubmitRepoForm />
+      </div>}
 
-        {!hostProfile && <div className="flex flex-col gap-3">
-          <h1 className="text-title">Map a codebase</h1>
-          <p className="text-body text-[var(--dim)]">
-            tolmap groups a repository's files into districts by how they import each other and change together, so
-            you can see its structure and find what to optimize.
-          </p>
-          <SubmitRepoForm />
-        </div>}
+      <div className="flex flex-col gap-2.5">
+        {(!hostProfile || data.length > 0 || isLoading || isError) && <h2 className="text-section-title">Mapped repositories</h2>}
 
-        <div className="flex flex-col gap-2.5">
-          {(!hostProfile || data.length > 0 || isLoading || isError) && <h2 className="text-section-title">Mapped repositories</h2>}
+        {isLoading && <p className="text-small text-[var(--dim)]">loading…</p>}
 
-          {isLoading && <p className="text-small text-[var(--dim)]">loading…</p>}
-
-          {isError && (
-            <div
-              data-catalogue-error
-              className="flex flex-col items-start gap-3 rounded-[14px] border border-[var(--rule)] bg-[var(--chrome2)] p-4"
-            >
-              <p className="text-small text-[var(--link-out)]">
-                tolmap's index couldn't be reached. This is usually temporary.
-              </p>
-              <button
-                type="button"
-                data-catalogue-retry
-                onClick={() => refetch()}
-                className="repo-control"
-              >
-                Retry
-              </button>
-            </div>
-          )}
-
-          {!isLoading && !isError && data.length === 0 && (
-            hostProfile ? <div data-catalogue-empty className="flex flex-col items-start gap-3 rounded-[14px] border border-[var(--rule)] p-5"><h1 className="text-section-title">Map your first repository</h1><p className="text-small text-[var(--dim)]">Choose the repositories you want to explore.</p><FirstRepositoryAction /></div> : <p data-catalogue-empty className="text-small text-[var(--dim)]">No repositories mapped yet — paste one above.</p>
-          )}
-
-          {!isLoading && !isError && data.length > 0 && (
-            <div className="flex flex-col rounded-[14px] border border-[var(--rule)]">
-              {data.map((m) => (
-                <RepoRow key={m.repository_id ?? m.slug} m={m} />
-              ))}
-            </div>
-          )}
-
-          {!isError && serviceAvailable === false && data.length > 0 && (
-            <p className="text-meta text-[var(--dim)]">
-              showing the bundled catalogue only — the indexing service isn't reachable.
+        {isError && (
+          <div
+            data-catalogue-error
+            className="flex flex-col items-start gap-3 rounded-[14px] border border-[var(--rule)] bg-[var(--chrome2)] p-4"
+          >
+            <p className="text-small text-[var(--link-out)]">
+              tolmap's index couldn't be reached. This is usually temporary.
             </p>
-          )}
-        </div>
+            <button
+              type="button"
+              data-catalogue-retry
+              onClick={() => refetch()}
+              className="repo-control"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
+        {!isLoading && !isError && data.length === 0 && (
+          hostProfile ? <div data-catalogue-empty className="flex flex-col items-start gap-3 rounded-[14px] border border-[var(--rule)] p-5"><h1 className="text-section-title">Map your first repository</h1><p className="text-small text-[var(--dim)]">Choose the repositories you want to explore.</p><FirstRepositoryAction /></div> : <p data-catalogue-empty className="text-small text-[var(--dim)]">No repositories mapped yet — paste one above.</p>
+        )}
+
+        {!isLoading && !isError && data.length > 0 && (
+          <div className="flex flex-col rounded-[14px] border border-[var(--rule)]">
+            {data.map((m) => (
+              <RepoRow key={m.repository_id ?? m.slug} m={m} />
+            ))}
+          </div>
+        )}
+
+        {!isError && serviceAvailable === false && data.length > 0 && (
+          <p className="text-meta text-[var(--dim)]">
+            showing the bundled catalogue only — the indexing service isn't reachable.
+          </p>
+        )}
       </div>
     </div>
   );

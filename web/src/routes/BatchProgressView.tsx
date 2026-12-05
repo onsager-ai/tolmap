@@ -3,7 +3,6 @@ import { useQuery } from "@tanstack/react-query";
 import { hostProfile } from "@/host";
 import { hostRequest } from "@/api/onboarding";
 import { ChevronIcon } from "@/components/phone/icons";
-import { AppShell } from "@/components/AppShell";
 import { summarisePhases } from "@/lib/indexPhases";
 import type { BatchProgress } from "@bindings/BatchProgress";
 
@@ -14,7 +13,8 @@ export function BatchProgressView() {
     queryFn: () => hostRequest<BatchProgress>(path!.replace("{batch_id}", encodeURIComponent(batchId))), retry: false,
     refetchInterval: query => query.state.data?.jobs.every(job => job.status === "done" || job.status === "failed") ? false : 2000,
   });
-  return <div className="h-full overflow-y-auto bg-[var(--chrome)] text-[var(--on)]"><main className="mx-auto flex max-w-[760px] flex-col gap-6 px-5 pb-10 pt-7"><AppShell /><h1 className="text-title">Mapping repositories</h1>
+  return <div className="mx-auto flex w-full max-w-[760px] flex-col gap-6 px-5 pb-10 pt-7">
+    <h1 className="text-title">Mapping repositories</h1>
     {!path && <p role="alert">Batch progress is not available from this host.</p>}
     {path && batch.isLoading && <p role="status">Loading mapping progress…</p>}
     {batch.isError && <div role="alert"><p>{batch.error.message}</p><button type="button" className="repo-control mt-3" onClick={() => void batch.refetch()}>Retry</button></div>}
@@ -33,5 +33,5 @@ export function BatchProgressView() {
       </Link></li>;
     })}</ol>}
     {batch.data?.jobs.length === 0 && <p>No repositories in this batch.</p>}
-  </main></div>;
+  </div>;
 }
