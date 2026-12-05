@@ -75,10 +75,10 @@ async function installFixtures(context, host) {
   const batchApi = profile?.onboarding.batch_progress_path.replace("{batch_id}", "chrome-batch");
   const responses = {
     "/maps/index.json": [],
-    "/api/maps": [{
-      ...snapshot, repository_id: "chrome-repo", latest_snapshot_id: "snapshot",
-      slug: repo, owner: "acme", repo: "platform", label: repo, lang: "Rust", modularity: 0.6,
-    }],
+    "/api/maps": Array.from({ length: 27 }, (_, index) => ({
+      ...snapshot, repository_id: index === 0 ? "chrome-repo" : `chrome-repo-${index}`, latest_snapshot_id: "snapshot",
+      slug: index === 0 ? repo : `acme/platform-${index}`, owner: "acme", repo: "platform", label: index === 0 ? repo : `acme/platform-${index}`, lang: "Rust", modularity: 0.6,
+    })),
     "/api/repositories/chrome-repo/history": {
       repository_id: "chrome-repo", name: repo, current_core_revision: null, status: null,
       actions: { reopen: open, reindex: { method: "POST", path: "/api/index" } },
@@ -168,6 +168,18 @@ try {
             await header.getByRole("button", { name: "Add repository" }).click();
             await page.locator(host === "personal" ? "dialog[data-personal-add][open]" : 'dialog[data-add-state="empty"][open]').waitFor();
           }
+          await page.goto(base + "/");
+          const rows = page.locator("[data-catalogue-row]");
+          await rows.nth(26).waitFor();
+          const main = page.locator("[data-ui-shell] > main");
+          await main.evaluate(element => element.scrollTo(0, element.scrollHeight));
+          await page.waitForFunction(() => document.querySelector("[data-ui-shell] > main").scrollTop > 0);
+          assert.equal(await page.evaluate(() => window.scrollY), 0, "the document must not scroll behind the app shell");
+          assert.equal(await header.evaluate(element => element.getBoundingClientRect().top), 0, "the shared header must remain pinned while the main scroller moves");
+          await rows.first().getByRole("link", { name: "View repository " + repo }).click();
+          await page.locator("[data-snapshot-row]").first().waitFor();
+          assert.equal(await page.locator("[data-ui-shell] > main").evaluate(element => element.scrollTop), 0, "route changes must reset the main scroller");
+          assert.equal(await header.evaluate(element => element.getBoundingClientRect().top), 0, "the shared header must remain pinned after a route change");
         }
         await page.goto(base + "/acme/platform");
         await page.getByText("couldn't load acme/platform.", { exact: true }).waitFor();
