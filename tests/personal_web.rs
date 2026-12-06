@@ -898,6 +898,8 @@ fn real_local_repository_add_poll_done() {
     assert_eq!(status, 200, "{freshness}");
     assert_eq!(freshness["state"], "complete", "{freshness}");
     assert_eq!(freshness["retryable"], false, "{freshness}");
+    assert_eq!(freshness["commits_behind"], 0, "{freshness}");
+    assert!(freshness["snapshot_age_seconds"].is_u64(), "{freshness}");
 }
 /// Index two commits of a tiny repository through the CLI, then compare them
 /// through the web routes against the retained base snapshot.

@@ -53,18 +53,50 @@ pub struct Library {
     pub store: Store,
 }
 
-pub(crate) fn selected_freshness(
-    status: &serde_json::Value,
-    selected_commit: &str,
-) -> &'static str {
-    if status["freshness"].as_str() == Some("missing") {
-        return "missing";
+pub(crate) struct SnapshotStatus {
+    pub head: Option<String>,
+    dirty: Option<bool>,
+    pub freshness: &'static str,
+    pub commits_behind: Option<u32>,
+    pub snapshot_age_seconds: Option<u32>,
+}
+
+impl SnapshotStatus {
+    pub(crate) fn notice(&self, repo: &Repository, snapshot: &PersonalSnapshot) -> String {
+        let Self {
+            dirty,
+            freshness,
+            commits_behind,
+            snapshot_age_seconds,
+            ..
+        } = self;
+        format!(
+            "{}: snapshot {} at {}; freshness={} dirty={} commits_behind={} snapshot_age_seconds={}",
+            repo.name,
+            snapshot.id,
+            snapshot.commit,
+            freshness,
+            json!(dirty),
+            commits_behind.map_or_else(|| "unknown".into(), |count| count.to_string()),
+            snapshot_age_seconds.map_or_else(|| "unknown".into(), |age| age.to_string()),
+        )
     }
-    if status["checkout_commit"].as_str() == Some(selected_commit) {
-        "fresh"
-    } else {
-        "stale"
+}
+
+fn commits_behind(path: &Path, base: &str, head: &str) -> Option<u32> {
+    // A shallow graph can return a plausible but incomplete count.
+    if git(path, &["rev-parse", "--is-shallow-repository"])
+        .ok()?
+        .as_str()
+        != "false"
+    {
+        return None;
     }
+    let range = format!("{base}..{head}");
+    git(path, &["rev-list", "--count", &range, "--"])
+        .ok()?
+        .parse()
+        .ok()
 }
 
 pub(crate) fn private(path: &Path) -> Result<()> {
@@ -508,8 +540,10 @@ impl Library {
         }
         Ok(())
     }
-    pub fn status(&self, repo: &Repository) -> Result<serde_json::Value> {
-        let latest = self.store.personal_history(&repo.id)?.into_iter().next();
+    pub(crate) fn index_attempt(
+        &self,
+        repo: &Repository,
+    ) -> Result<Option<(String, Option<String>)>> {
         let mut attempt = self.store.personal_attempt(&repo.id)?;
         if let Some((state, error)) = attempt.as_mut() {
             if state == "running" && self.writer_interrupted(repo) {
@@ -517,11 +551,33 @@ impl Library {
                 *error = Some("interrupted writer; retry refresh".into());
             }
         }
-        let (head, dirty) = if repo.kind == "local" && Path::new(&repo.location).exists() {
+        Ok(attempt)
+    }
+
+    pub(crate) fn snapshot_status(
+        &self,
+        repo: &Repository,
+        snapshot: Option<&PersonalSnapshot>,
+    ) -> Result<SnapshotStatus> {
+        self.snapshot_status_with(repo, snapshot, crate::personal_github::head)
+    }
+
+    fn snapshot_status_with(
+        &self,
+        repo: &Repository,
+        snapshot: Option<&PersonalSnapshot>,
+        remote_head: impl FnOnce(&Path, &str) -> Option<String>,
+    ) -> Result<SnapshotStatus> {
+        let local = repo.kind == "local";
+        let checkout = Path::new(&repo.location);
+        let missing = local && !checkout.exists();
+        let (head, dirty) = if missing {
+            (None, None)
+        } else if local {
             (
-                git(Path::new(&repo.location), &["rev-parse", "HEAD^{commit}"]).ok(),
+                git(checkout, &["rev-parse", "HEAD^{commit}"]).ok(),
                 git(
-                    Path::new(&repo.location),
+                    checkout,
                     &[
                         "--no-optional-locks",
                         "status",
@@ -533,20 +589,67 @@ impl Library {
                 .map(|s| !s.is_empty()),
             )
         } else {
-            (repo.observed_head.clone(), None)
+            (remote_head(&self.config.data, &repo.location), None)
         };
-        let freshness = if repo.kind == "local" && !Path::new(&repo.location).exists() {
-            "missing"
-        } else if latest.is_none() {
-            "none"
-        } else if latest.as_ref().map(|s| &s.commit) == head.as_ref() {
-            "fresh"
-        } else {
-            "stale"
+        let freshness = match (snapshot, head.as_deref()) {
+            _ if missing => "missing",
+            (None, _) => "none",
+            (Some(snapshot), Some(head)) if snapshot.commit == head => "fresh",
+            (Some(_), None) if !local => "unknown",
+            _ => "stale",
         };
-        Ok(
-            json!({"repository":repo,"snapshot":latest,"checkout_commit":head,"dirty":dirty,"freshness":freshness,"attempt":attempt}),
-        )
+        let commits_behind = match (snapshot, head.as_deref()) {
+            (Some(snapshot), Some(head)) if snapshot.commit == head => Some(0),
+            (Some(snapshot), Some(head)) if local => {
+                commits_behind(checkout, &snapshot.commit, head)
+            }
+            (Some(snapshot), Some(head)) if crate::source::valid_commit(&snapshot.commit) => {
+                commits_behind(
+                    &self.repo_dir(repo).join("checkout"),
+                    &snapshot.commit,
+                    head,
+                )
+                .or_else(|| {
+                    crate::personal_github::compare(&repo.location, &snapshot.commit, head)
+                        .and_then(|count| count.try_into().ok())
+                })
+            }
+            _ => None,
+        };
+        let snapshot_age_seconds = match snapshot {
+            Some(snapshot) => self.store.snapshot_age_seconds(&snapshot.indexed_at)?,
+            None => None,
+        };
+        Ok(SnapshotStatus {
+            head,
+            dirty,
+            freshness,
+            commits_behind,
+            snapshot_age_seconds,
+        })
+    }
+
+    pub fn status(&self, repo: &Repository) -> Result<serde_json::Value> {
+        self.status_with(repo, crate::personal_github::head)
+    }
+
+    fn status_with(
+        &self,
+        repo: &Repository,
+        remote_head: impl FnOnce(&Path, &str) -> Option<String>,
+    ) -> Result<serde_json::Value> {
+        let latest = self.store.personal_history(&repo.id)?.into_iter().next();
+        let status = self.snapshot_status_with(repo, latest.as_ref(), remote_head)?;
+        Ok(json!({
+            "repository": repo,
+            "snapshot": latest,
+            "checkout_commit": status.head,
+            "dirty": status.dirty,
+            "freshness": status.freshness,
+            "commits_behind": status.commits_behind,
+            "snapshot_age_seconds": status.snapshot_age_seconds,
+            "attempt": self.index_attempt(repo)?,
+        }))
     }
 }
 
@@ -595,15 +698,8 @@ pub fn resolve_map(
     let library = Library::open_for_query(data)?;
     let repo = library.resolve(repo)?;
     let selected = library.snapshot(&repo, commit, snapshot)?;
-    let status = library.status(&repo)?;
-    eprintln!(
-        "{}: snapshot {} at {}; freshness={} dirty={}",
-        repo.name,
-        selected.id,
-        selected.commit,
-        selected_freshness(&status, &selected.commit),
-        status["dirty"]
-    );
+    let status = library.snapshot_status(&repo, Some(&selected))?;
+    eprintln!("{}", status.notice(&repo, &selected));
     Ok(selected.map_path)
 }
 
@@ -670,16 +766,94 @@ mod tests {
     use crate::service::{config::ServeConfig, store::PersonalSnapshot};
 
     #[test]
-    fn freshness_uses_the_selected_snapshot_commit() {
-        let status = json!({"checkout_commit": "current", "freshness": "fresh"});
-        assert_eq!(selected_freshness(&status, "current"), "fresh");
-        assert_eq!(selected_freshness(&status, "older"), "stale");
+    fn github_freshness_uses_live_head_and_never_falls_back_to_the_observation() {
+        let (dir, library, _) = library_with_history();
+        let mut repo = repo(
+            "example-org/example-repo",
+            "github.com/example-org/example-repo",
+        );
+        repo.id = "github-fixture".into();
+        repo.kind = "github".into();
+        library.store.register(&repo).unwrap();
+        let checkout = library.repo_dir(&repo).join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        git(&checkout, &["init", "--quiet"]).unwrap();
+        let commit = || {
+            git(
+                &checkout,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "fixture commit",
+                ],
+            )
+            .unwrap();
+            git(&checkout, &["rev-parse", "HEAD"]).unwrap()
+        };
+        let old = commit();
+        library.store.observe(&repo.id, &old).unwrap();
+        repo = library.resolve(Some(&repo.name)).unwrap();
+        library.store.personal_begin(&repo.id, "snapshot").unwrap();
+        library
+            .store
+            .personal_finish(
+                "snapshot",
+                Ok(&PersonalSnapshot {
+                    id: "snapshot".into(),
+                    repository: repo.id.clone(),
+                    commit: old.clone(),
+                    map_path: dir.path().join("map.json"),
+                    source_path: checkout.clone(),
+                    indexed_at: String::new(),
+                }),
+            )
+            .unwrap();
+        let probe = |root: &Path, _: &str| {
+            crate::personal_github::remote_head(root, checkout.to_str().unwrap())
+        };
+        let fresh = library.status_with(&repo, probe).unwrap();
+        assert_eq!(fresh["freshness"], "fresh");
+        assert_eq!(fresh["commits_behind"], 0);
+        assert!(fresh["snapshot_age_seconds"].is_u64());
+        commit();
+        let new = commit();
+        let stale = library.status_with(&repo, probe).unwrap();
+        assert_eq!(stale["freshness"], "stale");
+        assert_eq!(stale["checkout_commit"], new);
+        assert_eq!(stale["repository"]["observed_head"], old);
+        assert_eq!(stale["commits_behind"], 2);
+        let snapshot = library.snapshot(&repo, None, None).unwrap();
+        let status = library
+            .snapshot_status_with(&repo, Some(&snapshot), probe)
+            .unwrap();
+        assert!(status
+            .notice(&repo, &snapshot)
+            .contains("freshness=stale dirty=null commits_behind=2"));
+
+        std::fs::rename(&checkout, dir.path().join("unavailable")).unwrap();
+        let unknown = library.status_with(&repo, probe).unwrap();
+        assert_eq!(unknown["freshness"], "unknown");
+        assert!(unknown["checkout_commit"].is_null());
+        assert!(unknown["commits_behind"].is_null());
+        assert!(unknown["snapshot_age_seconds"].is_u64());
     }
 
     #[test]
     fn freshness_preserves_missing_checkout_label() {
-        let status = json!({"checkout_commit": null, "freshness": "missing"});
-        assert_eq!(selected_freshness(&status, "older"), "missing");
+        let (dir, library, mut repo) = library_with_history();
+        repo.location = dir.path().join("missing").to_string_lossy().into_owned();
+        let status = library
+            .status_with(&repo, |_, _| panic!("local checkout made a remote probe"))
+            .unwrap();
+        assert_eq!(status["freshness"], "missing");
+        assert!(status["dirty"].is_null());
     }
 
     fn library_with_history() -> (tempfile::TempDir, Library, Repository) {

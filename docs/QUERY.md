@@ -3,7 +3,9 @@
 `tolmap overview`, `where`, `deps` and `route` answer small structural questions
 from an existing local or CI-built map. They do not index, refresh, read a
 checkout contents for extraction, access the hub or make model calls. Registered
-queries may inspect Git status to disclose stale/dirty state on stderr. Issue #303 defines this slice.
+queries report snapshot age, freshness, commits behind and dirty state on stderr.
+GitHub registrations check the live default-branch HEAD with a short timeout.
+See [LOCAL.md](LOCAL.md) for field definitions.
 
 ```sh
 tolmap overview --map out
@@ -18,7 +20,7 @@ tolmap route src/main.rs src/schema.rs --map data/tolmap.json
 All commands select a registered repository with `--repo NAME`, or infer the
 nearest registered checkout containing the current directory. Exact names win;
 unique short names are accepted, and ambiguity lists names and IDs. Reads use
-the latest successful publication, never index or fetch. `--commit SHA` selects
+the latest successful publication. `--commit SHA` selects
 a retained commit/prefix and uses its latest snapshot; `--snapshot ID` selects
 an exact retained snapshot. `--map <file-or-directory>` remains an explicit input and
 conflicts with repository/commit/snapshot selectors. All accept `--format json|text`

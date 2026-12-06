@@ -23,6 +23,15 @@ pub struct PersonalSnapshot {
 }
 
 impl Store {
+    pub(crate) fn snapshot_age_seconds(&self, indexed_at: &str) -> Result<Option<u32>> {
+        let seconds: Option<i64> = self.conn.lock().unwrap().query_row(
+            "SELECT max(0, unixepoch('now') - unixepoch(?1))",
+            [indexed_at],
+            |row| row.get(0),
+        )?;
+        Ok(seconds.and_then(|seconds| seconds.try_into().ok()))
+    }
+
     pub fn personal_snapshot(&self, id: &str) -> Result<Option<PersonalSnapshot>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row("SELECT id,repository,commit_sha,map_path,source_path,indexed_at FROM personal_snapshots WHERE id=?1", [id], |r| Ok(PersonalSnapshot { id:r.get(0)?, repository:r.get(1)?, commit:r.get(2)?, map_path:PathBuf::from(r.get::<_,String>(3)?), source_path:PathBuf::from(r.get::<_,String>(4)?), indexed_at:r.get(5)? })).optional_context()

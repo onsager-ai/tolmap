@@ -4,6 +4,7 @@ use std::{
     io::{Read, Write},
     path::Path,
     process::{Command, Output, Stdio},
+    time::{Duration, Instant},
 };
 
 const ACCESS_ERROR: &str = "GitHub access failed; configure a git credential helper or run gh auth login externally, check repository access, then retry";
@@ -48,15 +49,27 @@ fn helper_command(program: &str) -> Command {
     command
 }
 
-fn exchange(mut command: Command, input: &[u8]) -> Result<Output> {
+fn exchange(command: Command, input: &[u8]) -> Result<Output> {
+    let own_group = std::env::var_os("TOLMAP_GITHUB_HEAD_PROBE").is_none();
+    bounded_output(command, input, Duration::from_secs(15), own_group)
+}
+
+fn bounded_output(
+    mut command: Command,
+    input: &[u8],
+    timeout: Duration,
+    own_group: bool,
+) -> Result<Output> {
     use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    if own_group {
+        command.process_group(0);
+    }
     let mut child = command
-        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .context("credential provider unavailable")?;
+        .context("GitHub subprocess unavailable")?;
     let pid = child.id();
     let mut stdin = child.stdin.take();
     let mut stdout = child.stdout.take().unwrap();
@@ -66,18 +79,15 @@ fn exchange(mut command: Command, input: &[u8]) -> Result<Output> {
             ensure!(
                 flags >= 0
                     && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0,
-                "credential pipe unavailable"
+                "GitHub subprocess pipe unavailable"
             );
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = Instant::now() + timeout;
         let mut written = 0;
         let mut bytes = Vec::new();
         let mut eof = false;
         loop {
-            ensure!(
-                std::time::Instant::now() < deadline,
-                "credential provider timed out"
-            );
+            ensure!(Instant::now() < deadline, "GitHub subprocess timed out");
             if let Some(pipe) = stdin.as_mut() {
                 match pipe.write(&input[written..]) {
                     Ok(n) => written += n,
@@ -94,7 +104,10 @@ fn exchange(mut command: Command, input: &[u8]) -> Result<Output> {
                     Ok(0) => eof = true,
                     Ok(n) => {
                         bytes.extend_from_slice(&buffer[..n]);
-                        ensure!(bytes.len() <= 64 * 1024, "credential response too large");
+                        ensure!(
+                            bytes.len() <= 64 * 1024,
+                            "GitHub subprocess response too large"
+                        );
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(error) => return Err(error.into()),
@@ -129,8 +142,12 @@ fn exchange(mut command: Command, input: &[u8]) -> Result<Output> {
         }
     })();
     if result.is_err() {
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
+        if own_group {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        } else {
+            let _ = child.kill();
         }
         let _ = child.wait();
     }
@@ -234,6 +251,50 @@ fn attempt(mut run: impl FnMut(bool) -> Result<Output>) -> Result<(Output, bool)
     let authenticated = run(true).context(ACCESS_ERROR)?;
     ensure!(authenticated.status.success(), ACCESS_ERROR);
     Ok((authenticated, true))
+}
+
+pub(crate) fn head(root: &Path, location: &str) -> Option<String> {
+    let url = format!("https://{location}.git");
+    remote_head(root, &url)
+}
+
+pub(super) fn remote_head(root: &Path, url: &str) -> Option<String> {
+    // Git asks the existing credential helper only when the server requires it.
+    // Bound the whole subprocess group, including DNS and credential lookup.
+    let mut git = command(root, true).ok()?;
+    git.env("TOLMAP_GITHUB_HEAD_PROBE", "1")
+        .args(["ls-remote", "--exit-code", "--", url, "HEAD"]);
+    let output = bounded_output(git, b"", Duration::from_secs(3), true).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let advertised = std::str::from_utf8(&output.stdout).ok()?;
+    let commit = advertised
+        .lines()
+        .find_map(|line| line.strip_suffix("\tHEAD"))?;
+    crate::source::valid_commit(commit).then(|| commit.to_owned())
+}
+
+pub(crate) fn compare(location: &str, base: &str, head: &str) -> Option<u64> {
+    let repository = location.strip_prefix("github.com/")?;
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(2)))
+        .build();
+    let response = ureq::Agent::new_with_config(config)
+        .get(format!(
+            "https://api.github.com/repos/{repository}/compare/{base}...{head}?per_page=1"
+        ))
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .ok()?
+        .body_mut()
+        .with_config()
+        .limit(1024 * 1024)
+        .read_to_string()
+        .ok()?;
+    // GitHub reports how many commits HEAD is ahead of the snapshot, including
+    // when the histories diverge. The count is independent of page size.
+    serde_json::from_str::<serde_json::Value>(&response).ok()?["ahead_by"].as_u64()
 }
 
 pub fn acquire(root: &Path, path: &Path, location: &str) -> Result<()> {
