@@ -120,6 +120,9 @@ pub struct HostProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub onboarding: Option<HostOnboarding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub embedded: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, TS)]

@@ -303,8 +303,10 @@ OSS Home keeps the “Map a codebase” introduction, a labelled 16 px mono GitH
 URL field and “Map it”, followed by the repository catalogue in a 640 px column.
 Its controls use the compact sizes below.
 
-Hosted Home is the repository list. In all profiles, Home, repository pages,
+Hosted Home is the repository list. By default, Home, repository pages,
 progress and maps share the app header with a home link and theme control.
+With the [embedded profile option](HOST_PROFILE.md), the host provides the
+layout and header around those routes.
 Hosted profiles also show the workspace name, compact “Add repository” and a ⋯ account menu
 built from advertised actions (Connections, Settings, Sign out).
 On narrow phones the header uses an accessible + add button; the workspace

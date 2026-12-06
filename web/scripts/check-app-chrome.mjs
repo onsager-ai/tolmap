@@ -47,6 +47,7 @@ const profiles = {
     onboarding,
   },
 };
+profiles.embedded = { ...profiles.hosted, embedded: true };
 
 const viewports = {
   phone: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 },
@@ -110,7 +111,14 @@ async function installFixtures(context, host, mapResponse) {
       const response = await route.fetch();
       const hostTag = '<script id="tolmap-host" type="application/json">' + JSON.stringify(profile) + "</script>";
       const personalTag = host === "personal" ? '<meta name="tolmap-personal" content="1">' : "";
-      const body = (await response.text()).replace("</head>", personalTag + hostTag + "</head>");
+      let body = (await response.text()).replace("</head>", personalTag + hostTag + "</head>");
+      if (profile.embedded) {
+        body = body.replace('<div id="root"></div>', `
+          <div style="display:flex;flex-direction:column;height:100%;background:var(--chrome);color:var(--on)">
+            <header data-test-host-header style="padding:16px;border-bottom:1px solid var(--rule)">Acme</header>
+            <main id="root" style="flex:1;min-height:0;position:relative;overflow:auto"></main>
+          </div>`);
+      }
       return route.fulfill({ response, body });
     }
     return route.continue();
@@ -123,6 +131,7 @@ async function assertChrome(page, host) {
   const main = root.locator(":scope > main");
   const nav = header.getByRole("navigation", { name: "Primary" });
   await nav.getByRole("link", { name: "tolmap home" }).waitFor();
+  assert.equal(await root.count(), 1);
   assert.equal(await page.locator("[data-app-shell]").count(), 1);
   assert.equal(await page.getByRole("main").count(), 1);
   assert.equal(await main.locator("[data-ui-topbar], [data-ui-navigation], [data-theme-toggle]").count(), 0);
@@ -131,6 +140,26 @@ async function assertChrome(page, host) {
   assert.equal(await header.getByLabel("Account menu").count(), Number(host === "hosted"));
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "page overflows horizontally");
   return header;
+}
+
+async function assertEmbeddedChrome(page) {
+  assert.equal(await page.locator("[data-ui-shell], [data-app-shell]").count(), 0);
+  await page.locator("[data-test-host-header]").waitFor();
+  assert.equal(await page.getByRole("main").count(), 1, "the host owns the main landmark");
+}
+
+async function checkEmbeddedMap(page, viewport) {
+  await page.getByRole("link", { name: "Open latest map for " + repo, exact: true }).click();
+  await page.waitForURL(url => url.pathname === mapPath("embedded"));
+  await page.locator(mapView).first().waitFor();
+  await assertEmbeddedChrome(page);
+  const mount = await page.locator("#root").boundingBox();
+  const map = page.locator(viewport === "phone" ? "[data-phone-shell]" : "[data-map-area]");
+  assert.deepEqual(await map.boundingBox(), mount, "the map fills the host's content area");
+  await page.goBack();
+  await page.waitForURL(url => url.pathname === "/");
+  await page.locator("[data-catalogue-row]").first().waitFor();
+  await assertEmbeddedChrome(page);
 }
 
 async function checkMapNavigation(page, host, viewport, mapResponse, topInset) {
@@ -282,14 +311,19 @@ try {
           await page.goto(base + path);
           await page.locator(ready).first().waitFor();
           if (revision === "head") {
-            await assertChrome(page, host);
+            if (host === "embedded") await assertEmbeddedChrome(page);
+            else await assertChrome(page, host);
             if (name === "reserved") assert.equal(await page.locator("h1").textContent(), "/settings");
           }
           const image = [host, viewport, colorScheme, name].join("-") + ".png";
           await page.screenshot({ path: out + "/" + image, animations: "disabled" });
           captures.push({ host, viewport: options.viewport, colorScheme, topInset, path, image });
         }
-        if (revision === "head") {
+        if (revision === "head" && host === "embedded") {
+          await page.goto(base + "/");
+          await checkEmbeddedMap(page, viewport);
+        }
+        if (revision === "head" && host !== "embedded") {
           const header = await assertChrome(page, host);
           // The same header survives a route transition via its primary link.
           await header.evaluate(element => element.setAttribute("data-navigation-probe", ""));
@@ -328,7 +362,10 @@ try {
         }
         await page.goto(base + "/acme/missing");
         await page.getByText("couldn't load acme/missing.", { exact: true }).waitFor();
-        if (revision === "head") await assertChrome(page, host);
+        if (revision === "head") {
+          if (host === "embedded") await assertEmbeddedChrome(page);
+          else await assertChrome(page, host);
+        }
         await context.close();
       }
     }
