@@ -181,7 +181,7 @@ export function MapView() {
 
   // ---------- the phone shell (docs/UX.md §3) ----------
   const router = useRouter();
-  const metrics = usePhoneMetrics();
+  const metrics = usePhoneMetrics(mapAreaRef, narrow && !!doc && !isLoading && !isError);
   const safeArea: SafeArea = { top: metrics.safeTop, right: metrics.safeRight ?? 0, bottom: metrics.safeBottom, left: metrics.safeLeft ?? 0 };
   const previousDesktopWidth = useRef(metrics.width);
   useEffect(() => {
@@ -892,6 +892,7 @@ export function MapView() {
       if (search.read) return;
       if (e.defaultPrevented) return;
       const t = e.target as HTMLElement | null;
+      if (e.key === "Enter" && t?.closest("a[href], button, summary")) return;
       const focus: DesktopFocusScope = t?.closest("[data-desktop-search], [data-search-palette]")
         ? "palette"
         : t?.closest('[role="menu"]')
@@ -1281,7 +1282,7 @@ export function MapView() {
       data-desktop-shell
       data-profile={profile}
       data-touch={touch ? "" : undefined}
-      className={`relative h-full overflow-hidden bg-[var(--canvas)]${isFullscreen ? " fixed inset-0 z-50" : ""}`}
+      className={`h-full overflow-hidden bg-[var(--canvas)] ${isFullscreen ? "fixed inset-0 z-50" : "relative"}`}
     >
       {mapCanvas}
       {sourceReader}

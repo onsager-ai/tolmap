@@ -5265,10 +5265,7 @@ async function checkThemeToggleCycles(browser, base, profile) {
   await page.waitForSelector("svg.map-svg path.hit");
 
   if (profile.isMobile) {
-    // docs/UX.md §4.6 / principle 4: on a phone the theme control is the
-    // Layers sheet's System / Light / Dark segmented control, not a cycle
-    // button in a top bar (there is none).
-    report((await page.locator("[data-theme-toggle]").count()) === 0, `${label}: no top-bar theme toggle on a phone`);
+    report((await page.locator("[data-app-shell] [data-theme-toggle]").count()) === 1, `${label}: the shared header owns the top-bar theme toggle`);
     await openLayersSheet(page);
     const seg = page.locator("[data-theme-segmented]");
     report((await seg.count()) === 1, `${label}: the Layers sheet carries the Appearance control`);
@@ -5586,14 +5583,15 @@ async function checkPhoneShellChrome(browser, base, profile) {
   const label = `phone shell chrome and sheet detents (dify) / ${profile.name} ${profile.viewport.width}x${profile.viewport.height}`;
   console.log(`\n${label}`);
   const { context, page } = await phonePage(browser, profile);
-  const { width: W, height: H } = profile.viewport;
+  const { width: W } = profile.viewport;
   await page.goto(`${base}/langgenius/dify`, { waitUntil: "domcontentloaded" });
   await page.waitForSelector("svg.map-svg path.hit");
   await page.waitForTimeout(700);
 
+  const map = await page.locator("[data-phone-shell]").boundingBox();
   const pill = await page.locator("[data-search-pill]").boundingBox();
-  report(!!pill && Math.abs(pill.y - 12) <= 1 && Math.abs(pill.height - 48) <= 1 && Math.abs(pill.x - 12) <= 1 && Math.abs(pill.x + pill.width - (W - 12)) <= 1,
-    `${label}: a 48 px search pill, 12 px from the top and the sides`, JSON.stringify(pill));
+  report(!!pill && Math.abs(pill.y - map.y - 12) <= 1 && Math.abs(pill.height - 48) <= 1 && Math.abs(pill.x - 12) <= 1 && Math.abs(pill.x + pill.width - (W - 12)) <= 1,
+    `${label}: a 48 px search pill, 12 px from the top and sides of the map`, JSON.stringify(pill));
   const pillText = await page.locator("[data-search-pill]").innerText();
   const switchRepo = await page.locator("[data-search-pill] button[data-switch-repo]").evaluateAll((els) => els.map((el) => {
     const r = el.getBoundingClientRect();
@@ -5611,8 +5609,8 @@ async function checkPhoneShellChrome(browser, base, profile) {
     `${label}: no fullscreen button, old top bar, drawer, legend or chip on the phone map`);
 
   const peek = await sheetVisibleHeight(page);
-  const half = Math.min(480, Math.round(H * 0.57));
-  const full = H - (12 + 48 + 8);
+  const half = Math.min(480, Math.round(map.height * 0.57));
+  const full = map.height - (12 + 48 + 8);
   report((await sheetDetent(page)) === "peek" && Math.abs(peek - 156) <= 1, `${label}: the sheet opens at Peek, 156 px (no bottom safe inset here)`, `shown=${peek}`);
   const overviewHeadline = page.locator('[data-sheet-card="overview"] [data-overview-headline] h3');
   const headlineMetrics = await overviewHeadline.evaluate((el) => ({
@@ -5933,8 +5931,9 @@ async function checkPhoneRepoSheet(browser, base, profile) {
   report(sheet.expanded === "true", `${label}: the pill's repository button says the sheet is open`);
   const vw = profile.viewport.width;
   const vh = profile.viewport.height;
+  const map = await page.locator("[data-phone-shell]").boundingBox();
   report(
-    profile.landscape ? sheet.box.left === 0 && sheet.box.top === 0 && sheet.box.bottom === vh && sheet.box.right <= 400 : sheet.box.left === 0 && sheet.box.right === vw && sheet.box.bottom === vh,
+    profile.landscape ? sheet.box.left === 0 && sheet.box.top === Math.round(map.y) && sheet.box.bottom === vh && sheet.box.right <= 400 : sheet.box.left === 0 && sheet.box.right === vw && sheet.box.bottom === vh,
     `${label}: it opens as ${profile.landscape ? "a left panel, full height (§9)" : "a bottom sheet"}`,
     JSON.stringify(sheet.box),
   );
@@ -6762,11 +6761,12 @@ async function checkProfileLayout(browser, base, profile) {
   report(got === profile.expect, `${label}: the page chose the ${profile.expect} layout (§9)`, String(got));
   report(fitsWithinRect(await districtUnionBox(page), await mapFrameRect(page)), `${label}: the opening fit lies within the safe rect`);
   if (profile.expect === "landscape") {
+    const map = await page.locator("[data-phone-shell]").boundingBox();
     const sheet = await page.locator("[data-side-sheet]").boundingBox();
     const pill = await page.locator("[data-search-pill]").boundingBox();
     const column = await page.locator("[data-control-column]").boundingBox();
-    report(!!sheet && Math.abs(sheet.x) <= 1 && Math.abs(sheet.width - 360) <= 1 && Math.abs(sheet.height - vh) <= 1,
-      `${label}: the sheet is a 360 px side sheet on the left, full height`, JSON.stringify(sheet));
+    report(!!sheet && Math.abs(sheet.x) <= 1 && Math.abs(sheet.width - 360) <= 1 && Math.abs(sheet.height - map.height) <= 1,
+      `${label}: the 360 px side sheet spans the height of the map`, JSON.stringify(sheet));
     report(!!pill && !!sheet && pill.x >= sheet.x + sheet.width && pill.x + pill.width <= vw && pill.height === 48,
       `${label}: the search pill sits over the map beside the sheet, as in portrait`, JSON.stringify(pill));
     report(!!column && column.x + column.width <= vw - 11 && column.y + column.height <= vh && (await page.locator("[data-side-toggle]").count()) === 1,
@@ -6787,17 +6787,18 @@ async function checkProfileLayout(browser, base, profile) {
   }
 
   const shell = await page.locator("[data-desktop-shell]").boundingBox();
+  const header = await page.locator("[data-app-shell]").boundingBox();
   const command = await page.locator("[data-command-bar]").boundingBox();
   const actions = await page.locator("[data-desktop-actions]").boundingBox();
   const panel = page.locator("[data-desktop-panel]");
   const panelBox = await panel.boundingBox();
   const startsOpen = vw >= 900;
-  report(!!shell && shell.x === 0 && shell.y === 0 && Math.abs(shell.width - vw) <= 1 && Math.abs(shell.height - vh) <= 1,
-    `${label}: the desktop/tablet shell fills the viewport`, JSON.stringify(shell));
-  report(!!command && Math.abs(command.height - 44) <= 1 && Math.abs(command.x - 16) <= 1 && Math.abs(command.y - 16) <= 1,
-    `${label}: the command bar is 44 px at the 16 px safe inset`, JSON.stringify(command));
-  report(!!actions && Math.abs(actions.y - 16) <= 1 && actions.x + actions.width <= vw - 15,
-    `${label}: the action group sits at the top right`, JSON.stringify(actions));
+  report(!!shell && shell.x === 0 && shell.y === header.y + header.height && Math.abs(shell.width - vw) <= 1 && Math.abs(shell.y + shell.height - vh) <= 1,
+    `${label}: the desktop/tablet map fills the viewport below the shared header`, JSON.stringify(shell));
+  report(!!command && Math.abs(command.height - 44) <= 1 && Math.abs(command.x - 16) <= 1 && Math.abs(command.y - shell.y - 16) <= 1,
+    `${label}: the command bar is 44 px at the 16 px map inset`, JSON.stringify(command));
+  report(!!actions && Math.abs(actions.y - shell.y - 16) <= 1 && actions.x + actions.width <= vw - 15,
+    `${label}: the action group sits at the top right of the map`, JSON.stringify(actions));
   report((await page.locator('[data-top-bar], aside[data-rail], [data-rail], [data-inspector], [data-quality-strip]').count()) === 0,
     `${label}: no old top bar, rail, inspector or quality strip remains in the desktop DOM`);
   report((await panel.getAttribute("aria-hidden")) === String(!startsOpen),
@@ -6811,7 +6812,7 @@ async function checkProfileLayout(browser, base, profile) {
   if (profile.expect === "tablet") {
     report(await page.locator("[data-desktop-shell]").getAttribute("data-touch") === "", `${label}: tablet chrome declares touch targets`);
     if (startsOpen) {
-      const targets = await page.locator('[data-command-bar] [data-wordmark], [data-repo-switcher], [data-layer-segmented] button, [data-action-buttons] button, [data-map-controls] button, [data-hide-panel], [data-index-tab], [data-district-index-row]')
+      const targets = await page.locator('[data-ui-navigation] a, [data-repo-switcher], [data-layer-segmented] button, [data-action-buttons] button, [data-map-controls] button, [data-hide-panel], [data-index-tab], [data-district-index-row]')
         .evaluateAll((els) => els.map((el) => ({ what: el.getAttribute("aria-label") ?? el.textContent?.trim().slice(0, 16), h: Math.round(el.getBoundingClientRect().height) })));
       report(targets.length >= 15 && targets.every((t) => t.h >= 44), `${label}: tablet chrome and panel targets are at least 44 px`, JSON.stringify(targets.filter((t) => t.h < 44)));
     } else {
@@ -6885,7 +6886,7 @@ async function checkProfileLayout(browser, base, profile) {
       `${label}: tapping a file produces its card`, `expected=${ft.file} url=${page.url()}`);
     const openedPanel = await page.locator("[data-desktop-panel]").boundingBox();
     const safe = await mapFrameRect(page, "safe");
-    report(!!openedPanel && Math.abs(openedPanel.width - 360) <= 1 && Math.abs(openedPanel.x - 16) <= 1 && Math.abs(openedPanel.y - 72) <= 1,
+    report(!!openedPanel && Math.abs(openedPanel.width - 360) <= 1 && Math.abs(openedPanel.x - 16) <= 1 && Math.abs(openedPanel.y - shell.y - 72) <= 1,
       `${label}: the selection card is in the 360 px floating panel at 16/72 px`, JSON.stringify(openedPanel));
     report(!!openedPanel && safe[0] >= openedPanel.x + openedPanel.width + 23,
       `${label}: the fit rectangle reserves the open panel and its gap`, JSON.stringify(safe));
@@ -6989,7 +6990,7 @@ async function checkRepoSelectCounts(browser, base) {
   report((await menu.count()) === 0 && await page.evaluate(() => document.activeElement?.matches("[data-repo-switcher]") ?? false),
     `${label}: Escape closes the menu and returns focus to its button`);
   // The wordmark and menu's Home action both lead to the repository form.
-  report((await page.locator("a[data-wordmark]").getAttribute("href")) === "/", `${label}: the wordmark links Home`);
+  report((await page.locator("[data-ui-navigation] a").getAttribute("href")) === "/", `${label}: the shared wordmark links Home`);
   await switcher.click();
   const another = page.locator("[data-repo-map-another]");
   report((await another.count()) === 1 && (await another.getAttribute("href"))?.includes("repo-field"), `${label}: Map another repository targets Home's repository field`);

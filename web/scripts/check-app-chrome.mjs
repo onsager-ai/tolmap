@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // Run the same routes and fixtures against the exact base and head checkouts.
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { gunzipSync } from "node:zlib";
 import { chromium } from "playwright";
+import { settleCamera } from "./camera-settle.mjs";
 
 const [base, revision, sha] = process.argv.slice(2);
 const out = "shots/app-chrome";
@@ -53,6 +55,9 @@ const viewports = {
 const commit = "1".repeat(40);
 const snapshot = { id: "snapshot", commit, indexed_at: indexedAt, files: 42, districts: 5, core_revision: null };
 const open = { method: "GET", path: "/acme/platform?commit=" + commit };
+const mapFixture = JSON.parse(gunzipSync(await readFile(new URL("../check-fixtures/django__django.json.gz", import.meta.url))));
+const mapView = "svg.map-svg path.hit[data-k^='d:']";
+const mapPath = host => host === "personal" ? "/snapshot/snapshot" : "/acme/platform";
 
 async function fixtureJob(state, id, slug) {
   const seed = await fetch(base + "/api/index", {
@@ -70,14 +75,14 @@ async function fixtureJob(state, id, slug) {
 const job = await fixtureJob("read", "chrome-running", repo);
 const failed = await fixtureJob("failed-clone_failed", "chrome-failed", "acme/tools");
 
-async function installFixtures(context, host) {
+async function installFixtures(context, host, mapResponse) {
   const profile = profiles[host];
   const batchApi = profile?.onboarding.batch_progress_path.replace("{batch_id}", "chrome-batch");
   const responses = {
     "/maps/index.json": [],
     "/api/maps": Array.from({ length: 27 }, (_, index) => ({
       ...snapshot, repository_id: index === 0 ? "chrome-repo" : `chrome-repo-${index}`, latest_snapshot_id: "snapshot",
-      slug: index === 0 ? repo : `acme/platform-${index}`, owner: "acme", repo: "platform", label: index === 0 ? repo : `acme/platform-${index}`, lang: "Rust", modularity: 0.6,
+      slug: index === 0 ? (host === "personal" ? "personal/chrome-repo" : repo) : `acme/platform-${index}`, owner: "acme", repo: "platform", label: index === 0 ? repo : `acme/platform-${index}`, lang: "Rust", modularity: 0.6,
     })),
     "/api/repositories/chrome-repo/history": {
       repository_id: "chrome-repo", name: repo, current_core_revision: null, status: null,
@@ -91,6 +96,13 @@ async function installFixtures(context, host) {
   if (batchApi) responses[batchApi] = { batch_id: "chrome-batch", jobs: [job, failed] };
   await context.route("**/*", async route => {
     const path = new URL(route.request().url()).pathname;
+    if (path === "/api/maps" + mapPath(host)) {
+      await mapResponse.pending;
+      return route.fulfill({
+        json: { ...mapFixture, repo },
+        headers: { "x-tolmap-commit": commit, "x-tolmap-repository-id": "chrome-repo" },
+      });
+    }
     if (Object.hasOwn(responses, path)) return route.fulfill({ json: responses[path] });
     if (path === "/api/jobs/chrome-running/events") return route.fulfill({ status: 204 });
     if (profile && route.request().resourceType() === "document") {
@@ -120,6 +132,70 @@ async function assertChrome(page, host) {
   return header;
 }
 
+async function checkMapNavigation(page, host, viewport, mapResponse) {
+  const header = await assertChrome(page, host);
+  const main = page.getByRole("main");
+  await header.evaluate(element => element.dataset.navigationProbe = "");
+  await main.evaluate(element => element.dataset.navigationProbe = "");
+  let release;
+  mapResponse.pending = new Promise(resolve => { release = resolve; });
+  try {
+    const openMap = page.getByRole("link", { name: "Open latest map for " + repo, exact: true });
+    await openMap.press("Enter");
+    await page.waitForURL(url => url.pathname === mapPath(host));
+    await main.locator("[data-load-progress]").waitFor();
+    await assertChrome(page, host);
+  } finally {
+    release();
+    mapResponse.pending = undefined;
+  }
+
+  const canvas = main.locator("svg.map-svg");
+  await main.locator(mapView).first().waitFor();
+  await canvas.evaluate(element => element.setAttribute("data-navigation-probe", ""));
+  const probe = main.locator("svg.map-svg[data-navigation-probe]");
+  const geometry = () => probe.locator("path.hit[data-k^='d:']").evaluateAll(paths => paths.map(path => path.getAttribute("d")));
+  const fitted = await geometry();
+  await main.getByRole("button", { name: "Zoom in", exact: true }).click();
+  await settleCamera(page);
+  const camera = await geometry();
+  assert.notDeepEqual(camera, fitted, "the map is zoomed before shell interactions");
+  const theme = header.locator("[data-theme-toggle]");
+  await theme.press("Space");
+  assert.equal(await theme.getAttribute("data-theme-choice"), "light");
+  assert.ok(await theme.evaluate(element => element === document.activeElement));
+  if (viewport === "phone") {
+    const search = main.locator("[data-open-search]");
+    await search.press("Enter");
+    await main.getByRole("button", { name: "Close search" }).click();
+    await page.waitForFunction(() => document.activeElement?.matches("[data-open-search]"));
+    await main.locator("[data-switch-repo]").click();
+    await main.getByRole("button", { name: "Close repositories" }).click();
+  } else {
+    const switcher = main.locator("[data-repo-switcher]");
+    await switcher.press("Enter");
+    await main.getByRole("menu", { name: "Mapped repositories" }).waitFor();
+    await page.keyboard.press("Escape");
+    assert.ok(await switcher.evaluate(element => element === document.activeElement), "Escape restores map menu focus");
+  }
+  if (host !== "oss") {
+    await header.getByRole("button", { name: "Add repository" }).click();
+    await page.getByRole("dialog", { name: "Add repository" })
+      .getByRole("button", { name: "Close add repository" }).click();
+  }
+  assert.deepEqual(await geometry(), camera, "shell interactions preserve the camera and the canvas");
+  assert.equal(await page.locator("[data-app-shell][data-navigation-probe], main[data-navigation-probe]").count(), 2);
+  const home = header.getByRole("link", { name: "tolmap home" });
+  await home.press("Enter");
+  await page.waitForURL(url => url.pathname === "/");
+  await page.locator("[data-catalogue-row]").first().waitFor();
+  assert.ok(await home.evaluate(element => element === document.activeElement), "Home retains keyboard focus");
+  await page.goBack();
+  await page.waitForURL(url => url.pathname === mapPath(host));
+  await main.locator(mapView).first().waitFor();
+  assert.equal(await page.locator("[data-app-shell][data-navigation-probe], main[data-navigation-probe]").count(), 2);
+}
+
 await mkdir(out, { recursive: true });
 const captures = [];
 const browser = await chromium.launch();
@@ -128,7 +204,8 @@ try {
     for (const [viewport, options] of Object.entries(viewports)) {
       for (const colorScheme of ["light", "dark"]) {
         const context = await browser.newContext({ ...options, colorScheme, locale: "en-US", timezoneId: "UTC" });
-        await installFixtures(context, host);
+        const mapResponse = {};
+        await installFixtures(context, host, mapResponse);
         const page = await context.newPage();
         await page.clock.setFixedTime(new Date(now));
         for (const [name, path, ready] of [
@@ -137,6 +214,7 @@ try {
           ["index-job", jobPath, '[data-job-state="indexing"]'],
           ["batch", batchPath, host === "oss" ? '[role="alert"]' : "[data-batch-job]"],
           ["reserved", "/settings", "h1"],
+          ["map", mapPath(host), mapView],
         ]) {
           await page.goto(base + path);
           await page.locator(ready).first().waitFor();
@@ -159,6 +237,8 @@ try {
           await page.locator("[data-snapshot-row]").first().waitFor();
           await header.locator("[data-theme-toggle]").click();
           assert.equal(await header.locator("[data-theme-toggle]").getAttribute("data-theme-choice"), "light");
+          await header.locator("[data-theme-toggle]").click(); // dark
+          await header.locator("[data-theme-toggle]").click(); // system
           if (host === "hosted") {
             await header.getByLabel("Account menu").click();
             await header.getByRole("link", { name: "Settings" }).waitFor();
@@ -176,14 +256,16 @@ try {
           await page.waitForFunction(() => document.querySelector("[data-ui-shell] > main").scrollTop > 0);
           assert.equal(await page.evaluate(() => window.scrollY), 0, "the document must not scroll behind the app shell");
           assert.equal(await header.evaluate(element => element.getBoundingClientRect().top), 0, "the shared header must remain pinned while the main scroller moves");
-          await rows.first().getByRole("link", { name: "View repository " + repo }).click();
+          await page.getByRole("link", { name: "View repository " + repo, exact: true }).click();
           await page.locator("[data-snapshot-row]").first().waitFor();
           assert.equal(await page.locator("[data-ui-shell] > main").evaluate(element => element.scrollTop), 0, "route changes must reset the main scroller");
           assert.equal(await header.evaluate(element => element.getBoundingClientRect().top), 0, "the shared header must remain pinned after a route change");
+          await header.getByRole("link", { name: "tolmap home" }).click();
+          await checkMapNavigation(page, host, viewport, mapResponse);
         }
-        await page.goto(base + "/acme/platform");
-        await page.getByText("couldn't load acme/platform.", { exact: true }).waitFor();
-        assert.equal(await page.locator("[data-app-shell]").count(), Number(host !== "oss"), "map chrome follows the host profile");
+        await page.goto(base + "/acme/missing");
+        await page.getByText("couldn't load acme/missing.", { exact: true }).waitFor();
+        if (revision === "head") await assertChrome(page, host);
         await context.close();
       }
     }

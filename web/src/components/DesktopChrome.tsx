@@ -22,8 +22,6 @@ import { FolderBody } from "@/components/SelectionPanel";
 import { filesWithoutLinksLabel } from "@/map/referenceCoverage";
 import { useAddRepository } from "@/components/AppShell";
 import { hostProfile } from "@/host";
-import { TolmapLogo } from "@/components/TolmapLogo";
-import { ThemeToggle } from "@/components/ThemeToggle";
 import { PackageLegend } from "@/components/PackageLegend";
 import { SearchBox } from "@/components/SearchBox";
 import type { SearchCommandDefinition, SearchPick } from "@/map/searchResults";
@@ -350,10 +348,6 @@ export function DesktopChrome(p: DesktopChromeProps) {
           height: COMMAND_BAR_HEIGHT_PX,
         }}
       >
-        <Link to="/" data-wordmark aria-label="tolmap home" className={`flex items-center gap-2 rounded-[10px] pl-2 pr-2.5 font-bold text-[16px] tracking-[-.01em] hover:bg-[var(--chrome-hover)] ${p.touch ? "h-11" : "h-9"}`}>
-          <TolmapLogo className="h-7 w-auto shrink-0" />
-        </Link>
-        <span aria-hidden="true" className="mx-1 h-5 w-px bg-[var(--rule)]" />
         <button
           ref={repoButtonRef}
           type="button"
@@ -374,7 +368,7 @@ export function DesktopChrome(p: DesktopChromeProps) {
             aria-label="Mapped repositories"
             data-repository-menu
             onKeyDown={menuKeyDown}
-            className="absolute left-[70px] top-[54px] z-[61] flex max-h-[min(520px,calc(100vh-110px))] min-w-[300px] flex-col overflow-hidden rounded-[14px] border border-[var(--chrome-glass-border)] bg-[var(--chrome-solid)] p-1.5 text-[var(--on)] shadow-[var(--chrome-shadow)]"
+            className="absolute left-0 top-[54px] z-[61] flex max-h-[min(520px,calc(100vh-140px))] min-w-[300px] flex-col overflow-hidden rounded-[14px] border border-[var(--chrome-glass-border)] bg-[var(--chrome-solid)] p-1.5 text-[var(--on)] shadow-[var(--chrome-shadow)]"
           >
             <div data-repository-list className="min-h-0 flex-auto overflow-y-auto">
               <div className="px-2.5 pb-1 pt-1.5 text-label font-semibold uppercase tracking-[.06em] text-[var(--dim)]">Mapped repositories</div>
@@ -442,7 +436,6 @@ export function DesktopChrome(p: DesktopChromeProps) {
           <button ref={searchButtonRef} type="button" data-open-desktop-search aria-haspopup="dialog" aria-expanded={p.searchOpen} aria-label="Search districts, files and symbols" title={`Search  ${typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent) ? "⌘K" : "Ctrl K"}`} onClick={openSearchFromButton} className={`flex ${p.touch ? "h-11 w-11" : "h-9 w-9"} items-center justify-center rounded-[10px] text-[var(--dim)] hover:bg-[var(--chrome-hover)] hover:text-[var(--on)]`}>
             <SearchIcon size={18} />
           </button>
-          {!hostProfile && <ThemeToggle iconSize={18} className={`border-0 bg-transparent text-[var(--dim)] hover:bg-[var(--chrome-hover)] hover:text-[var(--on)] ${p.touch ? "h-11 w-11 rounded-[10px]" : "h-9 w-9 rounded-[10px]"}`} />}
           <button ref={keyboardButtonRef} type="button" data-open-keyboard aria-label="Keyboard shortcuts" title="Keyboard shortcuts" aria-haspopup="dialog" aria-expanded={p.keyboardOpen} onClick={() => p.onKeyboardOpen(!p.keyboardOpen)} className={`flex ${p.touch ? "h-11 w-11" : "h-9 w-9"} items-center justify-center rounded-[10px] text-[var(--dim)] hover:bg-[var(--chrome-hover)] hover:text-[var(--on)]`}>
             <MonoIcon size={18}><rect x="3" y="6" width="18" height="12" rx="2" /><path d="M7 10h.01M11 10h.01M15 10h.01M7 14h10" /></MonoIcon>
           </button>
