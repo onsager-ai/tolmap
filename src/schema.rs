@@ -1186,8 +1186,7 @@ mod tests {
     }
 }
 
-/// Metadata separate from deterministic map geometry. `complete` means the
-/// recorded request is complete, never that a provider's branch is current.
+/// Snapshot metadata separate from deterministic map geometry.
 #[derive(Clone, Debug, Serialize, Deserialize, TS)]
 pub struct SnapshotFreshness {
     pub indexed_commit: Option<String>,
@@ -1197,6 +1196,8 @@ pub struct SnapshotFreshness {
     pub failure_code: Option<String>,
     pub retryable: bool,
     pub job_id: Option<String>,
+    pub commits_behind: Option<u32>,
+    pub snapshot_age_seconds: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1207,6 +1208,7 @@ pub enum FreshnessState {
     Complete,
     Failed,
     Stale,
+    Unknown,
 }
 
 // Comparison envelope adds provenance alongside CheckReport.

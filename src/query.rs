@@ -526,15 +526,8 @@ pub fn write_with_data(
             options.commit.as_deref(),
             options.snapshot.as_deref(),
         )?;
-        let status = library.status(&repository)?;
-        eprintln!(
-            "{}: snapshot {} at {}; freshness={} dirty={}",
-            repository.name,
-            selected.id,
-            selected.commit,
-            crate::personal::selected_freshness(&status, &selected.commit),
-            status["dirty"]
-        );
+        let status = library.snapshot_status(&repository, Some(&selected))?;
+        writeln!(stderr, "{}", status.notice(&repository, &selected))?;
         let mut loaded = Snapshot::load(&selected.map_path)?;
         loaded.identity.commit = Some(selected.commit);
         Ok(loaded)

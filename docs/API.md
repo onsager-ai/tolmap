@@ -110,6 +110,10 @@ access includes private source and credential-backed management.
 
 Both map paths support `/symbols?district=N`, `/provenance`, `/source?commit=SHA&path=...`,
 `/freshness`, `/debt`, `/lenses` and `/lenses/{name}` using retained artifacts/source.
+`/freshness` compares the selected snapshot with current HEAD. For GitHub
+registrations, `requested_commit` is the live default-branch HEAD and the
+state is `unknown` if GitHub cannot be reached or read. The response includes
+`commits_behind` and `snapshot_age_seconds` as defined in [LOCAL.md](LOCAL.md).
 A snapshot URL never substitutes a different snapshot at the same commit. Source
 requires the snapshot's immutable commit and uses the existing bounded Git-blob
 reader. Missing source remains explicit. Individual snapshot deletion and the
@@ -253,8 +257,8 @@ or a unique repository ID or final name component. Without `--commit` or
 `--snapshot`, the newest complete snapshot is used. `--commit` matches a commit
 prefix; `--snapshot` matches an exact snapshot ID. When combined, both selectors
 must match the same snapshot. Missing matches and ambiguous commit prefixes or
-snapshot IDs are errors. Stored selection also prints the snapshot, freshness
-and dirty state to stderr.
+snapshot IDs are errors. Stored selection also reports
+[freshness and snapshot metadata](LOCAL.md) to stderr.
 
 `--kind` is repeatable and accepts `cycle`, `misplaced`, `god`, `hotspot`,
 `unreached`, `undeclared-rust` or `hidden-coupling` (the CLI spellings of the
