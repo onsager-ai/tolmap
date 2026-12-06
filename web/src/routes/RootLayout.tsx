@@ -1,6 +1,7 @@
 import { Outlet, useMatch, useLocation } from "@tanstack/react-router";
 import { useLayoutEffect, useRef } from "react";
 import { AddRepositoryProvider, AppShell } from "@/components/AppShell";
+import { hostProfile } from "@/host";
 
 export function RootLayout() {
   const map = useMatch({ from: "/$owner/$repo", shouldThrow: false, select: () => true });
@@ -10,6 +11,10 @@ export function RootLayout() {
   useLayoutEffect(() => {
     if (mainRef.current) mainRef.current.scrollTop = 0;
   }, [pathname]);
+
+  if (hostProfile?.embedded === true) {
+    return <AddRepositoryProvider><Outlet /></AddRepositoryProvider>;
+  }
 
   return (
     <AddRepositoryProvider>

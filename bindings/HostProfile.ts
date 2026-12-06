@@ -6,4 +6,4 @@ import type { HostRepository } from "./HostRepository";
 /**
  * Optional browser composition. Every endpoint and provider action is host-owned.
  */
-export type HostProfile = { version: 1, private: boolean, workspace: string, repositories: Array<HostRepository>, actions: Array<HostAction>, onboarding?: HostOnboarding, };
+export type HostProfile = { version: 1, private: boolean, workspace: string, repositories: Array<HostRepository>, actions: Array<HostAction>, onboarding?: HostOnboarding, embedded?: boolean, };
