@@ -7,6 +7,7 @@ import { chromium } from "playwright";
 import { settleCamera } from "./camera-settle.mjs";
 
 const [base, revision, sha] = process.argv.slice(2);
+const safeTop = 47;
 const out = "shots/app-chrome";
 const now = "2026-12-05T12:00:00Z";
 const indexedAt = "2026-12-04T12:00:00Z";
@@ -132,7 +133,7 @@ async function assertChrome(page, host) {
   return header;
 }
 
-async function checkMapNavigation(page, host, viewport, mapResponse) {
+async function checkMapNavigation(page, host, viewport, mapResponse, topInset) {
   const header = await assertChrome(page, host);
   const main = page.getByRole("main");
   await header.evaluate(element => element.dataset.navigationProbe = "");
@@ -179,11 +180,30 @@ async function checkMapNavigation(page, host, viewport, mapResponse) {
     assert.ok(await switcher.evaluate(element => element === document.activeElement), "Escape restores map menu focus");
   }
   if (host !== "oss") {
-    await header.getByRole("button", { name: "Add repository" }).click();
-    await page.getByRole("dialog", { name: "Add repository" })
-      .getByRole("button", { name: "Close add repository" }).click();
+    const add = header.getByRole("button", { name: "Add repository" });
+    await add.click();
+    const dialog = page.locator("dialog[open]").filter({ has: page.getByRole("heading", { name: "Add repository" }) });
+    const close = dialog.getByRole("button", { name: "Close add repository" });
+    if (viewport === "phone") await close.click();
+    else {
+      const callsLayer = main.locator('button[data-layer="c"]');
+      assert.equal(await callsLayer.getAttribute("aria-pressed"), "false");
+      await close.focus();
+      await page.keyboard.press("2");
+      assert.equal(await callsLayer.getAttribute("aria-pressed"), "false", "native dialog owns keys on a focused button");
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "hidden", timeout: 3000 });
+    }
   }
   assert.deepEqual(await geometry(), camera, "shell interactions preserve the camera and the canvas");
+  if (topInset) await checkSafeTop(page, viewport, topInset);
+  if (host !== "oss" && viewport === "desktop") {
+    const layer = main.locator('button[data-layer="c"]');
+    await main.locator("[data-repo-switcher]").press("2");
+    await page.locator('button[data-layer="c"][aria-pressed="true"]').waitFor();
+    await layer.press("1");
+    await page.locator('button[data-layer="d"][aria-pressed="true"]').waitFor();
+  }
   assert.equal(await page.locator("[data-app-shell][data-navigation-probe], main[data-navigation-probe]").count(), 2);
   const home = header.getByRole("link", { name: "tolmap home" });
   await home.press("Enter");
@@ -196,6 +216,44 @@ async function checkMapNavigation(page, host, viewport, mapResponse) {
   assert.equal(await page.locator("[data-app-shell][data-navigation-probe], main[data-navigation-probe]").count(), 2);
 }
 
+async function checkSafeTop(page, viewport, inset) {
+  const phone = viewport === "phone";
+  const map = page.locator(phone ? "[data-phone-shell]" : "[data-map-area]");
+  const { y } = await map.boundingBox();
+  assert.equal(await page.locator("[data-app-shell]").evaluate(header => parseFloat(getComputedStyle(header).paddingTop)), inset);
+  assert.ok(y >= inset, "the header covers the viewport's safe top");
+  if (phone) {
+    const pill = await page.locator("[data-search-pill]").boundingBox();
+    assert.equal(pill.y - y, 12, "search pill starts 12 px into the embedded map");
+    assert.equal((await page.locator("[data-control-column]").boundingBox()).y - y, 68);
+    const grabber = page.locator("[data-sheet-grabber]");
+    await grabber.click();
+    await grabber.click();
+    const sheet = page.locator('[data-phone-sheet][data-detent="full"]');
+    assert.equal((await sheet.boundingBox()).y - (pill.y + pill.height), 8, "Full stops just below the pill");
+    await grabber.click();
+    await page.locator("[data-open-search]").click();
+    const search = page.locator("[data-search-layer]");
+    assert.equal((await search.boundingBox()).y, 0, "phone search covers the header");
+    const searchPadding = await search.getByRole("button", { name: "Close search" })
+      .evaluate(button => parseFloat(getComputedStyle(button.parentElement).paddingTop));
+    assert.equal(searchPadding, 12 + inset, "fixed search clears the viewport's safe top");
+    await search.getByRole("button", { name: "Close search" }).click();
+  } else {
+    const bar = page.locator("[data-command-bar]");
+    assert.equal((await bar.boundingBox()).y - y, 16, "command bar starts 16 px into the embedded map");
+    assert.equal((await page.locator("[data-desktop-panel]").boundingBox()).y - y, 72);
+    // Exercise the CSS fullscreen path even where Chromium offers the native API.
+    await map.evaluate(el => Object.defineProperty(el, "requestFullscreen", { value: undefined }));
+    await page.getByRole("button", { name: "Enter fullscreen" }).click();
+    await page.waitForFunction(top => document.querySelector("[data-command-bar]").getBoundingClientRect().top === 16 + top, inset);
+    assert.equal((await map.boundingBox()).y, 0, "fullscreen covers the header");
+    assert.equal((await page.locator("[data-desktop-panel]").boundingBox()).y, 72 + inset);
+    await page.getByRole("button", { name: "Exit fullscreen" }).click();
+    await page.waitForFunction(top => document.querySelector("[data-command-bar]").getBoundingClientRect().top === top, y + 16);
+  }
+}
+
 await mkdir(out, { recursive: true });
 const captures = [];
 const browser = await chromium.launch();
@@ -203,10 +261,15 @@ try {
   for (const host of Object.keys(profiles)) {
     for (const [viewport, options] of Object.entries(viewports)) {
       for (const colorScheme of ["light", "dark"]) {
-        const context = await browser.newContext({ ...options, colorScheme, locale: "en-US", timezoneId: "UTC" });
+        const context = await browser.newContext({ ...options, colorScheme, locale: "en-US", timezoneId: "UTC", reducedMotion: "reduce" });
         const mapResponse = {};
         await installFixtures(context, host, mapResponse);
         const page = await context.newPage();
+        const topInset = host === "personal" && colorScheme === "light" ? safeTop : 0;
+        if (topInset) {
+          const cdp = await context.newCDPSession(page);
+          await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: topInset } });
+        }
         await page.clock.setFixedTime(new Date(now));
         for (const [name, path, ready] of [
           ["catalogue", "/", "[data-catalogue-row]"],
@@ -224,7 +287,7 @@ try {
           }
           const image = [host, viewport, colorScheme, name].join("-") + ".png";
           await page.screenshot({ path: out + "/" + image, animations: "disabled" });
-          captures.push({ host, viewport: options.viewport, colorScheme, path, image });
+          captures.push({ host, viewport: options.viewport, colorScheme, topInset, path, image });
         }
         if (revision === "head") {
           const header = await assertChrome(page, host);
@@ -261,7 +324,7 @@ try {
           assert.equal(await page.locator("[data-ui-shell] > main").evaluate(element => element.scrollTop), 0, "route changes must reset the main scroller");
           assert.equal(await header.evaluate(element => element.getBoundingClientRect().top), 0, "the shared header must remain pinned after a route change");
           await header.getByRole("link", { name: "tolmap home" }).click();
-          await checkMapNavigation(page, host, viewport, mapResponse);
+          await checkMapNavigation(page, host, viewport, mapResponse, topInset);
         }
         await page.goto(base + "/acme/missing");
         await page.getByText("couldn't load acme/missing.", { exact: true }).waitFor();

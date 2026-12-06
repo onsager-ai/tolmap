@@ -30,6 +30,11 @@ try {
   for (const profile of profiles) for (const theme of ['light', 'dark']) {
     const context = await browser.newContext({ viewport: profile === 'phone' ? {width:390,height:844} : {width:1440,height:900}, hasTouch:profile === 'phone', isMobile:profile === 'phone', colorScheme:theme, reducedMotion:'reduce' });
     const page = await context.newPage();
+    const safeTop = profile === 'phone' && theme === 'dark' ? 47 : 0;
+    if (safeTop) {
+      const cdp = await context.newCDPSession(page);
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', {insets:{top:safeTop}});
+    }
     activePage = page;
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
@@ -56,9 +61,12 @@ try {
     const url = `${base}/pallets/flask?commit=${commit}`;
     const assertPhoneShell = async () => {
       if (profile !== 'phone') return;
-      assert.equal(await page.locator('[data-phone-shell]').evaluate(el => el.scrollTop), 0, 'lens flows never scroll the phone shell');
+      const shell = page.locator('[data-phone-shell]');
+      assert.equal(await shell.evaluate(el => el.scrollTop), 0, 'lens flows never scroll the phone shell');
+      const map = await shell.boundingBox();
       const chrome = await page.locator('[data-search-pill]').boundingBox();
-      assert.ok(chrome && Math.abs(chrome.y - 12) < 1, `phone search pill stays at its normal top, got ${chrome?.y}`);
+      const gap = chrome && map ? chrome.y - Math.max(map.y, safeTop) : undefined;
+      assert.equal(gap, 12, 'phone search pill stays 12 px below the map’s safe top');
     };
     const shot = async state => {
       await assertPhoneShell();
@@ -66,7 +74,7 @@ try {
       await settleCamera(page);
       const file = `${profile}-${theme}-${state}.png`;
       await page.screenshot({path:`shots/lenses/${file}`,animations:'disabled'});
-      screenshots.push({profile,theme,state,file,commit,lens:'data/lenses/flask-request.toml'});
+      screenshots.push({profile,theme,safeTop,state,file,commit,lens:'data/lenses/flask-request.toml'});
     };
     const panel = page.locator(profile === 'phone' ? '[data-lens-sheet]' : '[data-lens-panel]');
     const openPanel = async () => {
@@ -260,8 +268,7 @@ try {
     assert.ok(await comparePanel.locator('[data-lens-delta="shared"]').count()>0);
     assert.equal(await page.evaluate(() => window.scrollY),0,'overlap never scrolls the outer page');
     if (profile === 'phone') {
-      const chrome = await page.locator('[data-search-pill]').boundingBox();
-      assert.ok(chrome && Math.abs(chrome.y - 12) < 1, `phone search pill stays at its normal top, got ${chrome?.y}`);
+      await assertPhoneShell();
       const scrolledAncestors = await comparePanel.evaluate(panel => {
         const scrolled = [];
         for (let element = panel.parentElement; element; element = element.parentElement) {

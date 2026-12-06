@@ -235,7 +235,7 @@ export function DesktopChrome(p: DesktopChromeProps) {
   useEffect(() => {
     function onKeyDown(event: globalThis.KeyboardEvent) {
       const target = event.target instanceof HTMLElement ? event.target : null;
-      if (event.defaultPrevented) return;
+      if (event.defaultPrevented || target?.closest("dialog")) return;
       const focus: DesktopFocusScope = target?.closest("[data-desktop-search], [data-search-palette]")
         ? "palette"
         : target?.closest('[role="menu"]')
@@ -344,7 +344,7 @@ export function DesktopChrome(p: DesktopChromeProps) {
         data-command-bar
         style={{
           left: `calc(${DESKTOP_GUTTER_PX}px + env(safe-area-inset-left, 0px))`,
-          top: `calc(${COMMAND_BAR_TOP_PX}px + env(safe-area-inset-top, 0px))`,
+          top: `calc(${COMMAND_BAR_TOP_PX}px + var(--map-safe-top, env(safe-area-inset-top, 0px)))`,
           height: COMMAND_BAR_HEIGHT_PX,
         }}
       >
@@ -409,7 +409,7 @@ export function DesktopChrome(p: DesktopChromeProps) {
         data-desktop-actions
         style={{
           right: `calc(${DESKTOP_GUTTER_PX}px + env(safe-area-inset-right, 0px))`,
-          top: `calc(${COMMAND_BAR_TOP_PX}px + env(safe-area-inset-top, 0px))`,
+          top: `calc(${COMMAND_BAR_TOP_PX}px + var(--map-safe-top, env(safe-area-inset-top, 0px)))`,
         }}
       >
         <div role="group" aria-label="Map layer" data-layer-segmented className="glass flex h-11 items-center gap-0.5 rounded-[14px] p-1">
@@ -648,10 +648,10 @@ export function DesktopPanel(p: DesktopPanelProps) {
         className={`glass desktop-panel absolute z-30 flex flex-col overflow-hidden rounded-[16px] text-[var(--on)] ${p.panelOpen ? "translate-x-0 opacity-100" : "-translate-x-[calc(100%+24px)] opacity-0 pointer-events-none"}`}
         style={{
           left: `calc(${DESKTOP_PANEL_LEFT_PX}px + env(safe-area-inset-left, 0px))`,
-          top: `calc(${DESKTOP_PANEL_TOP_PX}px + env(safe-area-inset-top, 0px))`,
+          top: `calc(${DESKTOP_PANEL_TOP_PX}px + var(--map-safe-top, env(safe-area-inset-top, 0px)))`,
           width: DESKTOP_PANEL_WIDTH_PX,
           maxWidth: `calc(100% - ${DESKTOP_PANEL_LEFT_PX * 2}px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px))`,
-          maxHeight: `calc(100% - ${DESKTOP_PANEL_TOP_PX + DESKTOP_PANEL_BOTTOM_PX}px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))`,
+          maxHeight: `calc(100% - ${DESKTOP_PANEL_TOP_PX + DESKTOP_PANEL_BOTTOM_PX}px - var(--map-safe-top, env(safe-area-inset-top, 0px)) - env(safe-area-inset-bottom, 0px))`,
         }}
       >
         <div className="flex min-h-11 items-center gap-1 pl-4 pr-2.5 pt-2.5" data-panel-head>
@@ -810,7 +810,7 @@ export function DesktopPanel(p: DesktopPanelProps) {
           aria-label={`Show panel. ${p.panelTabLabel}`}
           onClick={() => p.onPanelOpen(true)}
           className="glass absolute z-30 flex h-10 max-w-[min(330px,calc(100%-32px))] items-center gap-2 rounded-[12px] px-3 text-small font-medium text-[var(--on)] hover:border-[var(--dim)] touch:h-11"
-          style={{ left: "calc(16px + env(safe-area-inset-left, 0px))", top: "calc(72px + env(safe-area-inset-top, 0px))" }}
+          style={{ left: "calc(16px + env(safe-area-inset-left, 0px))", top: "calc(72px + var(--map-safe-top, env(safe-area-inset-top, 0px)))" }}
         >
           <PanelIcon size={17} />
           <span className="truncate">{p.panelTabLabel}</span>

@@ -1,4 +1,5 @@
 import { useLayoutEffect, useState, type RefObject } from "react";
+import type { LayoutProfile } from "@/map/layoutProfile";
 import type { PhoneMetrics } from "@/map/phoneShell";
 
 // docs/UX.md §3.1: the phone shell's heights come from the VISIBLE viewport
@@ -23,7 +24,9 @@ function measure(area?: HTMLElement | null): PhoneMetrics {
   return {
     width: vv?.width ?? window.innerWidth,
     height: (vv?.height ?? window.innerHeight) - top,
-    safeTop: readInset("top"),
+    // The map opens below the shared header. Measure any remaining inset
+    // once the box mounts, including when it moves over the header in fullscreen.
+    safeTop: area ? Math.max(0, readInset("top") - top) : 0,
     safeBottom: readInset("bottom"),
     safeLeft: readInset("left"),
     safeRight: readInset("right"),
@@ -34,11 +37,11 @@ function same(a: PhoneMetrics, b: PhoneMetrics) {
   return a.width === b.width && a.height === b.height && a.safeTop === b.safeTop && a.safeBottom === b.safeBottom && a.safeLeft === b.safeLeft && a.safeRight === b.safeRight;
 }
 
-/** Measure the visible part of the map below the app header once it mounts. */
-export function usePhoneMetrics(areaRef: RefObject<HTMLElement>, mapReady: boolean): PhoneMetrics {
+/** Measure the visible map box and its remaining safe area once it mounts. */
+export function usePhoneMetrics(areaRef: RefObject<HTMLElement>, profile: LayoutProfile | null): PhoneMetrics {
   const [metrics, setMetrics] = useState<PhoneMetrics>(() => measure());
   useLayoutEffect(() => {
-    const area = mapReady ? areaRef.current : null;
+    const area = profile ? areaRef.current : null;
     const update = () => {
       const next = measure(area);
       setMetrics((prev) => (same(prev, next) ? prev : next));
@@ -53,6 +56,6 @@ export function usePhoneMetrics(areaRef: RefObject<HTMLElement>, mapReady: boole
       window.removeEventListener("resize", update);
       window.visualViewport?.removeEventListener("resize", update);
     };
-  }, [areaRef, mapReady]);
+  }, [areaRef, profile]);
   return metrics;
 }

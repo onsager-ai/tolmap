@@ -260,7 +260,7 @@ export function SideSheet({ open, detent, children }: { open: boolean; detent: D
         data-sheet-body
         className="min-h-0 flex-1 overflow-y-auto px-5"
         style={{
-          paddingTop: "calc(16px + env(safe-area-inset-top, 0px))",
+          paddingTop: "calc(16px + var(--map-safe-top, env(safe-area-inset-top, 0px)))",
           paddingBottom: "calc(20px + env(safe-area-inset-bottom, 0px))",
           touchAction: "pan-y",
           overscrollBehavior: "contain",

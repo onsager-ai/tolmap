@@ -539,7 +539,7 @@ Layout is chosen by the available box, not by `vh` or the window width alone.
 | Tablet | 600 < width ≤ 1100, height > 500 | the desktop layout of §5: the panel starts hidden below 900 px wide; below 1180 px the layer switch shows icons only; touch targets 44 px because tablets are touch |
 | Desktop | width > 1100 | §5 |
 
-Safe-area insets (`env(safe-area-inset-*)`, with `viewport-fit=cover`) apply on every side in every profile, including the CSS fullscreen fallback, which today hides the top bar that carried the top inset and puts the search box under the notch.
+Safe-area insets (`env(safe-area-inset-*)`, with `viewport-fit=cover`) apply on every side in every profile. The shared header clears the viewport's top inset, so map controls and framing use any inset still inside the map bounds. Fullscreen maps and fixed phone search clear the viewport's top inset because they cover the header.
 
 ## 10. Traceability
 
