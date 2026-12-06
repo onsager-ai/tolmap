@@ -155,7 +155,7 @@ try {
           await header.getByRole("link", { name: "tolmap home" }).click();
           await page.locator("[data-catalogue-row]").first().waitFor();
           await page.locator("[data-app-shell][data-navigation-probe]").waitFor();
-          await page.getByRole("link", { name: "View repository " + repo }).click();
+          await page.getByRole("link", { name: "View repository " + repo, exact: true }).click();
           await page.locator("[data-snapshot-row]").first().waitFor();
           await header.locator("[data-theme-toggle]").click();
           assert.equal(await header.locator("[data-theme-toggle]").getAttribute("data-theme-choice"), "light");
