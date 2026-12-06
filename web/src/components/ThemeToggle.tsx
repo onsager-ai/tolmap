@@ -73,11 +73,8 @@ const ICON: Record<ThemeChoice, (p: { size: number }) => ReactElement> = { syste
  * `className` lets a caller override the default 28px desktop-pointer
  * sizing -- Home (docs/UX.md §4.9) is a phone-first page, and §8.2's touch
  * target rule names "the theme button" among the controls with no
- * exception, so it needs the full 44x44 there. `iconSize` defaults to the
- * glyph's own drawn size (15) so those callers are untouched; the desktop
- * command bar (DesktopChrome) passes 18 to match SearchIcon sitting either
- * side of it in the same action group. */
-export function ThemeToggle({ className, iconSize = 15 }: { className?: string; iconSize?: number } = {}) {
+ * exception, so it needs the full 44x44 there. */
+export function ThemeToggle({ className }: { className?: string } = {}) {
   const [choice, setChoice] = useThemeChoice();
   const Icon = ICON[choice];
   return (
@@ -92,15 +89,13 @@ export function ThemeToggle({ className, iconSize = 15 }: { className?: string; 
         className,
       )}
     >
-      <Icon size={iconSize} />
+      <Icon size={15} />
     </button>
   );
 }
 
-/** docs/UX.md §4.6: on a phone the theme control lives in the Layers sheet as
- * a System / Light / Dark segmented control -- all three states visible at
- * once, which a sheet has room for and the desktop top bar does not. Same
- * store (lib/theme.ts) as the desktop toggle above. */
+/** docs/UX.md §4.6: the phone Layers sheet shows all three theme choices.
+ * It uses the same store (lib/theme.ts) as the shared header. */
 export function ThemeSegmented() {
   const [choice, setChoice] = useThemeChoice();
   return (

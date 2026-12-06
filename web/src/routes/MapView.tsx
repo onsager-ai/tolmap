@@ -5,7 +5,7 @@ import { LensWalkthrough, walkthroughHop, walkthroughStep } from "@/lens/LensWal
 import type { LensTarget } from "@bindings/LensTarget";
 import { ComparisonPanel, useComparison } from "@/comparison/ComparisonPanel";
 import { SourceReader } from "@/reader/SourceReader";
-import { useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useEffect, useMemo, useReducer, useRef, useState, type CSSProperties } from "react";
 import { useNavigate, useParams, useRouter, useSearch } from "@tanstack/react-router";
 import { useCatalogue, useMapDocument, useDistrictSymbolsMap } from "@/data/queries";
 import { MapCanvas, type MapCanvasHandle } from "@/map/MapCanvas";
@@ -181,8 +181,9 @@ export function MapView() {
 
   // ---------- the phone shell (docs/UX.md §3) ----------
   const router = useRouter();
-  const metrics = usePhoneMetrics();
+  const metrics = usePhoneMetrics(mapAreaRef, doc && !isLoading && !isError ? profile : null);
   const safeArea: SafeArea = { top: metrics.safeTop, right: metrics.safeRight ?? 0, bottom: metrics.safeBottom, left: metrics.safeLeft ?? 0 };
+  const mapSafeAreaStyle = { "--map-safe-top": `${metrics.safeTop}px` } as CSSProperties;
   const previousDesktopWidth = useRef(metrics.width);
   useEffect(() => {
     const previous = previousDesktopWidth.current;
@@ -892,11 +893,12 @@ export function MapView() {
       if (search.read) return;
       if (e.defaultPrevented) return;
       const t = e.target as HTMLElement | null;
+      if (e.key === "Enter" && t?.closest("a[href], button, summary")) return;
       const focus: DesktopFocusScope = t?.closest("[data-desktop-search], [data-search-palette]")
         ? "palette"
         : t?.closest('[role="menu"]')
           ? "menu"
-          : t?.closest('[role="dialog"]')
+          : t?.closest('dialog, [role="dialog"]')
             ? "dialog"
             : t?.isContentEditable || t?.closest("input, textarea, select, [contenteditable]")
               ? "text"
@@ -1110,14 +1112,14 @@ export function MapView() {
     // docs/UX.md §3: the map is full screen; everything else floats over it
     // or lives in the one sheet. No fullscreen mode on phones (§3).
     return (
-      <div className="relative h-full overflow-clip bg-[var(--canvas)]" data-phone-shell data-profile={profile} data-touch="">
+      <div className="relative h-full overflow-clip bg-[var(--canvas)]" data-phone-shell data-profile={profile} data-touch="" style={mapSafeAreaStyle}>
         <div ref={mapAreaRef} className="absolute inset-0">
           {mapCanvas}
         </div>
         {sourceReader}
         <div className="pointer-events-none absolute z-20 flex flex-col gap-2" data-map-status-notes
           style={{ left: `calc(${mapLeft} + 12px)`, right: "calc(68px + env(safe-area-inset-right, 0px))",
-            top: `calc(${early.detailPending || early.detailFailed ? 72 : 122}px + env(safe-area-inset-top, 0px))` }}>
+            top: `calc(${early.detailPending || early.detailFailed ? 72 : 122}px + var(--map-safe-top))` }}>
           <DetailStatusNote pending={early.detailPending} failed={early.detailFailed} narrow mapLeft={mapLeft} inline />
           <SnapshotFreshnessNote owner={owner} repo={repo} commit={indexedCommit} narrow mapLeft={mapLeft} inline />
         </div>
@@ -1281,7 +1283,8 @@ export function MapView() {
       data-desktop-shell
       data-profile={profile}
       data-touch={touch ? "" : undefined}
-      className={`relative h-full overflow-hidden bg-[var(--canvas)]${isFullscreen ? " fixed inset-0 z-50" : ""}`}
+      style={mapSafeAreaStyle}
+      className={`h-full overflow-hidden bg-[var(--canvas)] ${isFullscreen ? "fixed inset-0 z-50" : "relative"}`}
     >
       {mapCanvas}
       {sourceReader}
@@ -1290,7 +1293,7 @@ export function MapView() {
         data-map-status-notes
         style={{
           left: `calc(${desktopNotesLeft}px + env(safe-area-inset-left, 0px))`,
-          top: `calc(${DESKTOP_PANEL_TOP_PX}px + env(safe-area-inset-top, 0px))`,
+          top: `calc(${DESKTOP_PANEL_TOP_PX}px + var(--map-safe-top))`,
           width: `min(380px, calc(100% - ${desktopNotesLeft + desktopNotesRight}px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)))`,
         }}
       >

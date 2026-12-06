@@ -40,14 +40,12 @@ export function FirstRepositoryAction() {
   return install ? <HostActionLink action={install} className="repo-control repo-control-primary">Connect GitHub</HostActionLink> : <AddRepositoryButton />;
 }
 
-export function AppShell({ map }: { map?: boolean }) {
+export function AppShell() {
   return (
-    <header data-app-shell className={map
-      ? "border-b border-[var(--rule)] px-4 py-2"
-      : "relative z-10 shrink-0 border-b border-[var(--rule)] px-5 pb-2 pt-[max(8px,env(safe-area-inset-top))]"}>
-      <div data-ui-topbar className={map ? "app-shell" : "app-shell mx-auto max-w-[760px]"}>
+    <header data-app-shell className="relative z-10 shrink-0 border-b border-[var(--rule)] pb-2 pl-[max(20px,env(safe-area-inset-left))] pr-[max(20px,env(safe-area-inset-right))] pt-[max(8px,env(safe-area-inset-top))]">
+      <div data-ui-topbar className="app-shell mx-auto max-w-[760px]">
         <nav data-ui-navigation aria-label="Primary" className="shrink-0">
-          <Link to="/" aria-label="tolmap home" className={map ? "block" : "flex min-h-11 items-center"}><TolmapLogo className="h-7 w-auto" /></Link>
+          <Link to="/" aria-label="tolmap home" className="flex min-h-11 items-center"><TolmapLogo className="h-7 w-auto" /></Link>
         </nav>
         {hostProfile && <span data-host-workspace className="app-workspace text-small text-[var(--dim)]">{hostProfile.workspace}</span>}
         <div className="ml-auto flex shrink-0 items-center gap-2 py-1">

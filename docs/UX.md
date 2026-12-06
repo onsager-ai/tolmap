@@ -8,10 +8,10 @@ Why this exists: the viewer grew one complaint at a time (see the traceability t
 
 These stand. The first six are earlier owner decisions this design keeps.
 
-1. **Keep the app shell** (owner, 2026-09-23). On a phone the map is full screen and one finger pans it. There is no scrolling page layout on the map route. Chrome floats over the map or lives in one bottom sheet.
+1. **Keep the app shell** (owner, 2026-09-23). On a phone the map fills the space below the shared header and one finger pans it. The map route has no scrolling page layout. Map controls float over the map or live in one bottom sheet.
 2. **Symbols appear only when there is room** (owner decision D1, finding 27). The overview shows district outlines and roads only. A file draws its symbols at ≥ 40 px on screen; a class expands its members at ≥ 110 px. Nothing in this design puts symbol detail on screen below those gates.
 3. **Hover is a desktop affordance** (owner, 2026-09-22). Hover gives an instant highlight and a styled card on desktop. Nothing is reachable only by hover: every hover card has a tap equivalent.
-4. **Theme follows the system, with a toggle** (owner, 2026-09-24): System, Light, Dark, remembered per browser. On a phone the control lives in the Layers sheet (§4.6); on desktop in the top bar.
+4. **Theme follows the system, with a toggle** (owner, 2026-09-24). The shared header cycles through System, Light and Dark and remembers the choice per browser. The phone Layers sheet also offers direct choices (§4.6).
 5. **Terrain stays removed** (owner, 2026-09-23). No design surface assumes a terrain layer.
 6. **Terms follow `docs/GLOSSARY.md`.** Code objects keep their code names (file, class, function, import). Map words (district, neighborhood, road, hub, landmark, island) are only for structure tolmap computes. UI copy uses the glossary's English spelling.
 7. **The map palette belongs to the renderer.** District hues, `--canvas`, `--coast` and the link colours are read by `MapRenderer` with `getComputedStyle` (`web/src/index.css`, top comment). Chrome never derives its colours from them, and they never derive from chrome.
@@ -61,10 +61,10 @@ Frame: 390 × 844 is the design size; §8 gives the other sizes.
 | Detent | Height | Used for |
 |---|---|---|
 | Peek | 156 px + bottom safe inset (190 px on a 390 × 844 phone) | the default; the summary of whatever is selected |
-| Half | 480 px, or 57% of the visible height if smaller | lists and file detail |
-| Full | visible height − (search pill bottom + 8 px) | long lists, all symbols, folders |
+| Half | 480 px, or 57% of the visible map height if smaller | lists and file detail |
+| Full | visible map height − (search pill bottom within the map + 8 px) | long lists, all symbols, folders |
 
-Heights are computed from `window.visualViewport.height` and `env(safe-area-inset-*)`, never from `vh` (iOS `vh` measures the large viewport, which put the old 58vh sheet over the lower zoom buttons). The sheet drags between detents with a grabber (a real button: tapping it cycles peek → half → full → peek) and by dragging its header. The sheet body is sized to the visible detent area and scrolls at **every detent**, with bottom padding for the safe-area inset. All card controls and lists must be reachable within that scroller; content must not retain a Full-height scroll viewport translated below the screen. The phone shell uses `overflow: clip` and never scrolls, including on focus or programmatic navigation. Embedded lens comparison forms and results use the sheet body's scroll range rather than nested, independently sized viewports. Programmatic result navigation scrolls the sheet body directly; restored focus uses `preventScroll`. At every detent the standard bottom-sheet rule decides who owns a drag (owner, 2026-09-28: "when details opened, unable to drag down to collapse because of scrolling"; `dragOwner` in `web/src/map/phoneShell.ts`): the grabber and the header always move the sheet; a downward drag that starts with the content at its top moves the sheet; one that starts mid-scroll scrolls the content, and the next drag moves the sheet; an upward drag scrolls the content. An upward drag scrolls overflowing content at Peek, Half and Full; use the grabber or header to raise the sheet.
+Heights use `window.visualViewport.height`, the map's offset below the header, and `env(safe-area-inset-*)`. On iOS, `vh` measures the large viewport, which put the old 58vh sheet over the lower zoom buttons. The sheet drags between detents with a grabber (a real button: tapping it cycles peek → half → full → peek) and by dragging its header. The sheet body is sized to the visible detent area and scrolls at **every detent**, with bottom padding for the safe-area inset. All card controls and lists must be reachable within that scroller; content must not retain a Full-height scroll viewport translated below the screen. The phone shell uses `overflow: clip` and never scrolls, including on focus or programmatic navigation. Embedded lens comparison forms and results use the sheet body's scroll range rather than nested, independently sized viewports. Programmatic result navigation scrolls the sheet body directly; restored focus uses `preventScroll`. At every detent the standard bottom-sheet rule decides who owns a drag (owner, 2026-09-28: "when details opened, unable to drag down to collapse because of scrolling"; `dragOwner` in `web/src/map/phoneShell.ts`): the grabber and the header always move the sheet; a downward drag that starts with the content at its top moves the sheet; one that starts mid-scroll scrolls the content, and the next drag moves the sheet; an upward drag scrolls the content. An upward drag scrolls overflowing content at Peek, Half and Full; use the grabber or header to raise the sheet.
 
 ### 3.2 Sheet content by state
 
@@ -303,9 +303,10 @@ OSS Home keeps the “Map a codebase” introduction, a labelled 16 px mono GitH
 URL field and “Map it”, followed by the repository catalogue in a 640 px column.
 Its controls use the compact sizes below.
 
-Hosted Home is the repository list. Home, repository pages, progress and maps
-share a wordmark, workspace name, compact “Add repository”, a ⋯ account menu
-built from advertised actions (Connections, Settings, Sign out), and theme toggle.
+Hosted Home is the repository list. In all profiles, Home, repository pages,
+progress and maps share the app header with a home link and theme control.
+Hosted profiles also show the workspace name, compact “Add repository” and a ⋯ account menu
+built from advertised actions (Connections, Settings, Sign out).
 On narrow phones the header uses an accessible + add button; the workspace
 truncates and is hidden below 400 px to keep one compact row. Maps retain their
 map-specific controls below this shell. Hosted Home has no
@@ -366,13 +367,13 @@ and approval; local reuse also requires persisted analysis scope/core provenance
 
 This section was redesigned on 2026-09-28 after phase 5 shipped the first desktop layout (#179). The owner asked for the desktop to be "as modern and elegant as mobile". The #179 layout matched its artboard, but it read as a dashboard: a full-width top bar, a dense 320 px rail and a boxed inspector. The owner chose "Map-first, floating" and approved the clickable prototype after six rounds of changes (§12). The prototype is the reference for spacing, copy and behaviour. Where this text and the prototype disagree, this text wins.
 
-The phone and the desktop now share one idea: **the map fills the window, and a few floating objects sit over it.** The desktop's one panel is the phone sheet, docked left.
+On phone and desktop, the map fills the area below the shared header and the map controls float over it. The desktop's one panel is the phone sheet, docked left.
 
-- **Map**, full-bleed, edge to edge. There is no top bar, no rail and no footer strip.
-- **Command bar**, floating top-left, 16 px from the edges, 44 px tall. It holds the wordmark (a link Home) and the repository menu (mono name and a chevron). The menu lists the mapped repositories from the catalogue (name, files, districts, languages; a check on the current one), then "Map another repository" (Home with the field focused) and "Home". Arrow keys move through it and Esc closes it.
+- **Map**, edge to edge below the shared header. Fullscreen uses the entire display.
+- **Command bar**, floating top-left, 16 px from the map edges, 44 px tall. It holds the repository menu (mono name and a chevron). The menu lists the mapped repositories from the catalogue (name, files, districts, languages and a check on the current one), then "Map another repository" (Home with the field focused) and "Home". Arrow keys move through it and Esc closes it.
 - **Actions**, floating top-right, as two groups:
   - The **layer switch**: a segmented control with an icon and a label per layer: District (overlapping circles), Churn (a pulse line), Complexity (a branching graph), Package (a box). The active layer's icon takes the accent colour. Below 1180 px wide only the icons show, and each keeps a tooltip ("Churn  2") and an `aria-label`. No colour-palette squares.
-  - **Search, theme and keyboard**: three 36 px icon buttons. Search is an icon only, with no placeholder text and no shortcut badge; its tooltip carries "Search  ⌘K" (Ctrl K off a Mac).
+  - **Search and keyboard** are 36 px icon buttons. The search tooltip shows "Search  ⌘K" (Ctrl K off a Mac).
 - **Panel**, floating left, 360 px wide, from 72 px below the top to 72 px above the bottom, sized to its content and scrolling inside itself. It carries the phone sheet's cards (principle 10) as a stack of views: overview, district, file, symbol, path, map quality.
   - The panel head is a **breadcrumb trail** of that stack (`langgenius/dify › workflow & components › types.ts`) with a back arrow when the stack is deeper than the overview. Every crumb is a button.
   - A hide button in the head collapses the panel off-screen. What remains is a small floating tab at the same place ("Districts 19", or the current card's name) that brings it back. `[` toggles it. The tab carries no key badge; the shortcut lives in its tooltip.
@@ -388,7 +389,7 @@ The phone and the desktop now share one idea: **the map fills the window, and a 
 - **Legend**, bottom-left beside the panel (or at the left edge when the panel is hidden), only for Churn, Complexity and Package: the ramp with its range, or the package swatches.
 - **Controls**, bottom-right: zoom in, zoom out, fit, fullscreen, 40 px, in one floating group.
 - **Surfaces.** Floating chrome uses a translucent chrome token with a backdrop blur, a hairline border and a soft two-layer shadow; menus and dialogs use the solid chrome colour. No element has both a heavy border and a heavy shadow.
-- **Selection and camera.** The fit safe rectangle is the window minus the command bar row, the panel when it is open, and the controls. A selection outside it, or too small to read, eases into it. Clicking empty map clears the selection and returns the panel to the overview (§3.5).
+- **Selection and camera.** The fit safe rectangle is the map area minus the command bar row, the panel when it is open, and the controls. A selection outside it, or too small to read, eases into it. Clicking empty map clears the selection and returns the panel to the overview (§3.5).
 - **Map labels on every profile (owner, 2026-09-29).** Chrome and hub rings are reserved before labels on all profiles. A name that overlaps a reserved box or is clipped by the map edge is dropped, not shrunk. District labels still share a greedy no-overlap pass: desktop and tablet put the selected/hovered district first, then the largest; phones keep their compact order, sizes and density. Desktop styling—the label's position in its district, the “N files” subtitle and the room rule for file dots and labels—stays desktop and tablet only. On phones, hub rings at fit are capped per district by on-screen size and come back as you zoom in (owner, 2026-09-29); desktop and tablet keep every ring they draw today. D1 symbol gates are unchanged.
 
 ### 5.1 Search and commands (⌘K)
@@ -538,7 +539,7 @@ Layout is chosen by the available box, not by `vh` or the window width alone.
 | Tablet | 600 < width ≤ 1100, height > 500 | the desktop layout of §5: the panel starts hidden below 900 px wide; below 1180 px the layer switch shows icons only; touch targets 44 px because tablets are touch |
 | Desktop | width > 1100 | §5 |
 
-Safe-area insets (`env(safe-area-inset-*)`, with `viewport-fit=cover`) apply on every side in every profile, including the CSS fullscreen fallback, which today hides the top bar that carried the top inset and puts the search box under the notch.
+Safe-area insets (`env(safe-area-inset-*)`, with `viewport-fit=cover`) apply on every side in every profile. The shared header clears the viewport's top inset, so map controls and framing use any inset still inside the map bounds. Fullscreen maps and fixed phone search clear the viewport's top inset because they cover the header.
 
 ## 10. Traceability
 
