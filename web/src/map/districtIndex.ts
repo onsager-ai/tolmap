@@ -11,6 +11,7 @@
 // check-view-stability.mjs (or any other script) can build the same rows
 // this component renders without a browser, the same reason hubs.ts and
 // packageLayout.ts are their own modules.
+import type { DistrictSummary } from "@bindings/DistrictSummary";
 import type { LandmarkRow, MapDocument } from "@/types";
 import { D_, districtClass, FI } from "./geometry";
 import { formatDirectory, type PackageLayout } from "./packageLayout";
@@ -157,6 +158,7 @@ function mostImportedFile(doc: MapDocument, d: number): { file: number; fi: numb
     let file = -1;
     let fi = -1;
     for (let i = 0; i < doc.N.length; i++) {
+      if (!doc.N[i]) continue;
       if (D_(doc, i) !== d) continue;
       if (excludeArtifacts && isNamespaceArtifact(doc.F[i])) continue;
       const candidateFi = FI(doc, i);
@@ -191,8 +193,9 @@ function mostImportedFile(doc: MapDocument, d: number): { file: number; fi: numb
  *     *some* row to surface from, which the CLAUDE.md "landmarks listed"
  *     check now verifies file-by-file (checkDistrictIndex in
  *     check-view-stability.mjs) rather than assuming. */
-export function buildDistrictIndexRow(doc: MapDocument, packageLayout: PackageLayout, d: number): DistrictIndexRow {
-  const { file: mostFile, fi: mostFi } = mostImportedFile(doc, d);
+export function buildDistrictIndexRow(doc: MapDocument, packageLayout: PackageLayout, d: number, summary?: DistrictSummary): DistrictIndexRow {
+  const most = summary?.most_imported ?? -1;
+  const { file: mostFile, fi: mostFi } = summary ? { file: most, fi: most === -1 ? 0 : FI(doc, most) } : mostImportedFile(doc, d);
 
   const keyFiles: DistrictKeyFile[] = [];
   if (mostFile !== -1 && mostFi > 0) {
@@ -204,7 +207,7 @@ export function buildDistrictIndexRow(doc: MapDocument, packageLayout: PackageLa
   }
   const bridgeRow = landmarksInDistrict(doc, "bridge", d)[0];
   if (bridgeRow) {
-    const other = bridgeTarget(doc, bridgeRow[0], d);
+    const other = summary ? summary.bridge_target : bridgeTarget(doc, bridgeRow[0], d);
     if (other != null) {
       keyFiles.push({ kind: "bridge", file: bridgeRow[0], text: `links ${doc.names[String(d)]} ↔ ${doc.names[String(other)]}` });
     }
@@ -221,7 +224,8 @@ export function buildDistrictIndexRow(doc: MapDocument, packageLayout: PackageLa
 
   const paths = packageLayout.districtPaths.get(d) ?? [];
   const largest = paths.find((path) => !path.other);
-  const mostly = largest && largest.share >= MOSTLY_SHARE_THRESHOLD ? formatDirectory(largest.path!) : null;
+  const mostlyPath = summary ? summary.mostly : largest && largest.share >= MOSTLY_SHARE_THRESHOLD ? largest.path : null;
+  const mostly = mostlyPath == null ? null : formatDirectory(mostlyPath);
 
   return {
     d,
@@ -236,8 +240,8 @@ export function buildDistrictIndexRow(doc: MapDocument, packageLayout: PackageLa
  * island ids for the existing collapsible section. Built once per
  * [doc, packageLayout] pair -- Sidebar.tsx memoises this the same way it
  * already memoises computeHubs(). */
-export function buildDistrictIndex(doc: MapDocument, packageLayout: PackageLayout): DistrictIndex {
+export function buildDistrictIndex(doc: MapDocument, packageLayout: PackageLayout, summaries?: Record<number, DistrictSummary>): DistrictIndex {
   const ids = districtIndexClassIds(doc);
-  const mainland = ids.mainland.map((id) => buildDistrictIndexRow(doc, packageLayout, Number(id)));
+  const mainland = ids.mainland.map((id) => buildDistrictIndexRow(doc, packageLayout, Number(id), summaries?.[Number(id)]));
   return { totalFiles: doc.F.length, mainland, islandIds: ids.islands };
 }

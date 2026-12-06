@@ -2,6 +2,7 @@
 import { chromium } from 'playwright';
 import { readFile, mkdir } from 'node:fs/promises';
 import assert from 'node:assert/strict';
+import { cameraBoxes, settleCamera } from './camera-settle.mjs';
 const baseUrl = process.argv.find((arg) => arg.startsWith('http://') || arg.startsWith('https://')) ?? 'http://127.0.0.1:5176';
 const profileArg = process.argv.indexOf('--profile');
 const profiles = profileArg < 0 ? ['desktop', 'phone'] : [process.argv[profileArg + 1]];
@@ -14,6 +15,208 @@ const d = map.N[0][0];
 const file = (path, status, base_path = null) => ({path,status,base_path,district:status === 'added' ? null : d,placed:false});
 const touched = [paths[0], paths[1], 'README.md', 'alone.py', 'renamed.py'].sort();
 const value = {id:'fixture-comparison',report:{version:1,base,head,base_files:map.F.length,base_districts:Object.keys(map.districts).length,districts_crossed:1,districts:[{id:d,name:map.names[String(d)] ?? 'fixture district',changed_files:3}],files:[file(paths[0],'modified'),file(paths[1],'deleted'),file('renamed.py','renamed',paths[2]),file('alone.py','added')],unplaced_files:['alone.py'],modularity_base:0.5,modularity_head:0.499,delta_q:-0.001,edges_added:[{source:paths[0],target:paths[3],source_district:d,target_district:d+1,weight:0.2,static_import:true,cause:'code'}],edges_removed:[{source:paths[1],target:paths[3],source_district:d,target_district:d+1,weight:0.3,static_import:false,cause:'prune'}],landmark_touches:[{file:paths[0],kind:'hazard',detail:'Synthetic hazard context'}],thresholds:{source:'default',max_districts:4,max_dq:0.0001},verdict:'fail',lower_bound:true,spread:{files_touched:touched.length,districts_touched:1,outside_usual:touched,cochange_expected:touched.map(path => ({path,neighbors:[]})),percentile_districts:25}},provenance:{repository:'fixture/town',base,head,report_version:1,thresholds:{source:'default',max_districts:4,max_dq:0.0001},base_map_source:'stored',base_map_sha256:'fixture-sha256',base_files:map.F.length,base_districts:Object.keys(map.districts).length,indexed_changes:4,outside_graph:[file('README.md','modified')],tolmap_version:'fixture',build_revision:'fixture',resolution:1.1,prune:'node-relative',seed:7,refs:'hand',created_at:'0'}};
+
+async function checkPersonalSnapshot(page, profile) {
+  const slug = '/personal/town';
+  const exact = '/snapshot/original';
+  const snapshotRequests = [];
+  const sourceRequests = [];
+  const compareRequests = [];
+  const delayed = {};
+  const rebuiltDistrict = `${map.names[d]} (rebuilt)`;
+  const { repo, q, lang, names, districts, roads, coverage } = map;
+  const overview = { repo, q, lang, names, districts, roads, coverage, file_count: map.F.length,
+    has_parcels: !!map.P, map_sha256: value.provenance.base_map_sha256, files: {}, landmarks: [], flows: [], summaries: {} };
+  const fileDetails = Object.fromEntries(map.F.map((path, i) => [i, {
+    path, node: map.N[i], code_lines: map.C[i], is_test: false, parcel: map.P?.[i], symbols: map.S[i] ?? [],
+    centroid: map.footprint_centroids?.[i], neighbourhood: map.file_neighbourhoods?.[i],
+  }]));
+  await page.route(`**${slug}?*`, async route => {
+    if (!route.request().isNavigationRequest()) return route.fallback();
+    const response = await route.fetch();
+    const body = (await response.text()).replace('<head>', '<head><meta name="tolmap-personal">');
+    await route.fulfill({ response, body });
+  });
+  await page.route('**/api/maps/**', async route => {
+    const url = new URL(route.request().url());
+    const kind = url.searchParams.get('kind');
+    const requestedCommit = url.searchParams.get('commit');
+    const id = url.pathname.includes('/rebuilt') || (url.pathname === `/api/maps${slug}/query` && requestedCommit) ? 'rebuilt' : 'original';
+    const headers = { 'x-tolmap-snapshot': id, 'x-tolmap-commit': id === 'original' ? base : head, 'x-tolmap-repository-id': 'town' };
+    if (url.pathname.startsWith('/api/maps/snapshot/') || (url.pathname === `/api/maps${slug}/query` && kind)) {
+      snapshotRequests.push(id);
+    }
+    if (kind === 'overview') {
+      const data = id === 'original' ? overview : {
+        ...overview, map_sha256: 'rebuilt-sha256', names: { ...names, [d]: rebuiltDistrict },
+      };
+      return route.fulfill({ json: { kind, data }, headers });
+    }
+    if (kind === 'search') {
+      const i = map.F.indexOf(url.searchParams.get('q'));
+      const data = i < 0 ? [] : [{ file: i, path: map.F[i], district: map.N[i][0], symbol_index: null, symbol: null }];
+      return route.fulfill({ json: { kind, data }, headers });
+    }
+    if (kind === 'district') {
+      const district = Number(url.searchParams.get('district'));
+      if (district === d && delayed.district) await delayed.district.promise;
+      const data = { district, files: fileDetails, edges: map.E, uses: map.U, neighbourhoods: map.neighbourhoods ?? {}, symbols: null };
+      return route.fulfill({ json: { kind, data }, headers });
+    }
+    if (/^\/api\/maps\/snapshot\/(original|rebuilt)$/.test(url.pathname)) {
+      if (delayed.whole) await delayed.whole.promise;
+      return route.fulfill({ json: map, headers });
+    }
+    if (url.pathname.endsWith('/source')) sourceRequests.push(url.pathname);
+    return route.fallback();
+  });
+  await page.route('**/api/compare/**', route => {
+    const { pathname } = new URL(route.request().url());
+    compareRequests.push(pathname);
+    return route.fulfill({ json: value });
+  });
+
+  await page.goto(`${baseUrl}${slug}?file=${encodeURIComponent(paths[0])}`);
+  const action = page.getByRole('button', { name: 'Read selected source', exact: true });
+  await action.waitFor();
+  const canvas = page.locator('svg.map-svg');
+  const card = page.locator('[data-sheet-card="file"]');
+  await card.waitFor();
+  await canvas.evaluate(el => el.setAttribute('data-snapshot-test', 'original'));
+  await page.getByRole('button', { name: 'Zoom in', exact: true }).click();
+  await settleCamera(page);
+  const camera = await cameraBoxes(page);
+  assert.ok(camera.length);
+  const assertSnapshot = (start, action) => {
+    const requests = snapshotRequests.slice(start);
+    assert.ok(requests.every(id => id === 'original'),
+      `${action} made a request resolving to a different saved snapshot`);
+  };
+  const beforeSource = snapshotRequests.length;
+  await action.click();
+  await page.locator('.cm-content').waitFor();
+  assert.equal(new URL(page.url()).searchParams.get('commit'), base, 'opening Source pins the omitted commit');
+  assertSnapshot(beforeSource, 'Source');
+  assert.deepEqual(sourceRequests, [`/api/maps${exact}/source`]);
+  assert.equal(await canvas.getAttribute('data-snapshot-test'), 'original', 'pinning Source must preserve the mounted canvas');
+  await page.getByRole('button', { name: 'Return to map', exact: true }).click();
+  await card.waitFor();
+  assert.equal(new URL(page.url()).searchParams.get('file'), paths[0]);
+  await settleCamera(page);
+  assert.deepEqual(await cameraBoxes(page), camera, 'Source must preserve the camera');
+
+  const beforeCompare = snapshotRequests.length;
+  await page.getByRole('button', { name: 'Compare commits', exact: true }).click();
+  const panel = page.getByRole('complementary', { name: 'Change impact' });
+  await panel.getByRole('textbox', { name: 'Base commit' }).fill(base);
+  await panel.getByRole('textbox', { name: 'Head commit' }).fill(head);
+  await panel.getByRole('button', { name: 'Compare commits' }).click();
+  await panel.getByText('Structural signal:', { exact: false }).waitFor();
+  assert.ok(compareRequests.length && compareRequests.every(path => path === `/api/compare${exact}`));
+  await settleCamera(page);
+  assertSnapshot(beforeCompare, 'Compare');
+  assert.equal(await canvas.getAttribute('data-snapshot-test'), 'original');
+  assert.deepEqual(await cameraBoxes(page), camera, 'Compare must preserve the camera');
+  const changed = panel.locator('li').filter({ has: page.getByRole('button', { name: paths[0], exact: true }) });
+  await changed.getByRole('link', { name: 'base source' }).click();
+  await page.locator('.cm-content').waitFor();
+  assert.deepEqual(sourceRequests, [`/api/maps${exact}/source`, `/api/maps${exact}/source`]);
+  assertSnapshot(beforeCompare, 'Compare base source');
+
+  if (profile === 'desktop') await checkDelayedDesktopState(page, slug, delayed, rebuiltDistrict);
+}
+
+async function checkDelayedDesktopState(page, slug, delayed, rebuiltDistrict) {
+  const panel = page.locator('[data-desktop-panel]');
+  const back = panel.locator('[data-panel-back]');
+  const folders = panel.locator('[data-district-folders-toggle]');
+  const files = panel.locator('[data-district-files-toggle]');
+  const assertDisclosures = async (expanded) => {
+    assert.equal(await folders.getAttribute('aria-expanded'), String(expanded), 'folders disclosure');
+    assert.equal(await files.getAttribute('aria-expanded'), String(expanded), 'key files disclosure');
+  };
+  const navigateMap = patch => page.evaluate(async patch => {
+    const { router } = await import('/src/router.tsx');
+    await router.navigate({ to: location.pathname, search: previous => ({ ...previous, ...patch }) });
+  }, patch);
+
+  delayed.district = Promise.withResolvers();
+  await page.goto(`${baseUrl}${slug}?d=${d}`);
+  try {
+    await assertDisclosures(false);
+    const requesting = page.waitForRequest(request => {
+      const url = new URL(request.url());
+      return url.searchParams.get('kind') === 'district' && url.searchParams.get('district') === String(d);
+    });
+    await folders.click();
+    await files.click();
+    await requesting;
+    await panel.getByText('Loading district detail…', { exact: true }).waitFor();
+    await assertDisclosures(true);
+  } finally {
+    delayed.district.resolve();
+  }
+  await panel.locator('[data-district-path]').first().waitFor();
+  await panel.locator('[data-district-key-file]').first().waitFor();
+  await assertDisclosures(true);
+
+  // Change the pin in the live route while keeping the district selected.
+  await navigateMap({ commit: head });
+  await panel.getByRole('heading', { name: rebuiltDistrict, exact: true }).waitFor();
+  await assertDisclosures(false);
+
+  const quality = panel.locator('[data-desktop-quality]');
+  const path = panel.locator('[data-path-state="picking"]');
+  const pendingWhole = page.getByText('Loading map data…', { exact: true });
+  const activeCrumb = panel.locator('[data-panel-crumb][aria-current="page"]');
+  const assertCrumb = async label => {
+    assert.equal(await activeCrumb.getAttribute('aria-label'), label, 'active desktop breadcrumb');
+  };
+  await page.goto(`${baseUrl}${slug}?layer=d`);
+  delayed.whole = Promise.withResolvers();
+  try {
+    await panel.locator('[data-open-map-quality]').click();
+    await pendingWhole.waitFor();
+    await quality.waitFor();
+    await assertCrumb('Map quality');
+  } finally {
+    delayed.whole.resolve();
+  }
+  await pendingWhole.waitFor({ state: 'hidden' });
+  await quality.waitFor();
+  await assertCrumb('Map quality');
+  await back.click();
+  await panel.locator('[data-desktop-overview]').waitFor();
+  await quality.waitFor({ state: 'hidden' });
+
+  await page.goto(`${baseUrl}${slug}?file=${encodeURIComponent(paths[0])}`);
+  const startPath = panel.locator('[data-path-start="from"]');
+  delayed.whole = Promise.withResolvers();
+  try {
+    await startPath.click();
+    await pendingWhole.waitFor();
+    await path.waitFor();
+    await assertCrumb('Path');
+  } finally {
+    delayed.whole.resolve();
+  }
+  await pendingWhole.waitFor({ state: 'hidden' });
+  await path.waitFor();
+  await assertCrumb('Path');
+  await back.click();
+  await startPath.waitFor();
+  await assertCrumb(paths[0].split('/').at(-1));
+
+  await startPath.click();
+  await path.waitFor();
+  await navigateMap({ file: undefined, d });
+  await panel.locator('[data-sheet-card="district"]').waitFor();
+  await path.waitFor({ state: 'hidden' });
+  await assertCrumb(map.names[d]);
+  assert.equal(new URL(page.url()).searchParams.get('d'), String(d));
+  console.log('desktop: district disclosures, Map quality and Path survived delayed map data');
+}
+
 await mkdir('shots/comparison', {recursive:true});
 const browser = await chromium.launch({headless:true});
 try {
@@ -139,6 +342,8 @@ try {
       assert.equal(mapUrl.searchParams.has('compare'),false,'returning closes comparison');
       await page.getByRole('button',{name:'Compare commits',exact:true}).waitFor();
       await assertShell();
+      await checkPersonalSnapshot(page, profile);
+      console.log(`${profile}: Source and Compare retained the original personal snapshot`);
     } catch (error) {
       console.error(`[comparison-browser:${profile}] ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
       console.error(`[comparison-browser:${profile}] diagnostics: ${JSON.stringify(diagnostics)}`);

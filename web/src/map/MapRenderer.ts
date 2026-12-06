@@ -1,3 +1,4 @@
+import type { DistrictSummary } from "@bindings/DistrictSummary";
 import type { LensComparison } from "@bindings/LensComparison";
 import type { LensReport } from "@bindings/LensReport";
 import type { LensTarget } from "@bindings/LensTarget";
@@ -171,6 +172,7 @@ function hollowTriangleGlyph(parent: [number, number], child: [number, number], 
 }
 
 export interface MapRenderState {
+  pieces?: { flows: readonly DistrictFlow[]; requested: ReadonlySet<number>; loaded?: ReadonlySet<number>; summaries?: Record<number, DistrictSummary> };
   lens?: LensReport;
   /** Issue #348: the debt lens's suggested cuts by directed district pair
    * (`cutRoads`). drawRoads paints those roads red, stronger with more cut
@@ -227,6 +229,7 @@ export interface MapRendererCallbacks {
    * Set add on the caller's side) -- the renderer has no notion of "already
    * asked" beyond a per-document dedupe against redundant same-paint calls. */
   onNeedSymbols(district: number): void;
+  onNeedDistrict?(district: number): void;
   /** Fired once a drag has actually moved the map, so React can dismiss
    * transient chrome (the mobile drawer, a suggestion list) the way a real
    * map app does. */
@@ -626,16 +629,16 @@ export class MapRenderer {
    * ramps. Route-finding (BFS over the import graph) lives in map/graph.ts
    * and is called from React (MapView), not here — the renderer only draws
    * whatever Route object it's handed in render(state). */
-  loadDocument(doc: MapDocument) {
+  loadDocument(doc: MapDocument, flows?: readonly DistrictFlow[]) {
     // A render() still held from the previous document must never be
     // applied over this one (see renderGate.ts); fit(false, state) paints
     // the new document's state directly.
     this.renderGate.drop();
     this.overviewDistricts = null;
     this.clearOverviewDistrictHighlight();
-    this.maxLoc = Math.max(1, ...doc.N.map((r) => r[3]));
-    this.maxCh = Math.max(1, ...doc.N.map((r) => r[5]));
-    this.maxCx = Math.max(1, ...doc.N.map((r) => r[4]));
+    this.maxLoc = doc.N.reduce((max, row) => Math.max(max, row[3]), 1);
+    this.maxCh = doc.N.reduce((max, row) => Math.max(max, row[5]), 1);
+    this.maxCx = doc.N.reduce((max, row) => Math.max(max, row[4]), 1);
     // Desktop hover's import-link preview (scope item 4): built once here,
     // not per-hover -- see the HOVER fields' doc comment above.
     const { adj, radj } = buildAdj(doc);
@@ -658,10 +661,11 @@ export class MapRenderer {
     this.districtWorldBounds.clear();
     this.fileRank.clear();
     this.fileBasenames = doc.F.map((path) => path.split("/").pop()!);
-    this.fileLabelOrder = [...doc.N.keys()].sort((a, b) =>
+    this.fileLabelOrder = doc.N.flatMap((_, i) => [i]).sort((a, b) =>
       (FI(doc, b) + LOC(doc, b) / 50) - (FI(doc, a) + LOC(doc, a) / 50) || a - b);
     const basenameCounts = new Map<string, number>();
     for (let i = 0; i < doc.N.length; i++) {
+      if (!doc.N[i]) continue;
       const key = `${D_(doc, i)}\0${this.fileBasenames[i]}`;
       basenameCounts.set(key, (basenameCounts.get(key) ?? 0) + 1);
     }
@@ -679,7 +683,7 @@ export class MapRenderer {
       doc.districts[b].size - doc.districts[a].size || +a - +b);
     this.desktopLabelDistrictIds = [...this.drawableDistrictIds].sort((a, b) =>
       doc.districts[b].size - doc.districts[a].size || +a - +b);
-    this.roadFlows = aggregateDistrictFlows(doc);
+    this.roadFlows = flows ? new Map(flows.map(flow => [`${flow.a}-${flow.b}`, flow])) : aggregateDistrictFlows(doc);
     this.roadPlan = buildRoadPlan(doc, this.roadFlows);
     this.roadMaxTotal = Math.max(1, ...this.roadPlan.map((r) => r.total));
     this.hubSet = computeHubs(doc);
@@ -711,6 +715,7 @@ export class MapRenderer {
     const isLandmark = new Set(doc.L.map(([i]) => i));
     const byDistrict = new Map<number, number[]>();
     for (let i = 0; i < doc.N.length; i++) {
+      if (!doc.N[i]) continue;
       const d = D_(doc, i);
       this.unconnectedFile[i] = districtClass(doc.districts[String(d)]) === "unconnected" ? 1 : 0;
       if (!byDistrict.has(d)) byDistrict.set(d, []);
@@ -961,6 +966,7 @@ export class MapRenderer {
   }
 
   private applyRender(state: MapRenderState) {
+    if (this.state?.doc !== state.doc) this.loadDocument(state.doc, state.pieces?.flows);
     this.state = state;
     // Issue #51: a real state change (selection, layer, geo, a route...)
     // always gets a full paint(), never a transform -- preview() only ever
@@ -1176,6 +1182,7 @@ export class MapRenderer {
     };
     if (geo === "t") {
       for (let file = 0; file < doc.N.length; file++) {
+        if (!doc.N[file]) continue;
         if (!wanted.has(D_(doc, file))) continue;
         const [x, y, w, h] = RECT(doc, file);
         put(x, y);
@@ -1693,6 +1700,7 @@ export class MapRenderer {
     // each re-call it when one value serves the whole frame.
     const fs = this.fitScale();
     const zf0 = this.k / fs;
+    const outlinesOnly = this.outlinesOnly(zf0);
     // Issue #63: the zoom-out anchor for islandFadeOpacity's V curve -- see
     // that method's own comment. `fullScale()` is bounds()-cached the same
     // way `fitScale()` is (issue #64), so this is one more O(1) division,
@@ -1704,6 +1712,14 @@ export class MapRenderer {
     // same float either way since it's the same deterministic computation,
     // just done once instead of N times.
     const dotZoom = Math.sqrt(zf0);
+    if (state.pieces?.loaded && zf0 > 1.4) {
+      for (const [id, [left, top, right, bottom]] of this.districtWorldBounds) {
+        if (state.pieces.requested.has(id) || state.pieces.loaded.has(id)) continue;
+        if (this.X(right) < 0 || this.X(left) > this.VW || this.Y(bottom) < 0 || this.Y(top) > this.VH) continue;
+        const district = doc.districts[id];
+        if (this.k * Math.sqrt(this.districtArea.get(id)! / district.size) >= 7) this.callbacks.onNeedDistrict?.(id);
+      }
+    }
 
     // Selection links (a user-reported readability gap: hovering a file
     // showed its import neighbours, selecting one showed nothing). Only
@@ -1861,7 +1877,7 @@ export class MapRenderer {
     // today, since footprint mode's own `geo !== "t"` covers "r" and "p"
     // both -- CELL keeps first-match priority defensively, not because a
     // real conflict is expected).
-    const FOOTPRINTS = this.hasFootprints && geo !== "t";
+    const FOOTPRINTS = !outlinesOnly && this.hasFootprints && geo !== "t";
     // Perf follow-up: only the district ("d") layer's fill is a pure
     // function of (district, shade) -- see the per-file loop's own comment
     // on batchFootprint/footprint for why churn/complexity/package stay
@@ -1916,8 +1932,9 @@ export class MapRenderer {
         })()
       : null;
     const filesNeedingCards: number[] = [];
-    for (let i = 0; i < doc.N.length; i++) {
-      if (this.unconnectedFile[i]) continue;
+    for (let i = 0; !outlinesOnly && i < doc.N.length; i++) {
+      if (!doc.N[i]) continue;
+      if (this.unconnectedFile[i] || !this.hasFileGeometry(i)) continue;
       if (CELL && doc.P![String(i)]) {
         const p = this.px(i);
         const cx = this.X(p[0]);
@@ -2075,7 +2092,7 @@ export class MapRenderer {
       g.appendChild(node);
     }
 
-    const reservedHubCandidates = reserveMarkers ? this.hubCandidates() : null;
+    const reservedHubCandidates = outlinesOnly ? [] : reserveMarkers ? this.hubCandidates() : null;
     const reservedMarkerBoxes = (reservedHubCandidates ?? []).map(
       ({ cx, cy, r }): [number, number, number, number] => [cx - r - 1, cy - r - 1, 2 * (r + 1), 2 * (r + 1)],
     );
@@ -2277,7 +2294,7 @@ export class MapRenderer {
     // A5: folder labels, then hub labels, then file labels -- the tail of
     // the old drawLabels(), now reusing the SAME `placed` list rather than a
     // fresh local one (see placeDistrictLabels's own call above for why).
-    this.placeContentLabels(g, placed, alwaysDrawn, zf0, hubCandidates, desktopLabels, reserveMarkers, desktopRoomDistricts, desktopRoomExceptions);
+    if (!outlinesOnly) this.placeContentLabels(g, placed, alwaysDrawn, zf0, hubCandidates, desktopLabels, reserveMarkers, desktopRoomDistricts, desktopRoomExceptions);
 
     // Issue #82 C2 scope item 4: reference lines for the selected symbol (if
     // any), topmost so they read over labels and hub rings -- a fresh,
@@ -2833,6 +2850,7 @@ export class MapRenderer {
     const compact = compactMap(this.mapBoxW, this.mapBoxH);
     const rawCandidates: HubRingCandidate[] = [];
     for (const hub of hubs) {
+      if (!this.hasFileGeometry(hub.i)) continue;
       if (this.unconnectedFile[hub.i]) continue;
       const p = this.anchor(hub.i);
       const cx = this.X(p[0]);
@@ -4279,6 +4297,7 @@ export class MapRenderer {
       const shownRepeated = new Set<string>();
       let n = 0;
       for (const i of this.fileLabelOrder) {
+        if (!this.hasFileGeometry(i)) continue;
         if (n >= budget) break;
         // Issue #48: never label a file whose dot the density budget hid --
         // a floating name with nothing under it reads as a bug, not a
@@ -4849,6 +4868,7 @@ export class MapRenderer {
       lensComparison,
       lensRoads: this.state!.lensRoads,
       districtPaths,
+      districtSummaries: this.state!.pieces?.summaries,
       roadPlan: this.drawnRoads,
       streetCache: this.streetCache,
       inAdj: this.inAdj,
@@ -5124,6 +5144,17 @@ export class MapRenderer {
   // captured pointer, may never fire at all — a data attribute survives
   // both, because the browser resolves the click target itself and we just
   // read it back off whatever element (or its ancestor) is still there.
+  private hasFileGeometry(file: number) {
+    const state = this.state!;
+    const loaded = state.pieces?.loaded;
+    return !loaded || (loaded.has(D_(state.doc, file)) && (!state.doc.P || !!state.doc.P[file]));
+  }
+
+  private outlinesOnly(zoom: number) {
+    const state = this.state;
+    return !!state?.pieces && zoom <= 1 && state.sel == null && state.selD == null;
+  }
+
   /** Bug fix #3's own data-k walk, extended (perf follow-up, issue #82): a
    * BATCHED footprint (batchFootprint/flushFootprintBatches) has no element
    * of its own to carry a data-k, and is pointer-events:none by design, so
@@ -5159,7 +5190,7 @@ export class MapRenderer {
     while (t && t !== this.svg && !t.getAttribute?.("data-k")) t = t.parentNode as Element | null;
     const kk = t && t !== this.svg ? t.getAttribute?.("data-k") : null;
     const isBarePolygon = !!t && t !== this.svg && t.tagName?.toLowerCase() === "path" && !!kk?.startsWith("d:");
-    if (this.hasFootprints && this.footprintIndex && this.state && (kk == null || isBarePolygon)) {
+    if (this.hasFootprints && this.footprintIndex && this.state && !this.outlinesOnly(this.k / this.fitScale()) && (kk == null || isBarePolygon)) {
       const [sx, sy] = this.toSvg({ clientX, clientY });
       const wx = (sx - this.tx) / this.k;
       const wy = (sy - this.ty) / this.k;
@@ -5167,7 +5198,7 @@ export class MapRenderer {
       // painted edge can move at most 0.071 px from the indexed world edge.
       const boundaryTolerance = allowBatchBoundary ? 0.08 / this.k : 0;
       const i = hitTestFootprint(this.state.doc, this.footprintIndex, wx, wy, boundaryTolerance);
-      if (i != null) return "f:" + i;
+      if (i != null && this.hasFileGeometry(i)) return "f:" + i;
     }
     return kk;
   }

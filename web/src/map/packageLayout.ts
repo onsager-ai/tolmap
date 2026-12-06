@@ -131,7 +131,7 @@ function packagePath(parts: readonly string[], depth: number): string {
 function makeGrouping(fileParts: readonly (readonly string[])[], depth: number): PackageGrouping {
   const counts = new Map<string, number>();
   const paths = fileParts.map((parts) => packagePath(parts, depth));
-  for (const path of paths) counts.set(path, (counts.get(path) ?? 0) + 1);
+  paths.forEach(path => counts.set(path, (counts.get(path) ?? 0) + 1));
 
   const ranked = [...counts.entries()].sort((a, b) => b[1] - a[1] || compareText(a[0], b[0]));
   const shown = ranked.slice(0, PACKAGE_GROUP_LIMIT);
@@ -301,10 +301,13 @@ function districtBreakdown(indices: readonly number[], fileParts: readonly (read
 /** All package/directory derivation for one document. MapView memoises this
  * by document reference, and every renderer/component consumer receives
  * these arrays, maps and sets directly rather than re-walking `F`. */
-export function buildPackageLayout(doc: MapDocument): PackageLayout {
-  const fileParts = doc.F.map(directoryParts);
-  const maxDepth = Math.max(1, ...fileParts.map((parts) => parts.length));
-  const commonRootDepth = commonPrefixLength(fileParts);
+export function buildPackageLayout(doc: MapDocument, loaded?: ReadonlySet<number>): PackageLayout {
+  const fileParts: string[][] = [];
+  doc.F.forEach((path, index) => {
+    if (!loaded || loaded.has(D_(doc, index))) fileParts[index] = directoryParts(path);
+  });
+  const maxDepth = fileParts.reduce((depth, parts) => Math.max(depth, parts.length), 1);
+  const commonRootDepth = commonPrefixLength(fileParts.filter(() => true));
   const minDepth = Math.min(maxDepth, commonRootDepth + 1);
   const groupings = new Map<number, PackageGrouping>();
   for (let depth = minDepth; depth <= maxDepth; depth++) groupings.set(depth, makeGrouping(fileParts, depth));
@@ -314,9 +317,10 @@ export function buildPackageLayout(doc: MapDocument): PackageLayout {
 
   const roots = new Map<string, MutableDirectoryNode>();
   const directoryMembers = new Map<string, number[]>();
-  directoryMembers.set(".", doc.F.map((_, index) => index));
+  directoryMembers.set(".", fileParts.flatMap((_, index) => [index]));
   for (let index = 0; index < fileParts.length; index++) {
     const parts = fileParts[index];
+    if (!parts) continue;
     let children = roots;
     let prefix = "";
     for (const name of parts) {
@@ -357,6 +361,7 @@ export function buildPackageLayout(doc: MapDocument): PackageLayout {
 
   const membersByDistrict = new Map<number, number[]>();
   for (let index = 0; index < doc.N.length; index++) {
+    if (!fileParts[index]) continue;
     const district = D_(doc, index);
     const members = membersByDistrict.get(district);
     if (members) members.push(index);
@@ -384,7 +389,7 @@ export function buildPackageLayout(doc: MapDocument): PackageLayout {
     }
   }
   const unconnectedFiles = doc.N.flatMap((row, i) =>
-    districtClass(doc.districts[String(row[0])]) === "unconnected" ? [i] : []);
+    fileParts[i] && districtClass(doc.districts[String(row[0])]) === "unconnected" ? [i] : []);
   const groups = new Map<string, number[]>();
   for (const i of unconnectedFiles) {
     const path = doc.F[i].split("/").slice(0, -1).join("/") || ".";

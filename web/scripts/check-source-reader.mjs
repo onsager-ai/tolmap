@@ -289,8 +289,23 @@ for(const [width,height] of [[320,568],[390,844],[844,390],[768,1024],[1280,900]
    ? breadcrumbPage.locator('[data-sheet-card="overview"]').getByText('reader',{exact:true})
    : root;
 
+  const openingQueries=[];
+  const recordOpening=request=>{const url=new URL(request.url());if(url.pathname.startsWith('/api/maps/snapshot/'))openingQueries.push(url);};
+  breadcrumbPage.on('request',recordOpening);
   await breadcrumbPage.goto(snapshotUrl);
   await overview.waitFor();
+  await breadcrumbPage.locator('svg.map-svg path[data-k^="d:"]').first().waitFor();
+  breadcrumbPage.off('request',recordOpening);
+  assert(openingQueries.some(url=>url.pathname.endsWith('/query')&&url.searchParams.get('kind')==='overview'));
+  assert(!openingQueries.some(url=>url.pathname===`/api/maps/snapshot/${fixture.snapshotA}`||['district','search'].includes(url.searchParams.get('kind'))));
+  assert.equal(await breadcrumbPage.locator('svg.map-svg [data-k^="f:"]').count(),0,'overview drew file hit targets');
+  if(!phoneShell){
+   const svg=breadcrumbPage.locator('svg.map-svg');
+   await svg.evaluate(el=>el.setAttribute('data-query-fixture-canvas','active'));
+   await breadcrumbPage.locator('button[data-layer="p"]').click();
+   await breadcrumbPage.locator('[data-desktop-overview][data-overview-layer="p"]').waitFor();
+   assert.equal(await svg.getAttribute('data-query-fixture-canvas'),'active','loading the full graph remounted the map');
+  }
 
   await breadcrumbPage.goto(`${snapshotUrl}?d=${district}`);
   await breadcrumbPage.locator('[data-sheet-card="district"]').waitFor();

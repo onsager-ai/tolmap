@@ -41,6 +41,7 @@ export interface MapCanvasHandle {
 
 interface MapCanvasProps {
   doc: MapDocument;
+  pieces?: MapRenderState["pieces"];
   lens?: LensReport;
   lensRoads?: readonly CutRoad[];
   lensComparison?: LensComparison;
@@ -77,6 +78,7 @@ interface MapCanvasProps {
  * pan frame is the thing this split avoids. */
 export function MapCanvas({
   doc,
+  pieces,
   lens,
   lensRoads,
   lensComparison,
@@ -120,6 +122,7 @@ export function MapCanvas({
       onClearSelection: () => callbacksRef.current.onClearSelection(),
       onSelectDirectory: (path) => callbacksRef.current.onSelectDirectory(path),
       onPreviewDirectory: (path) => callbacksRef.current.onPreviewDirectory(path),
+      onNeedDistrict: (d) => callbacksRef.current.onNeedDistrict?.(d),
       onNeedSymbols: (d) => callbacksRef.current.onNeedSymbols(d),
       onDragStart: () => callbacksRef.current.onDragStart?.(),
       onPanDismiss: () => callbacksRef.current.onPanDismiss?.(),
@@ -181,13 +184,14 @@ export function MapCanvas({
   useLayoutEffect(() => {
     const renderer = rendererRef.current;
     if (!renderer || !wrapRef.current) return;
-    renderer.loadDocument(doc);
+    renderer.loadDocument(doc, pieces?.flows);
     const r = wrapRef.current.getBoundingClientRect();
     renderer.resize(r.width, r.height);
     // Before fit(): the opening frame is measured against the real chrome.
     renderer.setInsets(insetsRef.current);
     const state: MapRenderState = {
       doc,
+      pieces,
       lens,
       lensRoads,
       lensComparison,
@@ -233,6 +237,7 @@ export function MapCanvas({
     }
     const state: MapRenderState = {
       doc,
+      pieces,
       lens,
       lensRoads,
       lensComparison,
@@ -254,7 +259,7 @@ export function MapCanvas({
       selHSym,
     };
     renderer.render(state);
-  }, [doc, lens, lensRoads, lensComparison, impactFiles, impactDistricts, geo, layer, sel, selSym, selD, route, packageGrouping, districtPaths, folderFiles, folderOnlyIslands, folderLabels, activeDirectory, districtSymbols, selHSym]);
+  }, [doc, pieces, lens, lensRoads, lensComparison, impactFiles, impactDistricts, geo, layer, sel, selSym, selD, route, packageGrouping, districtPaths, folderFiles, folderOnlyIslands, folderLabels, activeDirectory, districtSymbols, selHSym]);
 
   // docs/UX.md §3.3: new chrome insets (a sheet detent, a resize) reach the
   // renderer without moving the camera -- MapView decides when a move is

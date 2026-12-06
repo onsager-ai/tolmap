@@ -1,4 +1,5 @@
-import { useMemo, useState, type ReactNode } from "react";
+import type { DistrictSummary } from "@bindings/DistrictSummary";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import type { DistrictSymbols, MapDocument } from "@/types";
 import { CH, CODE_LINES, D_, LOC, districtClass, symbolsOf } from "@/map/geometry";
 import { KIND } from "@/map/constants";
@@ -161,6 +162,7 @@ export function OverviewCard({
   slug,
   layer,
   packageLayout,
+  summaries,
   packageGrouping,
   activeDirectory,
   tab,
@@ -176,6 +178,7 @@ export function OverviewCard({
   slug: string;
   layer: Layer;
   packageLayout: PackageLayout;
+  summaries?: Record<number, DistrictSummary>;
   packageGrouping: PackageGrouping;
   activeDirectory?: string;
   tab: "districts" | "folders";
@@ -235,7 +238,7 @@ export function OverviewCard({
       {layer === "d" ? (
         <div className="-mx-5 mt-2.5 border-t border-[var(--rule)]">
           {tab === "districts" ? (
-            <DistrictIndexList doc={doc} packageLayout={packageLayout} onPickKeyFile={onPickKeyFile} onSelectDistrict={onSelectDistrict} />
+            <DistrictIndexList doc={doc} packageLayout={packageLayout} summaries={summaries} onPickKeyFile={onPickKeyFile} onSelectDistrict={onSelectDistrict} />
           ) : (
             <div className="px-5">
               <FolderBody layout={packageLayout} activeDirectory={activeDirectory} onSelectDirectory={onSelectDirectory} nested={false} />
@@ -330,6 +333,9 @@ export function DistrictSheetCard({
   onBreadcrumbRepo,
   d,
   packageLayout,
+  summary,
+  detailStatus,
+  onRequestDetail,
   onClose,
   onZoomDistrict,
   onDetails,
@@ -347,6 +353,9 @@ export function DistrictSheetCard({
   onBreadcrumbRepo?(): void;
   d: number;
   packageLayout: PackageLayout;
+  summary?: DistrictSummary;
+  detailStatus?: string;
+  onRequestDetail?(district: number): void;
   onClose(): void;
   onZoomDistrict(d: number): void;
   /** The phone's "Details" (raise the sheet to Half). The desktop inspector
@@ -368,8 +377,12 @@ export function DistrictSheetCard({
   const filesExpanded = controlledFilesExpanded ?? localFilesExpanded;
   const onToggleFolders = onToggleFoldersProp ?? (() => setLocalFoldersExpanded((v) => !v));
   const onToggleFiles = onToggleFilesProp ?? (() => setLocalFilesExpanded((v) => !v));
+  useEffect(() => {
+    if (detailStatus && (foldersExpanded || filesExpanded)) onRequestDetail?.(d);
+  }, [d, detailStatus, foldersExpanded, filesExpanded, onRequestDetail]);
   const paths = packageLayout.districtPaths.get(d) ?? [];
   const largest = paths.find((p) => !p.other);
+  const mostly = summary ? summary.mostly : largest && largest.share >= 40 ? largest.path : null;
   const size = doc.districts[String(d)]?.size ?? 0;
   return (
     <div data-sheet-card="district">
@@ -383,9 +396,9 @@ export function DistrictSheetCard({
             <SheetTitle>{doc.names[d] ?? `district ${d}`}</SheetTitle>
             <p className="mt-1 truncate text-small text-[var(--dim)]" data-district-summary>
               <span className="text-[var(--on)]">{compactCount(size)}</span> files
-              {largest && largest.share >= 40 && (
+              {mostly != null && (
                 <>
-                  {" "}· mostly <span className="font-mono text-meta">{formatDirectory(largest.path!)}</span>
+                  {" "}· mostly <span className="font-mono text-meta">{formatDirectory(mostly)}</span>
                 </>
               )}
             </p>
@@ -409,6 +422,7 @@ export function DistrictSheetCard({
           doc={doc}
           d={d}
           paths={paths}
+          detailStatus={detailStatus}
           onSelectFile={onSelectFile}
           onSelectDistrict={onSelectDistrict}
           onSelectDirectory={onSelectDirectory}
@@ -602,6 +616,7 @@ export function FileSheetCard({
               <>
                 <SheetTitle mono>{doc.F[i].split("/").pop()}</SheetTitle>
                 <p className="mt-1 truncate font-mono text-meta text-[var(--dim)]">{doc.F[i]}</p>
+                {doc.test_files?.includes(i) && <span className="text-meta text-[var(--dim)]" data-file-test>Test file</span>}
               </>
             )}
           </div>
@@ -846,6 +861,7 @@ export interface StructureCardState {
   key: string;
   lines: string[];
   detail: StructureDetail;
+  status?: string;
 }
 
 export function StructureSheetCard({
@@ -898,6 +914,7 @@ export function StructureSheetCard({
       ) : (
         <>
           <Section title={`${detail.pairTotal} import${detail.pairTotal === 1 ? "" : "s"} behind it`} />
+          {card.status && <p role="status" className="py-2 text-meta">{card.status}</p>}
           <div className="-mx-5 border-t border-[var(--rule)]">
             {detail.pairs.map(([a, b], n) => (
               <div key={n} className="flex min-h-[44px] items-center gap-1.5 border-b border-[var(--rule)] px-5 font-mono text-meta">
@@ -922,6 +939,10 @@ export function StructureSheetCard({
 
 export interface SelectionCardProps {
   doc: MapDocument;
+  detailStatus?: string;
+  districtDetailStatus?: string;
+  districtSummary?: DistrictSummary;
+  onRequestDistrictDetail?(district: number): void;
   repositoryLabel?: string;
   packageLayout: PackageLayout;
   sel: number | null;
@@ -987,6 +1008,7 @@ export function SelectionCard(p: SelectionCardProps) {
   if (p.quality) {
     return <QualityCard doc={p.doc} packageLayout={p.packageLayout} onClose={p.onCloseQuality} onSelectFile={p.onSelectFile} desktopPanel={p.desktopPanel} compactRows={p.compactRows} touchTargets={p.touchTargets} />;
   }
+  if (p.detailStatus) return <p role="status" className="p-4 text-small">{p.detailStatus}</p>;
   if (p.sel != null) {
     return (
       <FileSheetCard
@@ -1025,6 +1047,9 @@ export function SelectionCard(p: SelectionCardProps) {
         onBreadcrumbRepo={p.onBreadcrumbRepo}
         d={p.selD}
         packageLayout={p.packageLayout}
+        summary={p.districtSummary}
+        detailStatus={p.districtDetailStatus}
+        onRequestDetail={p.onRequestDistrictDetail}
         onClose={p.onClearSelection}
         onZoomDistrict={p.onZoomDistrict}
         onDetails={p.onDistrictDetails}
