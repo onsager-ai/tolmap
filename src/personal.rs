@@ -93,8 +93,19 @@ fn commits_behind(path: &Path, base: &str, head: &str) -> Option<u32> {
         return None;
     }
     let range = format!("{base}..{head}");
-    git(path, &["rev-list", "--count", &range, "--"])
+    // Partial clones can otherwise fetch missing objects during rev-list.
+    let output = crate::source::git(path)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .args(["rev-list", "--count", &range, "--"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&output.stdout)
         .ok()?
+        .trim()
         .parse()
         .ok()
 }

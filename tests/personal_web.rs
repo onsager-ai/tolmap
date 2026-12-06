@@ -882,23 +882,43 @@ fn real_local_repository_add_poll_done() {
         )
     );
     assert_eq!(rows[0]["snapshot_count"], 1);
+    let indexed_commit = rows[0]["commit"].as_str().unwrap();
+    let freshness_path = format!(
+        "/api/maps/{}/{}/freshness?commit={indexed_commit}",
+        rows[0]["owner"].as_str().unwrap(),
+        rows[0]["repo"].as_str().unwrap()
+    );
     // A complete snapshot offers no retry; only a failed attempt does.
-    let (status, freshness) = http(
-        address,
-        "GET",
-        &format!(
-            "/api/maps/{}/{}/freshness?commit={}",
-            rows[0]["owner"].as_str().unwrap(),
-            rows[0]["repo"].as_str().unwrap(),
-            rows[0]["commit"].as_str().unwrap()
-        ),
-        "",
-    )
-    .unwrap();
+    let (status, freshness) = http(address, "GET", &freshness_path, "").unwrap();
     assert_eq!(status, 200, "{freshness}");
     assert_eq!(freshness["state"], "complete", "{freshness}");
     assert_eq!(freshness["retryable"], false, "{freshness}");
     assert_eq!(freshness["commits_behind"], 0, "{freshness}");
+    assert!(freshness["snapshot_age_seconds"].is_u64(), "{freshness}");
+
+    let advance = Command::new("git")
+        .arg("-C")
+        .arg(&checkout)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "advance checkout",
+        ])
+        .output()
+        .unwrap();
+    assert!(advance.status.success(), "{advance:?}");
+    let (status, freshness) = http(address, "GET", &freshness_path, "").unwrap();
+    assert_eq!(status, 200, "{freshness}");
+    assert_eq!(freshness["state"], "stale", "{freshness}");
+    assert_eq!(freshness["indexed_commit"], indexed_commit, "{freshness}");
+    assert_eq!(freshness["commits_behind"], 1, "{freshness}");
     assert!(freshness["snapshot_age_seconds"].is_u64(), "{freshness}");
 }
 /// Index two commits of a tiny repository through the CLI, then compare them
