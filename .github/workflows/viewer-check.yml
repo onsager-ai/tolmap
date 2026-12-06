@@ -22,6 +22,62 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  app-chrome:
+    name: App chrome (${{ matrix.revision }})
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [base, head]
+    defaults:
+      run:
+        working-directory: candidate/web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: harness
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.revision == 'base' && github.event.pull_request.base.sha || github.event.pull_request.head.sha }}
+          path: candidate
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.21.0"
+      - run: corepack enable && corepack prepare pnpm@9.15.9 --activate
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('candidate/web/pnpm-lock.yaml') }}
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Start the shared API fixture and candidate
+        env:
+          TOLMAP_API_PROXY_TARGET: http://127.0.0.1:8787
+        run: |
+          nohup node "$GITHUB_WORKSPACE/harness/web/scripts/mock-api-server.mjs" 8787 > mock-api.log 2>&1 &
+          nohup pnpm exec vite --host 127.0.0.1 --port 5176 --strictPort > vite.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:5176/api/healthz >/dev/null; then exit 0; fi
+            sleep 1
+          done
+          cat mock-api.log vite.log
+          exit 1
+      - name: Capture matched routes
+        env:
+          REVISION: ${{ matrix.revision }}
+        run: |
+          cp "$GITHUB_WORKSPACE/harness/web/scripts/check-app-chrome.mjs" scripts/
+          node scripts/check-app-chrome.mjs http://127.0.0.1:5176 "$REVISION" "$(git rev-parse HEAD)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: app-chrome-${{ matrix.revision }}
+          path: candidate/web/shots/app-chrome/
+          if-no-files-found: error
+
   lens-fixtures:
     name: pinned Flask lens fixtures
     runs-on: ubuntu-24.04

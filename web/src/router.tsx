@@ -30,7 +30,7 @@ const reservedRoutes = [...RESERVED_NAMES]
     createRoute({
       getParentRoute: () => rootRoute,
       path: `/${name}`,
-      component: ReservedPage,
+      component: () => <ReservedPage name={name} />,
     }),
   );
 

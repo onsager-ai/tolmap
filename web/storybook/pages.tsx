@@ -246,9 +246,9 @@ export function page(id: string): StoryObj<Args> {
         const name = id.slice('reserved-'.length);
         const product = root.querySelector('[data-product-page]');
         expect(product?.getAttribute('data-preview-route')).toBe(`/${name}`);
-        expect(product?.querySelector('h1')?.textContent).toBe('/');
-        expect(product?.textContent).toContain('This name is reserved for tolmap itself and will never route to a GitHub owner called "".');
-        expect(product?.querySelector('a[href="/"]')?.textContent).toContain('back to the map index');
+        expect(product?.querySelector('h1')?.textContent).toBe(`/${name}`);
+        expect(product?.textContent).toContain(`This name is reserved for tolmap itself and will never route to a GitHub owner called "${name}".`);
+        expect(product?.querySelector('main a[href="/"]')?.textContent).toContain('back to the map index');
       });
       if (['map-district', 'map-file', 'map-symbol'].includes(id) && root.querySelector('[data-panel-tab]')) await click('[data-panel-tab]');
       if (id === 'map-district') await waitFor(() => expect(root.querySelector('[data-sheet-card="district"]')).not.toBeNull());
