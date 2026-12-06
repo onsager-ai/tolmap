@@ -2551,6 +2551,8 @@ async function checkFileLabelTapSelects(browser, base) {
   const label = "tapping a file label selects that file (django)";
   console.log(`\n${label}`);
   const context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+  // Keep late-arriving symbol cards from covering the file label under test.
+  await context.route("**/maps/django/django.symbols/*.json", route => route.fulfill({ status: 404 }));
   const page = await context.newPage();
   await page.goto(`${base}/django/django`, { waitUntil: "domcontentloaded" });
   await page.waitForSelector("svg.map-svg path.hit");
@@ -2559,22 +2561,26 @@ async function checkFileLabelTapSelects(browser, base) {
 
   // The label must be inside the map's measured panel-open fit rectangle so
   // the panel cannot intercept either tap.
-  const target = await page.evaluate(() => {
+  const pickLabel = (files) => page.evaluate((files) => {
     const wrap = document.querySelector("[data-fit-insets]");
     const [il, it, ir, ib] = wrap.getAttribute("data-fit-insets").split(",").map(Number);
     const box = wrap.getBoundingClientRect();
     const safe = { left: box.left + il, top: box.top + it, right: box.right - ir, bottom: box.bottom - ib };
     const els = [...document.querySelectorAll("svg.map-svg text[data-file-label]")];
     for (const el of els) {
+      const index = Number(el.getAttribute("data-file-label"));
+      if (files && !files.includes(index)) continue;
       const r = el.getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) continue;
       const x = r.left + r.width / 2;
       const y = r.top + r.height / 2;
       if (x < safe.left || x > safe.right || y < safe.top || y > safe.bottom) continue;
-      return { x, y, index: Number(el.getAttribute("data-file-label")) };
+      if (document.elementFromPoint(x, y) !== el) continue;
+      return { x, y, index };
     }
     return null;
-  });
+  }, files);
+  const target = await pickLabel(null);
   if (!target) {
     report(false, `${label}: setup`, "no file label found after zooming in");
     await context.close();
@@ -2583,15 +2589,23 @@ async function checkFileLabelTapSelects(browser, base) {
   const doc = await (await fetch(`${base}/maps/django/django.json`)).json();
   const expectedDistrict = String(doc.N[target.index][0]);
   await page.mouse.click(target.x, target.y);
-  await page.waitForTimeout(300);
+  await settleCamera(page);
   report(new URL(page.url()).searchParams.get("d") === expectedDistrict && !new URL(page.url()).searchParams.has("file"),
     `${label}: the first tap selects the file's district (two-step tap, #82 C2)`,
     `expected d=${expectedDistrict} url=${page.url()}`);
-  await page.mouse.click(target.x, target.y);
+  // The district selection can reframe the map and change which labels fit.
+  const districtFiles = doc.N.flatMap(([d], i) => String(d) === expectedDistrict ? [i] : []);
+  const second = await pickLabel(districtFiles);
+  if (!second) {
+    report(false, `${label}: no tappable file label after selecting district ${expectedDistrict}`);
+    await context.close();
+    return;
+  }
+  await page.mouse.click(second.x, second.y);
   await page.waitForTimeout(300);
-  report(new URL(page.url()).searchParams.get("file") === doc.F[target.index],
+  report(new URL(page.url()).searchParams.get("file") === doc.F[second.index],
     `${label}: a second tap, now inside its own district, selects the file`,
-    `expected=${doc.F[target.index]} url=${page.url()}`);
+    `expected=${doc.F[second.index]} url=${page.url()}`);
   await context.close();
 }
 
