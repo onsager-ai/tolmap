@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { writeSync } from "node:fs";
-import { appendFile, mkdtemp, readFile, rm } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { get } from "node:http";
 import { createRequire } from "node:module";
 import { join } from "node:path";
@@ -737,14 +737,18 @@ function installPerfRecorder() {
   function frame(now) {
     const g = perf.gesture;
     if (g) {
-      if (g.lastFrame != null && g.settledMs == null) g.intervals.push(now - g.lastFrame);
-      g.lastFrame = now;
-      if (document.querySelector("svg.map-svg.previewing")) {
+      const previewing = document.querySelector("svg.map-svg.previewing") != null;
+      if (previewing) {
+        if (!g.previewSeen) g.lastFrame = now;
+        else if (g.lastFrame != null && g.settledMs == null) g.intervals.push(now - g.lastFrame);
+        g.lastFrame = now;
         g.previewSeen = true;
         g.settledMs = null;
         g.detailMs = null;
       } else if (g.previewSeen) {
-        g.settledMs ??= performance.now();
+        if (g.lastFrame != null && g.settledMs == null) g.intervals.push(now - g.lastFrame);
+        g.lastFrame = now;
+        g.settledMs ??= now;
         if (g.watchDetail && g.detailMs == null) {
           const footprint = document.querySelector("svg.map-svg [data-footprint-district]");
           if (footprint) {
@@ -784,9 +788,21 @@ async function procText(pid, file) {
   }
 }
 
-async function processChildren(pid) {
-  const children = (await procText(pid, `task/${pid}/children`)).trim().split(/\s+/).filter(Boolean);
-  return [...children, ...(await Promise.all(children.map(processChildren))).flat()];
+async function processChildren(pid, seen = new Set()) {
+  let tids;
+  try {
+    tids = await readdir(`/proc/${pid}/task`);
+  } catch (error) {
+    if (["ENOENT", "ESRCH", "EACCES", "EPERM"].includes(error.code)) return [];
+    throw error;
+  }
+  const childLists = await Promise.all(tids.map(async tid => {
+    const children = (await procText(pid, `task/${tid}/children`)).trim();
+    return children ? children.split(/\s+/).filter(Boolean) : [];
+  }));
+  const children = [...new Set(childLists.flat())].filter(child => !seen.has(child));
+  children.forEach(child => seen.add(child));
+  return [...children, ...(await Promise.all(children.map(child => processChildren(child, seen)))).flat()];
 }
 
 async function rendererPids(disk) {
@@ -794,7 +810,8 @@ async function rendererPids(disk) {
   // zygote children so RSS excludes the browser, GPU and service processes.
   const children = await processChildren(process.pid);
   const commands = await Promise.all(children.map(pid => procText(pid, "cmdline")));
-  const browser = children[commands.findIndex(cmd => cmd.split("\0").includes(`--user-data-dir=${disk}`))];
+  const browserIndex = commands.findIndex(cmd => cmd.split("\0").includes(`--user-data-dir=${disk}`));
+  const browser = browserIndex < 0 ? null : children[browserIndex];
   if (!browser) return [];
   const descendants = await processChildren(browser);
   const rendererCommands = await Promise.all(descendants.map(pid => procText(pid, "cmdline")));
@@ -1007,7 +1024,11 @@ async function measurePerf() {
       if (profile.name === "phone") {
         check(peakHeapBytes < 300 * MB, "peak sampled JS heap (MB)", round(peakHeapBytes / MB), "< 300");
         const rssPeak = peakRendererHwmKiB ?? peakRendererRssKiB;
-        if (rssPeak != null) check(rssPeak * 1024 < 300 * MB, "peak renderer RSS (MB)", round(rssPeak * 1024 / MB), "< 300");
+        if (process.platform === "linux" && (rssPeak == null || rssPeak <= 0)) {
+          failures.push("phone renderer RSS unavailable on Linux — renderer PID discovery failed");
+        } else if (rssPeak != null) {
+          check(rssPeak * 1024 < 300 * MB, "peak renderer RSS (MB)", round(rssPeak * 1024 / MB), "< 300");
+        }
       }
       check(memory.returnedCollected.heapBytes < memory.zoomedCollected.heapBytes, "post-GC overview heap (bytes)",
         memory.returnedCollected.heapBytes, `< post-GC zoomed heap (${memory.zoomedCollected.heapBytes})`);
