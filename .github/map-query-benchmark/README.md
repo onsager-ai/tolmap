@@ -29,9 +29,11 @@ the runner's CPU without CDP throttling. Each action and repetition uses its
 own fresh browser profile for the cold pass and relaunches Chromium over that
 same profile for the warm pass. The cold pass primes the same action, with no
 service worker or in-memory JavaScript state carried into the warm pass.
-Private query responses specify `private, no-store`, so the warm pass still exercises
-the server. The server and operating-system caches remain warm across runs
-and across the untimed district selection preflight.
+Snapshot district and symbols queries specify `private, max-age=3600, immutable`,
+so the warm pass can reuse their browser-cached responses. Search and non-snapshot
+queries specify `private, no-store` and still exercise the server on the warm pass.
+The server and operating-system caches remain warm across runs and across the
+untimed district selection preflight.
 
 - Overview runs from navigation to an on-screen district label with a
   clickable target verified via `elementFromPoint`. It records the first visible

@@ -231,6 +231,7 @@ async function withBrowser(profile, disk, run, {
 } = {}) {
   const phone = profile.width === 390;
   let context;
+  let browserCdp = null;
   let stage;
   const step = next => {
     stage = next;
@@ -280,8 +281,11 @@ async function withBrowser(profile, disk, run, {
       await cdp.send("Emulation.setCPUThrottlingRate", { rate: profile.cpu });
     }
     const { product } = await cdp.send("Browser.getVersion");
+    if (perf) {
+      browserCdp = (await context.browser()?.newBrowserCDPSession().catch(() => null)) ?? null;
+    }
     step("exercise viewer");
-    const result = await run(page, trace, phone, step, cdp);
+    const result = await run(page, trace, phone, step, cdp, browserCdp);
     assert.deepEqual(errors, [], "viewer raised a JavaScript error");
     return { ...result, chromium: product };
   };
@@ -295,7 +299,10 @@ async function withBrowser(profile, disk, run, {
     if (context) {
       step("close Chromium");
       try {
-        await within(5_000, () => context.close());
+        await within(5_000, async () => {
+          await browserCdp?.detach().catch(() => {});
+          await context.close();
+        });
       } catch (error) {
         // Abort this phase if the browser could leak into subsequent samples.
         abortBrowserPhase(error, { origin, stage, profile: profile.name });
@@ -368,7 +375,7 @@ async function mapEncoding(info, target) {
       });
       assert.equal(headers["content-encoding"], coding === "identity" ? undefined : coding);
       assert.match(headers.vary ?? "", /(?:^|, *)accept-encoding(?:,|$)/i);
-      assert.equal(headers["cache-control"], "private, no-store");
+      assert.equal(headers["cache-control"], "private, max-age=3600, immutable");
       return { body, headers };
     });
     const { body, headers, ...metrics } = measurement;
@@ -739,7 +746,7 @@ function installPerfRecorder() {
   function frame(now) {
     const g = perf.gesture;
     if (g) {
-      const previewing = document.querySelector("svg.map-svg.previewing") != null;
+      const previewing = document.querySelector(".map-layer.previewing, svg.map-svg.previewing") != null;
       if (previewing) {
         if (!g.previewSeen) g.lastFrame = now;
         else if (g.lastFrame != null && g.settledMs == null) g.intervals.push(now - g.lastFrame);
@@ -807,7 +814,7 @@ async function rendererPids(disk) {
       if (!childrenByPpid.has(ppid)) childrenByPpid.set(ppid, []);
       childrenByPpid.get(ppid).push(pid);
     }
-    const argv = cmdline.split("\0");
+    const argv = cmdline.split(/[\0 ]+/).filter(Boolean);
     argvByPid.set(pid, argv);
     if (argv.includes(`--user-data-dir=${disk}`) ||
         argv.some((arg, i) => arg === "--user-data-dir" && argv[i + 1] === disk)) {
@@ -829,14 +836,25 @@ async function rendererPids(disk) {
   return renderers;
 }
 
-async function perfMemory(page, cdp, disk, collect = false) {
+async function perfMemory(page, cdp, disk, collect = false, browserCdp = null) {
   if (collect) await cdp.send("HeapProfiler.collectGarbage");
   const { metrics } = await cdp.send("Performance.getMetrics");
   const heapBytes = metrics.find(({ name }) => name === "JSHeapUsedSize")?.value;
   assert(Number.isFinite(heapBytes) && heapBytes > 0, "CDP did not report JSHeapUsedSize");
   const { nodes: domNodes } = await cdp.send("Memory.getDOMCounters");
   const svgNodes = await page.locator("svg.map-svg *").count();
-  const pids = await rendererPids(disk);
+  let pids = [];
+  if (browserCdp) {
+    try {
+      const { processInfo = [] } = await browserCdp.send("SystemInfo.getProcessInfo");
+      pids = processInfo
+        .filter(proc => proc.type === "renderer" && Number.isInteger(proc.id) && proc.id > 0)
+        .map(proc => String(proc.id));
+    } catch {
+      // Use /proc when browser-level process information is unavailable.
+    }
+  }
+  if (!pids.length) pids = await rendererPids(disk);
   const statuses = await Promise.all(pids.map(pid => procText(pid, "status")));
   const maxKiB = key => {
     const values = statuses.flatMap(status => {
@@ -870,7 +888,7 @@ async function perfOverview(page) {
   await page.locator(fileGeometry).first().waitFor({ state: "detached" });
 }
 
-async function perfVisit(page, trace, phone, step, cdp, info, profile, disk) {
+async function perfVisit(page, trace, phone, step, cdp, browserCdp, info, profile, disk) {
   page.setDefaultTimeout(12_000);
   await cdp.send("Performance.enable");
   await cdp.send("HeapProfiler.enable");
@@ -892,7 +910,7 @@ async function perfVisit(page, trace, phone, step, cdp, info, profile, disk) {
   await perfOverview(page);
   const overviewMs = performance.now() - start;
   await finishWindow("overview", 0);
-  memory.overview = await perfMemory(page, cdp, disk);
+  memory.overview = await perfMemory(page, cdp, disk, false, browserCdp);
 
   step("zoom in and wait for settled footprints");
   trace.phase("zoom-in");
@@ -912,7 +930,7 @@ async function perfVisit(page, trace, phone, step, cdp, info, profile, disk) {
   const detailRender = await detail.jsonValue();
   await detail.dispose();
   await finishWindow("zoom-in", zoomStart);
-  memory.zoomed = await perfMemory(page, cdp, disk);
+  memory.zoomed = await perfMemory(page, cdp, disk, false, browserCdp);
 
   step("pan the detailed map");
   trace.phase("pan");
@@ -921,8 +939,8 @@ async function perfVisit(page, trace, phone, step, cdp, info, profile, disk) {
   gestures.pan = await endPerfGesture(page);
   await finishWindow("pan", panStart);
   await page.locator(footprints).first().waitFor({ state: "attached" });
-  memory.panned = await perfMemory(page, cdp, disk);
-  memory.zoomedCollected = await perfMemory(page, cdp, disk, true);
+  memory.panned = await perfMemory(page, cdp, disk, false, browserCdp);
+  memory.zoomedCollected = await perfMemory(page, cdp, disk, true, browserCdp);
 
   step("zoom out to the fitted overview");
   trace.phase("zoom-out");
@@ -939,8 +957,8 @@ async function perfVisit(page, trace, phone, step, cdp, info, profile, disk) {
       return [name, { count: durations.length, maxMs: Math.max(0, ...durations) }];
     }));
   }, windows);
-  memory.returned = await perfMemory(page, cdp, disk);
-  memory.returnedCollected = await perfMemory(page, cdp, disk, true);
+  memory.returned = await perfMemory(page, cdp, disk, false, browserCdp);
+  memory.returnedCollected = await perfMemory(page, cdp, disk, true, browserCdp);
 
   const cycles = [];
   const card = page.locator('[data-sheet-card="district"]');
@@ -964,7 +982,7 @@ async function perfVisit(page, trace, phone, step, cdp, info, profile, disk) {
     // Desktop remembers the expanded disclosure across district cards.
     if (await files.getAttribute("aria-expanded") === "false") await button(files, phone);
     await card.locator("[data-district-key-file]").first().waitFor({ state: "visible" });
-    const opened = await perfMemory(page, cdp, disk);
+    const opened = await perfMemory(page, cdp, disk, false, browserCdp);
     await button(phone ? card.getByRole("button", { name: "Clear selection", exact: true })
       : page.getByRole("button", { name: "Back one card", exact: true }), phone);
     await page.waitForURL(url => !url.searchParams.has("d"));
@@ -975,7 +993,8 @@ async function perfVisit(page, trace, phone, step, cdp, info, profile, disk) {
     await page.evaluate(() => { window.tolmapPerf.gesture = null; });
     await perfOverview(page);
     await trace.settle();
-    cycles.push({ district: Number(district), opened, closed: await perfMemory(page, cdp, disk, true) });
+    const closed = await perfMemory(page, cdp, disk, true, browserCdp);
+    cycles.push({ district: Number(district), opened, closed });
   }
   return { overviewMs, detailRender, gestures, longTasks, memory, cycles, network: trace.totals() };
 }
@@ -1013,7 +1032,8 @@ async function measurePerf() {
     const failures = [];
     try {
       const { gestures, cycles, memory, longTasks, ...metrics } = await disposable(disk =>
-        withBrowser(profile, disk, (page, trace, phone, step, cdp) => perfVisit(page, trace, phone, step, cdp, info, profile, disk),
+        withBrowser(profile, disk, (page, trace, phone, step, cdp, browserCdp) =>
+          perfVisit(page, trace, phone, step, cdp, browserCdp, info, profile, disk),
           { throttle: false, perf: true, deadlineMs: 180_000 }));
       const frames = Object.fromEntries(Object.entries(gestures).map(([name, { intervals }]) => [name, frameSummary(intervals)]));
       const peakLongTaskMs = Math.max(...Object.values(longTasks).map(({ maxMs }) => maxMs));
