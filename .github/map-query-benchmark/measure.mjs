@@ -226,7 +226,9 @@ function abortBrowserPhase(error, visit) {
   process.exit(1);
 }
 
-async function withBrowser(profile, disk, run, { origin = "candidate", progress, throttle = true, perf = false } = {}) {
+async function withBrowser(profile, disk, run, {
+  origin = "candidate", progress, throttle = true, perf = false, deadlineMs = 75_000,
+} = {}) {
   const phone = profile.width === 390;
   let context;
   let stage;
@@ -284,7 +286,7 @@ async function withBrowser(profile, disk, run, { origin = "candidate", progress,
     return { ...result, chromium: product };
   };
   try {
-    return await within(75_000, visit);
+    return await within(deadlineMs, visit);
   } catch (error) {
     error.visit = { origin, stage };
     if (!context && error instanceof DeadlineExceeded) abortBrowserPhase(error, { profile: profile.name });
@@ -788,43 +790,53 @@ async function procText(pid, file) {
   }
 }
 
-async function processChildren(pid, seen = new Set()) {
-  let tids;
-  try {
-    tids = await readdir(`/proc/${pid}/task`);
-  } catch (error) {
-    if (["ENOENT", "ESRCH", "EACCES", "EPERM"].includes(error.code)) return [];
-    throw error;
-  }
-  const childLists = await Promise.all(tids.map(async tid => {
-    const children = (await procText(pid, `task/${tid}/children`)).trim();
-    return children ? children.split(/\s+/).filter(Boolean) : [];
-  }));
-  const children = [...new Set(childLists.flat())].filter(child => !seen.has(child));
-  children.forEach(child => seen.add(child));
-  return [...children, ...(await Promise.all(children.map(child => processChildren(child, seen)))).flat()];
-}
-
 async function rendererPids(disk) {
-  // Each disposable profile owns one browser and page. Follow Chromium's
-  // zygote children so RSS excludes the browser, GPU and service processes.
-  const children = await processChildren(process.pid);
-  const commands = await Promise.all(children.map(pid => procText(pid, "cmdline")));
-  const browserIndex = commands.findIndex(cmd => cmd.split("\0").includes(`--user-data-dir=${disk}`));
-  const browser = browserIndex < 0 ? null : children[browserIndex];
-  if (!browser) return [];
-  const descendants = await processChildren(browser);
-  const rendererCommands = await Promise.all(descendants.map(pid => procText(pid, "cmdline")));
-  return descendants.filter((_, i) => rendererCommands[i].split("\0").includes("--type=renderer"));
+  if (process.platform !== "linux") return [];
+  // The per-thread children lists missed Playwright's Chromium processes on CI.
+  const pids = (await readdir("/proc")).filter(pid => /^\d+$/.test(pid));
+  const processes = await Promise.all(pids.map(pid => Promise.all([
+    procText(pid, "cmdline"), procText(pid, "status"),
+  ])));
+  const childrenByPpid = new Map();
+  const argvByPid = new Map();
+  const matchingPids = [];
+  for (const [i, pid] of pids.entries()) {
+    const [cmdline, status] = processes[i];
+    const ppid = /^PPid:\s+(\d+)/m.exec(status)?.[1];
+    if (ppid !== undefined) {
+      if (!childrenByPpid.has(ppid)) childrenByPpid.set(ppid, []);
+      childrenByPpid.get(ppid).push(pid);
+    }
+    const argv = cmdline.split("\0");
+    argvByPid.set(pid, argv);
+    if (argv.includes(`--user-data-dir=${disk}`) ||
+        argv.some((arg, i) => arg === "--user-data-dir" && argv[i + 1] === disk)) {
+      matchingPids.push(pid);
+    }
+  }
+
+  const browserPids = matchingPids.filter(pid => !argvByPid.get(pid).some(arg => arg.startsWith("--type=")));
+  const pending = browserPids.length ? browserPids : matchingPids;
+  const seen = new Set();
+  const renderers = [];
+  while (pending.length) {
+    const pid = pending.pop();
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    if (argvByPid.get(pid).includes("--type=renderer")) renderers.push(pid);
+    pending.push(...(childrenByPpid.get(pid) ?? []));
+  }
+  return renderers;
 }
 
-async function perfMemory(page, cdp, pids, collect = false) {
+async function perfMemory(page, cdp, disk, collect = false) {
   if (collect) await cdp.send("HeapProfiler.collectGarbage");
   const { metrics } = await cdp.send("Performance.getMetrics");
   const heapBytes = metrics.find(({ name }) => name === "JSHeapUsedSize")?.value;
   assert(Number.isFinite(heapBytes) && heapBytes > 0, "CDP did not report JSHeapUsedSize");
   const { nodes: domNodes } = await cdp.send("Memory.getDOMCounters");
   const svgNodes = await page.locator("svg.map-svg *").count();
+  const pids = await rendererPids(disk);
   const statuses = await Promise.all(pids.map(pid => procText(pid, "status")));
   const maxKiB = key => {
     const values = statuses.flatMap(status => {
@@ -880,8 +892,7 @@ async function perfVisit(page, trace, phone, step, cdp, info, profile, disk) {
   await perfOverview(page);
   const overviewMs = performance.now() - start;
   await finishWindow("overview", 0);
-  const pids = await rendererPids(disk);
-  memory.overview = await perfMemory(page, cdp, pids);
+  memory.overview = await perfMemory(page, cdp, disk);
 
   step("zoom in and wait for settled footprints");
   trace.phase("zoom-in");
@@ -901,7 +912,7 @@ async function perfVisit(page, trace, phone, step, cdp, info, profile, disk) {
   const detailRender = await detail.jsonValue();
   await detail.dispose();
   await finishWindow("zoom-in", zoomStart);
-  memory.zoomed = await perfMemory(page, cdp, pids);
+  memory.zoomed = await perfMemory(page, cdp, disk);
 
   step("pan the detailed map");
   trace.phase("pan");
@@ -910,8 +921,8 @@ async function perfVisit(page, trace, phone, step, cdp, info, profile, disk) {
   gestures.pan = await endPerfGesture(page);
   await finishWindow("pan", panStart);
   await page.locator(footprints).first().waitFor({ state: "attached" });
-  memory.panned = await perfMemory(page, cdp, pids);
-  memory.zoomedCollected = await perfMemory(page, cdp, pids, true);
+  memory.panned = await perfMemory(page, cdp, disk);
+  memory.zoomedCollected = await perfMemory(page, cdp, disk, true);
 
   step("zoom out to the fitted overview");
   trace.phase("zoom-out");
@@ -928,8 +939,8 @@ async function perfVisit(page, trace, phone, step, cdp, info, profile, disk) {
       return [name, { count: durations.length, maxMs: Math.max(0, ...durations) }];
     }));
   }, windows);
-  memory.returned = await perfMemory(page, cdp, pids);
-  memory.returnedCollected = await perfMemory(page, cdp, pids, true);
+  memory.returned = await perfMemory(page, cdp, disk);
+  memory.returnedCollected = await perfMemory(page, cdp, disk, true);
 
   const cycles = [];
   const card = page.locator('[data-sheet-card="district"]');
@@ -953,7 +964,7 @@ async function perfVisit(page, trace, phone, step, cdp, info, profile, disk) {
     // Desktop remembers the expanded disclosure across district cards.
     if (await files.getAttribute("aria-expanded") === "false") await button(files, phone);
     await card.locator("[data-district-key-file]").first().waitFor({ state: "visible" });
-    const opened = await perfMemory(page, cdp, pids);
+    const opened = await perfMemory(page, cdp, disk);
     await button(phone ? card.getByRole("button", { name: "Clear selection", exact: true })
       : page.getByRole("button", { name: "Back one card", exact: true }), phone);
     await page.waitForURL(url => !url.searchParams.has("d"));
@@ -964,7 +975,7 @@ async function perfVisit(page, trace, phone, step, cdp, info, profile, disk) {
     await page.evaluate(() => { window.tolmapPerf.gesture = null; });
     await perfOverview(page);
     await trace.settle();
-    cycles.push({ district: Number(district), opened, closed: await perfMemory(page, cdp, pids, true) });
+    cycles.push({ district: Number(district), opened, closed: await perfMemory(page, cdp, disk, true) });
   }
   return { overviewMs, detailRender, gestures, longTasks, memory, cycles, network: trace.totals() };
 }
@@ -1003,7 +1014,7 @@ async function measurePerf() {
     try {
       const { gestures, cycles, memory, longTasks, ...metrics } = await disposable(disk =>
         withBrowser(profile, disk, (page, trace, phone, step, cdp) => perfVisit(page, trace, phone, step, cdp, info, profile, disk),
-          { throttle: false, perf: true }));
+          { throttle: false, perf: true, deadlineMs: 180_000 }));
       const frames = Object.fromEntries(Object.entries(gestures).map(([name, { intervals }]) => [name, frameSummary(intervals)]));
       const peakLongTaskMs = Math.max(...Object.values(longTasks).map(({ maxMs }) => maxMs));
       const samples = [...Object.values(memory), ...cycles.flatMap(({ opened, closed }) => [opened, closed])];
