@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { writeSync } from "node:fs";
 import { appendFile, mkdtemp, readFile, rm } from "node:fs/promises";
 import { get } from "node:http";
 import { createRequire } from "node:module";
@@ -9,7 +10,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 
 const { chromium } = createRequire(new URL("../../web/package.json", import.meta.url))("playwright");
-const [base, root, serverPid, mainBase] = process.argv.slice(2);
+const [base, root, serverPid, mainBase, mode] = process.argv.slice(2);
+assert(["latency", "parity"].includes(mode), "expected latency or parity mode");
+// GNU timeout sends TERM first. Exiting runs Playwright's synchronous
+// process-tree cleanup before timeout can send KILL.
+process.once("SIGTERM", () => process.exit(124));
 const cases = JSON.parse(await readFile(join(root, "cases.json"), "utf8"));
 const profiles = [
   { name: "slow-4g", width: 390, height: 844, rtt: 150, down: 200_000, up: 93_750, cpu: 4 },
@@ -17,6 +22,7 @@ const profiles = [
 ];
 const actions = ["overview", "search", "district", "district-detail"];
 const repetitions = 3;
+const target = "0";
 const results = [];
 const failures = [];
 const ticksPerSecond = Number(process.env.TOLMAP_CLK_TCK);
@@ -189,14 +195,39 @@ function observe(cdp) {
   };
 }
 
-async function withBrowser(profile, disk, run) {
-  const phone = profile.width === 390;
-  const context = await chromium.launchPersistentContext(disk, {
-    viewport: { width: profile.width, height: profile.height }, isMobile: phone, hasTouch: phone,
-    colorScheme: "light", reducedMotion: "reduce", serviceWorkers: "block",
-    args: ["--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"],
+class DeadlineExceeded extends Error {}
+
+function within(ms, task) {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new DeadlineExceeded(`deadline exceeded after ${ms} ms`)), ms);
   });
-  try {
+  return Promise.race([deadline, Promise.resolve().then(task)]).finally(() => clearTimeout(timer));
+}
+
+function abortBrowserPhase(error, visit) {
+  // Playwright kills outstanding browser processes on Node exit.
+  writeSync(2, JSON.stringify({ kind: "failed-browser", ...visit, ...failureDetails(error) }) + "\n");
+  process.exit(1);
+}
+
+async function withBrowser(profile, disk, run, { origin = "candidate", progress, throttle = true } = {}) {
+  const phone = profile.width === 390;
+  let context;
+  let stage;
+  const step = next => {
+    stage = next;
+    progress?.(stage);
+  };
+  const visit = async () => {
+    step("launch Chromium");
+    context = await chromium.launchPersistentContext(disk, {
+      timeout: 30_000,
+      viewport: { width: profile.width, height: profile.height }, isMobile: phone, hasTouch: phone,
+      colorScheme: "light", reducedMotion: "reduce", serviceWorkers: "block",
+      args: ["--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"],
+    });
+    step("configure Chromium");
     const page = context.pages()[0];
     page.setDefaultTimeout(35_000);
     await page.addInitScript(() => {
@@ -224,17 +255,35 @@ async function withBrowser(profile, disk, run) {
     await cdp.send("Network.setCacheDisabled", { cacheDisabled: false });
     await cdp.send("Network.setBypassServiceWorker", { bypass: true });
     await cdp.send("Network.setBlockedURLs", { urls: ["https://*"] });
-    await cdp.send("Network.emulateNetworkConditions", {
-      offline: false, latency: profile.rtt, downloadThroughput: profile.down,
-      uploadThroughput: profile.up, connectionType: phone ? "cellular4g" : "ethernet",
-    });
-    await cdp.send("Emulation.setCPUThrottlingRate", { rate: profile.cpu });
+    if (throttle) {
+      await cdp.send("Network.emulateNetworkConditions", {
+        offline: false, latency: profile.rtt, downloadThroughput: profile.down,
+        uploadThroughput: profile.up, connectionType: phone ? "cellular4g" : "ethernet",
+      });
+      await cdp.send("Emulation.setCPUThrottlingRate", { rate: profile.cpu });
+    }
     const { product } = await cdp.send("Browser.getVersion");
-    const result = await run(page, trace, phone);
+    step("exercise viewer");
+    const result = await run(page, trace, phone, step);
     assert.deepEqual(errors, [], "viewer raised a JavaScript error");
     return { ...result, chromium: product };
+  };
+  try {
+    return await within(75_000, visit);
+  } catch (error) {
+    error.visit = { origin, stage };
+    if (!context && error instanceof DeadlineExceeded) abortBrowserPhase(error, { profile: profile.name });
+    throw error;
   } finally {
-    await context.close();
+    if (context) {
+      step("close Chromium");
+      try {
+        await within(5_000, () => context.close());
+      } catch (error) {
+        // Abort this phase if the browser could leak into subsequent samples.
+        abortBrowserPhase(error, { origin, stage, profile: profile.name });
+      }
+    }
   }
 }
 
@@ -270,7 +319,7 @@ async function disposable(fn) {
   finally { await rm(disk, { recursive: true, force: true }); }
 }
 
-async function commonDistrict(info) {
+async function checkCommonDistrict(info) {
   const all = [];
   for (const profile of profiles) {
     const result = await disposable(disk => withBrowser(profile, disk, async page => {
@@ -280,10 +329,8 @@ async function commonDistrict(info) {
     all.push(result.hits);
   }
   // Both earlier full-detail baselines used district 0 on these exact pins.
-  const target = "0";
   assert(all.every(hits => hits[target]) && info.landmarks[target]?.length,
     "baseline district 0 is not hittable on both profiles");
-  return target;
 }
 
 async function mapEncoding(info, target) {
@@ -292,7 +339,7 @@ async function mapEncoding(info, target) {
   for (const coding of ["identity", "br", "gzip"]) {
     const measurement = await timed(async () => {
       const { headers, body } = await new Promise((resolve, reject) => {
-        get(url, { headers: { "accept-encoding": coding } }, response => {
+        get(url, { signal: AbortSignal.timeout(15_000), headers: { "accept-encoding": coding } }, response => {
           const chunks = [];
           response.on("data", chunk => chunks.push(chunk));
           response.on("error", reject);
@@ -330,14 +377,20 @@ const geometryModes = [
   ["compare", "?compare=true"],
 ];
 
-async function geometryAndSelection(page, phone, origin, info, mode, query) {
+async function geometryAndSelection(page, phone, origin, info, mode, query, step) {
   const wholePath = `/api/maps/snapshot/${info.snapshot}`;
-  const whole = page.waitForResponse(response => new URL(response.url()).pathname === wholePath && response.ok());
-  await page.goto(`${origin}/snapshot/${info.snapshot}${query}`, { waitUntil: "commit" });
-  const finished = await (await whole).finished();
+  step("navigate and await whole-map headers");
+  const [whole] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === wholePath && response.ok()),
+    page.goto(`${origin}/snapshot/${info.snapshot}${query}`, { waitUntil: "commit" }),
+  ]);
+  step("await whole-map body");
+  const finished = await whole.finished();
   assert.equal(finished, null, "the whole map response did not finish");
   const geometry = page.locator(fileGeometry);
+  step("await file geometry");
   await geometry.first().waitFor({ state: "attached" });
+  step("read geometry and coloring");
   const rows = await geometry.evaluateAll(elements => elements.map(el => [
     el.tagName, ...["data-k", "data-footprint-batch", "d", "cx", "cy", "r",
       "x", "y", "width", "height", "fill", "fill-opacity"].map(attr => el.getAttribute(attr)),
@@ -346,21 +399,27 @@ async function geometryAndSelection(page, phone, origin, info, mode, query) {
   const colorCount = new Set(rows.map(row => row.at(-2))).size;
   assert(rows.length > 0 && colorCount > 1, "file geometry or coloring was absent");
   if (mode === "churn") {
-    const point = await page.locator('svg.map-svg [data-footprint-cell][data-k^="f:"]').evaluateAll(elements => {
-      for (const el of elements) {
-        const r = el.getBoundingClientRect();
-        const x = r.left + r.width / 2;
-        const y = r.top + r.height / 2;
-        if (x < 20 || y < 100 || y > innerHeight - 240) continue;
-        if (document.elementFromPoint(x, y)?.closest("[data-k]") === el) return { x, y };
+    step("find a hittable file footprint");
+    const point = await page.evaluate(() => {
+      // Probe the unobscured viewport at a fixed cost regardless of file count.
+      const divisions = 12;
+      for (let row = 0; row < divisions; row++) {
+        const y = 100 + (innerHeight - 340) * (row + 0.5) / divisions;
+        for (let col = 0; col < divisions; col++) {
+          const x = 20 + (innerWidth - 40) * (col + 0.5) / divisions;
+          const hit = document.elementFromPoint(x, y)?.closest("[data-k]");
+          if (hit?.matches('svg.map-svg [data-footprint-cell][data-k^="f:"]')) return { x, y };
+        }
       }
       return null;
     });
     assert(point, "no rendered file footprint could be tapped");
     const tap = () => phone ? page.touchscreen.tap(point.x, point.y) : page.mouse.click(point.x, point.y);
+    step("tap footprint and await district card");
     await tap();
     await page.locator('[data-sheet-card="district"]').waitFor({ state: "visible" });
     assert(new URL(page.url()).searchParams.has("d"), "first footprint tap did not select a district");
+    step("tap footprint again and await file card");
     await tap();
     await page.locator('[data-sheet-card="file"] [data-link-counts]').waitFor({ state: "visible" });
     const selected = new URL(page.url()).searchParams.get("file");
@@ -370,7 +429,8 @@ async function geometryAndSelection(page, phone, origin, info, mode, query) {
   return { signature, rows: rows.length, colorCount };
 }
 
-async function detailRecovery(page, phone, info, target, file) {
+async function detailRecovery(page, phone, info, target, file, step) {
+  step("hold first detail request");
   let fail;
   const release = new Promise(resolve => { fail = resolve; });
   let requests = 0;
@@ -381,6 +441,7 @@ async function detailRecovery(page, phone, info, target, file) {
     await route.fulfill({ status: 503, json: { error: "test_unavailable" } });
   });
   try {
+    step("open district card");
     await visit(page, info);
     const { x, y } = (await hitTargets(page, { [target]: info.districts[target] }))[target];
     if (phone) await page.touchscreen.tap(x, y);
@@ -389,16 +450,19 @@ async function detailRecovery(page, phone, info, target, file) {
     if (phone) await button(district.getByRole("button", { name: "Details", exact: true }), phone);
     const path = info.landmarks[target][0];
     const landmark = district.getByRole("button", { name: path, exact: true });
+    step("open detail and verify pending state");
     await button(file ? landmark : district.locator("[data-district-files-toggle]"), phone);
     const card = file ? page.locator('[data-sheet-card="file"]') : district;
     const note = card.locator("[data-detail-status]");
     await note.and(card.locator('[data-detail-status="pending"]')).waitFor({ state: "visible" });
     if (file) await card.getByText(path, { exact: true }).first().waitFor({ state: "visible" });
     else await landmark.waitFor({ state: "visible" });
+    step("return 503 and verify failed state");
     fail();
     await note.and(card.locator('[data-detail-status="failed"]')).waitFor({ state: "visible" });
     if (file) await card.getByText(path, { exact: true }).first().waitFor({ state: "visible" });
     else await landmark.waitFor({ state: "visible" });
+    step("retry and verify loaded detail");
     await button(note.getByRole("button", { name: "Retry", exact: true }), phone);
     await card.locator(file ? "[data-link-counts]" : "[data-district-key-file]").first().waitFor({ state: "visible" });
     assert(requests >= 2, "retry did not issue a new request");
@@ -407,12 +471,18 @@ async function detailRecovery(page, phone, info, target, file) {
   }
 }
 
+function failureDetails(error) {
+  // Playwright exception text can contain third-party paths or DOM.
+  const safeMessage = error instanceof assert.AssertionError || error instanceof DeadlineExceeded;
+  return { ...error.visit, type: error.constructor.name,
+    reason: safeMessage ? error.message.split("\n")[0] : "viewer or request did not complete" };
+}
+
 async function verify(map, check, action) {
   try {
     report(check.kind, { map, ...check.meta, ...await action() });
   } catch (error) {
-    const failure = { map, check: check.kind, ...check.meta, type: error.name,
-      reason: error instanceof assert.AssertionError ? error.message.split("\n")[0] : "UI outcome or readiness timed out" };
+    const failure = { map, check: check.kind, ...check.meta, ...failureDetails(error) };
     failures.push(failure);
     report("failed-sample", failure);
   }
@@ -421,31 +491,41 @@ async function verify(map, check, action) {
 async function checkPersonalViewer(info, target) {
   await verify(info.name, { kind: "encoded-payload", meta: {} }, () => mapEncoding(info, target));
   for (const profile of profiles) {
+    const visit = (check, origin, run) => disposable(disk => withBrowser(profile, disk, run, {
+      origin,
+      // These checks compare geometry and interaction at each viewport.
+      throttle: false,
+      progress: stage => report("parity-step", { map: info.name, check: check.kind, ...check.meta, origin, stage }),
+    }));
     for (const [mode, suffix] of geometryModes) {
       const query = suffix ?? `?dir=${encodeURIComponent(info.path.split("/").slice(0, -1).join("/"))}`;
-      const visitMode = origin => disposable(disk => withBrowser(profile, disk, (page, _trace, phone) =>
-        geometryAndSelection(page, phone, origin, info, mode, query)));
-      await verify(info.name, { kind: "geometry", meta: { profile: profile.name, mode } }, async () => {
-        const baseline = await visitMode(mainBase);
-        const candidate = await visitMode(base);
+      const check = { kind: "geometry", meta: { profile: profile.name, mode } };
+      const visitMode = (origin, url) => visit(check, origin, (page, _trace, phone, step) =>
+        geometryAndSelection(page, phone, url, info, mode, query, step));
+      await verify(info.name, check, async () => {
+        const baseline = await visitMode("main", mainBase);
+        const candidate = await visitMode("candidate", base);
         assert.deepEqual(candidate, baseline, "personal view geometry and selection differ from main");
         return candidate;
       });
     }
     for (const file of [false, true]) {
-      await verify(info.name, { kind: "detail-recovery", meta: { profile: profile.name, file } }, () =>
-        disposable(disk => withBrowser(profile, disk, (page, _trace, phone) => detailRecovery(page, phone, info, target, file))));
+      const check = { kind: "detail-recovery", meta: { profile: profile.name, file } };
+      await verify(info.name, check, () => visit(check, "candidate", (page, _trace, phone, step) =>
+        detailRecovery(page, phone, info, target, file, step)));
     }
   }
 }
 
-async function exercise(page, trace, phone, action, info, target) {
+async function exercise(page, trace, phone, action, info, target, step) {
   if (action !== "overview") {
+    step("open overview for action");
     await visit(page, info);
     await hitTargets(page, { [target]: info.districts[target] });
     await trace.settle();
   }
   if (action === "overview") {
+    step("render overview and verify startup progress");
     trace.phase(action);
     return timed(async () => {
       await visit(page, info);
@@ -461,6 +541,7 @@ async function exercise(page, trace, phone, action, info, target) {
     });
   }
   if (action === "search") {
+    step("search for the exact test file");
     const open = page.locator(phone ? "[data-open-search]" : "[data-open-desktop-search]");
     const card = page.locator('[data-sheet-card="file"]');
     trace.phase(action);
@@ -478,12 +559,14 @@ async function exercise(page, trace, phone, action, info, target) {
       assert(await exact.isEnabled(), "exact test result was disabled");
       const actionableMs = round(performance.now() - begin);
       const opened = performance.now();
+      step("select the exact test file");
       await button(exact, phone);
       await card.and(page.locator("[data-file-test]")).waitFor({ state: "visible" });
       assert((await card.innerText()).includes(info.path), "picked result opened the wrong file");
       return { actionableMs, fullFileMs: round(performance.now() - opened) };
     });
   }
+  step("open district and verify usable landmark");
   const { x, y } = (await hitTargets(page, { [target]: info.districts[target] }))[target];
   const beforeDetail = trace.started("district");
   trace.phase("district");
@@ -504,6 +587,7 @@ async function exercise(page, trace, phone, action, info, target) {
   await trace.settle();
   assert.equal(trace.started("district"), beforeDetail, "an overview district tap requested full detail");
   if (action === "district-detail") {
+    step("expand district detail");
     trace.phase(action);
     return timed(async () => {
       await button(card.locator("[data-district-files-toggle]"), phone);
@@ -511,6 +595,7 @@ async function exercise(page, trace, phone, action, info, target) {
       return {};
     });
   }
+  step("open landmark file");
   trace.phase("landmark-file");
   const fullFile = await timed(async () => {
     await button(row, phone);
@@ -522,77 +607,96 @@ async function exercise(page, trace, phone, action, info, target) {
   return { ...usable, fullFileMs: fullFile.timeMs };
 }
 
-report("protocol", { profiles, repetitions, bytes: "Wire from CDP loadingFinished. Encoded and decoded body sizes from same-origin Resource Timing. Partial encoded bytes from CDP dataReceived." });
-const idle = await timed(async () => { await delay(750); return {}; });
-report("server-idle", idle);
+async function measureLatency() {
+  report("protocol", { profiles, repetitions, bytes: "Wire from CDP loadingFinished. Encoded and decoded body sizes from same-origin Resource Timing. Partial encoded bytes from CDP dataReceived." });
+  const idle = await timed(async () => { await delay(750); return {}; });
+  report("server-idle", idle);
 
-for (const info of cases) {
-  let target;
-  try { target = await commonDistrict(info); }
-  catch (error) {
-    failures.push({ map: info.name, step: "common hittable district", type: error.name });
-    continue;
-  }
-  report("fixture", { map: info.name, files: info.mappedFiles, tests: info.mappedTests, district: Number(target) });
-  await checkPersonalViewer(info, target);
-  for (const profile of profiles) for (const action of actions) for (let repetition = 1; repetition <= repetitions; repetition++) {
-    await disposable(async disk => {
-      let coldUrls;
-      for (const cache of ["cold", "warm"]) {
-        const id = { map: info.name, profile: profile.name, cache, action, repetition };
-        try {
-          const row = await withBrowser(profile, disk, async (page, trace, phone) => {
-            const measurements = await exercise(page, trace, phone, action, info, target);
-            await trace.settle();
-            return { ...id, ...measurements, ...await trace.counts(page, action) };
-          });
-          const queryUrls = [...new Set(row.transfers.filter(transfer =>
-            ["overview", "search", "district"].includes(transfer.route) && transfer.status === 200 && transfer.decodedBodyBytes > 0,
-          ).map(transfer => transfer.url))].sort();
-          if (cache === "cold") coldUrls = queryUrls;
-          else assert.deepEqual(queryUrls, coldUrls, "cold and warm actions resolved different query URLs");
-          results.push(row);
-          report("sample", row);
-        } catch (error) {
-          // Playwright exception text can contain third-party paths or DOM.
-          const failure = { ...id, type: error.name, reason: error instanceof assert.AssertionError ? error.message.split("\n")[0] : "UI outcome or readiness timed out" };
-          failures.push(failure);
-          report("failed-sample", failure);
-          if (cache === "cold") break;
+  for (const info of cases) {
+    try { await checkCommonDistrict(info); }
+    catch (error) {
+      const failure = { map: info.name, check: "common hittable district", ...failureDetails(error) };
+      failures.push(failure);
+      report("failed-sample", failure);
+      continue;
+    }
+    report("fixture", { map: info.name, files: info.mappedFiles, tests: info.mappedTests, district: Number(target) });
+    for (const profile of profiles) for (const action of actions) for (let repetition = 1; repetition <= repetitions; repetition++) {
+      await disposable(async disk => {
+        let coldUrls;
+        for (const cache of ["cold", "warm"]) {
+          const id = { map: info.name, profile: profile.name, cache, action, repetition };
+          try {
+            const row = await withBrowser(profile, disk, async (page, trace, phone, step) => {
+              const measurements = await exercise(page, trace, phone, action, info, target, step);
+              step("settle and capture query traffic");
+              await trace.settle();
+              return { ...id, ...measurements, ...await trace.counts(page, action) };
+            });
+            const queryUrls = [...new Set(row.transfers.filter(transfer =>
+              ["overview", "search", "district"].includes(transfer.route) && transfer.status === 200 && transfer.decodedBodyBytes > 0,
+            ).map(transfer => transfer.url))].sort();
+            if (cache === "cold") coldUrls = queryUrls;
+            else assert.deepEqual(queryUrls, coldUrls, "cold and warm actions resolved different query URLs");
+            results.push(row);
+            report("sample", row);
+          } catch (error) {
+            const failure = { ...id, ...failureDetails(error) };
+            failures.push(failure);
+            report("failed-sample", failure);
+            if (cache === "cold") break;
+          }
         }
-      }
-    });
+      });
+    }
   }
 }
 
-const quantile = (values, p) => values.sort((a, b) => a - b)[Math.ceil(values.length * p) - 1] ?? null;
-const header = "| Map | Profile | Cache | Action | n | p50 / p75 ms | p75 progress ms | p75 to search result ms | p75 click to full file ms | p75 wire bytes | p75 server CPU ms | peak RSS KiB | Cancelled query / other |";
-const lines = [header, "|" + "---|".repeat(13)];
-const budgets = [];
-for (const info of cases) for (const profile of profiles) for (const cache of ["cold", "warm"]) for (const action of actions) {
-  const rows = results.filter(row => row.map === info.name && row.profile === profile.name && row.cache === cache && row.action === action);
-  const cancelled = rows.flatMap(row => row.cancellations);
-  const queryCancels = cancelled.filter(row => actions.includes(row.route)).length;
-  const p75 = key => quantile(rows.flatMap(row => row[key] == null ? [] : [row[key]]), 0.75) ?? "—";
-  if (profile.width === 390 && rows.length) {
-    const label = `${info.name} ${cache}`;
-    if (action === "overview") {
-      if (p75("progressMs") > 1000) budgets.push(`${label}: progress ${p75("progressMs")} ms exceeds 1,000 ms`);
-      const target = cache === "cold" ? 4000 : 1500;
-      budgets.push(`${label}: first view ${p75("timeMs")} ms (target around ${target} ms)`);
-    }
-    if (action === "district" && p75("timeMs") > 3000) budgets.push(`${label}: usable district ${p75("timeMs")} ms exceeds 3,000 ms`);
-    if (action === "district-detail" && cache === "cold") {
-      const mainMedian = { magpie: 5778.8, t3code: 8777.2 }[info.name];
-      const median = quantile(rows.map(row => row.timeMs), 0.5);
-      budgets.push(`${label}: full district detail median ${median} ms (prior median ${mainMedian} ms)`);
-    }
-    if (action === "search") budgets.push(`${label}: search result ${p75("actionableMs")} ms (target around 350 ms)`);
-  }
-  lines.push(`| ${info.name} | ${profile.name} | ${cache} | ${action} | ${rows.length} | ${quantile(rows.map(r => r.timeMs), 0.5)} / ${p75("timeMs")} | ${p75("progressMs")} | ${p75("actionableMs")} | ${p75("fullFileMs")} | ${p75("wireBytes")} | ${p75("serverCpuMs")} | ${quantile(rows.map(r => r.serverSamplePeakRssKiB), 1)} | ${queryCancels} / ${cancelled.length - queryCancels} |`);
+if (mode === "parity") {
+  report("parity-protocol", { viewports: profiles.map(({ name, width, height }) => ({ name, width, height })),
+    throttled: false, visitDeadlineMs: 75_000 });
+  for (const info of cases) await checkPersonalViewer(info, target);
+  const summary = `Saved-view parity, detail recovery and encoding failures: ${failures.length}.\n`;
+  console.log(summary);
+  if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, "\n" + summary);
+  assert.equal(failures.length, 0, "saved-view and response verification failed");
+} else {
+  await measureLatency();
+  await summarizeLatency();
 }
-const summary = [`Validated samples: ${results.length}/${cases.length * profiles.length * actions.length * repetitions * 2}. Failures: ${failures.length}.`, "", ...lines, "", ...budgets.map(line => `- ${line}`), ""].join("\n");
-console.log(summary);
-if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, summary);
-assert.equal(failures.length, 0, `${failures.length} measurement attempts failed`);
-assert(!budgets.some(line => line.includes(" exceeds ")), "a required phone latency budget was exceeded");
+
+async function summarizeLatency() {
+  const quantile = (values, p) => values.sort((a, b) => a - b)[Math.ceil(values.length * p) - 1] ?? null;
+  const header = "| Map | Profile | Cache | Action | n | p50 / p75 ms | p75 progress ms | p75 to search result ms | p75 click to full file ms | p75 wire bytes | p75 server CPU ms | peak RSS KiB | Cancelled query / other |";
+  const lines = [header, "|" + "---|".repeat(13)];
+  const budgets = [];
+  for (const info of cases) for (const profile of profiles) for (const cache of ["cold", "warm"]) for (const action of actions) {
+    const rows = results.filter(row => row.map === info.name && row.profile === profile.name && row.cache === cache && row.action === action);
+    const cancelled = rows.flatMap(row => row.cancellations);
+    const queryCancels = cancelled.filter(row => actions.includes(row.route)).length;
+    const p75 = key => quantile(rows.flatMap(row => row[key] == null ? [] : [row[key]]), 0.75) ?? "—";
+    if (profile.width === 390 && rows.length) {
+      const label = `${info.name} ${cache}`;
+      if (action === "overview") {
+        if (p75("progressMs") > 1000) budgets.push(`${label}: progress ${p75("progressMs")} ms exceeds 1,000 ms`);
+        const target = cache === "cold" ? 4000 : 1500;
+        budgets.push(`${label}: first view ${p75("timeMs")} ms (target around ${target} ms)`);
+      }
+      if (action === "district" && p75("timeMs") > 3000) budgets.push(`${label}: usable district ${p75("timeMs")} ms exceeds 3,000 ms`);
+      if (action === "district-detail" && cache === "cold") {
+        const mainMedian = { magpie: 5778.8, t3code: 8777.2 }[info.name];
+        const median = quantile(rows.map(row => row.timeMs), 0.5);
+        budgets.push(`${label}: full district detail median ${median} ms (prior median ${mainMedian} ms)`);
+      }
+      if (action === "search") budgets.push(`${label}: search result ${p75("actionableMs")} ms (target around 350 ms)`);
+    }
+    lines.push(`| ${info.name} | ${profile.name} | ${cache} | ${action} | ${rows.length} | ${quantile(rows.map(r => r.timeMs), 0.5)} / ${p75("timeMs")} | ${p75("progressMs")} | ${p75("actionableMs")} | ${p75("fullFileMs")} | ${p75("wireBytes")} | ${p75("serverCpuMs")} | ${quantile(rows.map(r => r.serverSamplePeakRssKiB), 1)} | ${queryCancels} / ${cancelled.length - queryCancels} |`);
+  }
+  const summary = [`Validated samples: ${results.length}/${cases.length * profiles.length * actions.length * repetitions * 2}. Failures: ${failures.length}.`, "", ...lines, "", ...budgets.map(line => `- ${line}`), ""].join("\n");
+  console.log(summary);
+  if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, summary);
+  assert.equal(failures.length, 0, `${failures.length} measurement attempts failed`);
+  assert.equal(results.length, cases.length * profiles.length * actions.length * repetitions * 2,
+    "latency run did not collect every planned sample");
+  assert(!budgets.some(line => line.includes(" exceeds ")), "a required phone latency budget was exceeded");
+}

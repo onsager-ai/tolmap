@@ -76,7 +76,10 @@ p75 equals the largest observation in each cell.
 
 The same candidate server serves a second instance with the production viewer
 built from the exact PR base SHA. Its whole-map read sees the same retained
-snapshot. At both viewports, the two viewers compare file geometry and color
+snapshot. The 96 latency samples run first in a 700 s phase. A separate 300 s
+phase runs the encoding and saved-view checks, and either phase can fail the
+job. At both viewports, with no network or CPU throttling in the second phase,
+the two viewers compare file geometry and color
 in churn, complexity, packages, a selected folder, and the Compare shell.
 The churn probe also compares the result of two taps on the same file footprint.
 The candidate uses real held district requests to confirm a visible pending state,
@@ -84,9 +87,12 @@ preserved card content after a failed request, and a successful retry. These
 checks exercise the viewer using the real server. The synthetic Compare workflow
 still covers comparisons with an available report.
 
+Each browser visit has a 75 s deadline and up to 5 s for browser close. The
+saved-view log names the viewer and step so a deadline identifies what stalled.
+
 The full-detail benchmark uses district 0 on both pins, as in the previously
 measured 5.78 s Magpie and 8.78 s T3 Code baselines. Panel-open timing remains a
-separate row. Before the browser samples, real HTTP probes request identity,
+separate row. In the verification phase, real HTTP probes request identity,
 Brotli, and gzip, verify equal decoded bytes and the response cache headers, and
 record CPU and body size by encoding. Identity includes file read, validation,
 and serialization. Top-level decoded field sizes indicate which district data
