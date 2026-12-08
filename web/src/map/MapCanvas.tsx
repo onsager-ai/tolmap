@@ -66,7 +66,7 @@ interface MapCanvasProps {
   /** docs/UX.md §3.3: the real chrome around the map (MapRenderer's
    * FrameInsets doc comment). */
   insets: FrameInsets;
-  chromeLayoutKey: string;
+  chromeLayoutKey?: string;
   callbacks: MapRendererCallbacks;
   handleRef?: React.Ref<MapCanvasHandle>;
 }
@@ -100,7 +100,7 @@ export function MapCanvas({
   districtSymbols,
   selHSym,
   insets,
-  chromeLayoutKey,
+  chromeLayoutKey = "",
   callbacks,
   handleRef,
 }: MapCanvasProps) {

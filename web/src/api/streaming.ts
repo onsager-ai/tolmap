@@ -108,6 +108,7 @@ function parseJsonInWorker<T>(text: string, signal?: AbortSignal): Promise<T> {
   const parser = getWorker();
   if (idleTimer !== undefined) clearTimeout(idleTimer);
   idleTimer = undefined;
+  releaseWhenIdle = false;
   return new Promise<T>((resolve, reject) => {
     const cleanup = () => {
       pending.delete(id);

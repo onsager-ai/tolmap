@@ -284,7 +284,11 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   }
   const effectiveTheme = useEffectiveTheme();
   const districtPieces = pieces?.districts;
-  const pieceLayout = useMemo(() => districtPieces && buildPiecePackageLayout(districtPieces), [districtPieces]);
+  const districtGeometry = pieces?.base.districts;
+  const pieceLayout = useMemo(
+    () => districtPieces && districtGeometry && buildPiecePackageLayout(districtPieces, districtGeometry),
+    [districtPieces, districtGeometry],
+  );
   // The directory and quality cards can open while the whole map is loading.
   const layoutDocument = !pieces || search.dir || quality ? doc : undefined;
   const layoutDistricts = layoutDocument ? pieces?.loaded : undefined;
@@ -1193,6 +1197,10 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       pendingText="Loading district detail…" failedText="Saved district detail unavailable."
       retry={() => void personal.retryDistrict(selD)} />
   ) : undefined;
+  const activeDesktopView = desktopViews.at(-1);
+  const panelTabLabel = narrow ? "" : activeDesktopView?.type === "overview"
+    ? `Districts ${Object.values(doc.districts).filter((district) => districtClass(district) === "mainland").length.toLocaleString("en-US")}`
+    : desktopPanelCrumbs(desktopViews, doc, repoLabel)[desktopViews.length - 1]?.label ?? "Map details";
   const mapCanvas = (
     <MapCanvas
       key={mapKey ?? `${owner}/${repo}`}
@@ -1219,9 +1227,10 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       selHSym={renderHSym}
       insets={mapInsets}
       chromeLayoutKey={JSON.stringify([
-        profile, isFullscreen, effectiveTheme, repoLabel, desktopPanelOpen, desktopViews.at(-1)?.type ?? null,
+        profile, isFullscreen, effectiveTheme, repoLabel, desktopPanelOpen, activeDesktopView?.type, panelTabLabel,
         desktopSearchOpen, keyboardOpen, layer, packageDepth, indexTab, detent, sideOpen,
         searchOpen, layersOpen, reposOpen, !!search.read, !!search.lens_compare,
+        sel, selD, quality, structure?.key, activeDirectory, search.dir, search.lens, search.path, route, pathPick,
       ])}
       callbacks={{ ...rendererCallbacks, onSelectLensStop: pickLensStop }}
       handleRef={canvasRef}
@@ -1403,10 +1412,6 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     onBreadcrumbRepo: clearAll,
     onBreadcrumbFile: (i: number) => updateSearch({ file: doc.F[i], sym: undefined, hsym: undefined, d: undefined, dir: undefined }),
   };
-  const activeDesktopView = desktopViews[desktopViews.length - 1];
-  const panelTabLabel = activeDesktopView?.type === "overview"
-    ? `Districts ${Object.values(doc.districts).filter((district) => districtClass(district) === "mainland").length.toLocaleString("en-US")}`
-    : desktopPanelCrumbs(desktopViews, doc, repoLabel)[desktopViews.length - 1]?.label ?? "Map details";
   const desktopNotesLeft = DESKTOP_PANEL_LEFT_PX + DESKTOP_PANEL_WIDTH_PX + DESKTOP_PANEL_SAFE_GAP_PX;
   const desktopNotesRight = DESKTOP_GUTTER_PX + desktopControlSize(profile) + DESKTOP_GAP_PX;
   return (

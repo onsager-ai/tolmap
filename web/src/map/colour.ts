@@ -73,14 +73,13 @@ export function blobBox(blob: Blob): readonly [number, number, number, number] {
   return box;
 }
 // The threshold is a fraction of the enclosing span, so each axis uses
-// only a few dozen cells. Pack the two signed cell coordinates in one number.
-const CELL_OFFSET = 0x100000;
+// only a few dozen cells from the pass's origin. Pack both into one number.
 const GRID_STRIDE = 0x200000;
-const cellKey = (x: number, y: number) => (x + CELL_OFFSET) * GRID_STRIDE + y + CELL_OFFSET;
+const cellKey = (x: number, y: number) => x * GRID_STRIDE + y;
 
 /** Reuse one lazily built grid per blob for an adjacency pass, then release
  * it with the pass. A point only needs its own cell and eight neighbours. */
-export function nearBlobs(threshold: number): (a: Blob, b: Blob) => boolean {
+export function nearBlobs(threshold: number, x0: number, y0: number): (a: Blob, b: Blob) => boolean {
   const grids = new Map<Blob, Map<number, Point[]>>();
   const squared = threshold * threshold;
   function index(blob: Blob): Map<number, Point[]> {
@@ -89,7 +88,7 @@ export function nearBlobs(threshold: number): (a: Blob, b: Blob) => boolean {
     const cells = new Map<number, Point[]>();
     for (const ring of blob) {
       for (const point of ring) {
-        const key = cellKey(Math.floor(point[0] / threshold), Math.floor(point[1] / threshold));
+        const key = cellKey(Math.floor((point[0] - x0) / threshold), Math.floor((point[1] - y0) / threshold));
         const bucket = cells.get(key);
         if (bucket) bucket.push(point);
         else cells.set(key, [point]);
@@ -142,7 +141,7 @@ export function districtAdjacency(doc: MapDocument): DistrictAdjacency {
   const bounds = blobBounds(doc.districts, ids);
   const span = Math.max(bounds[2] - bounds[0], bounds[3] - bounds[1]) || 1;
   const threshold = span * ADJACENCY_SPAN_FRACTION;
-  const near = nearBlobs(threshold);
+  const near = nearBlobs(threshold, bounds[0], bounds[1]);
   const neighbours = new Map<number, number[]>();
   for (const id of ids) neighbours.set(+id, []);
   for (let i = 0; i < ids.length; i++) {

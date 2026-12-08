@@ -288,9 +288,19 @@ export interface FrameInsets {
   centreInSafe: boolean;
 }
 
+// HTML and SVG surfaces both support these DOM event types.
+type MapSurface = Element & {
+  addEventListener<K extends keyof GlobalEventHandlersEventMap>(
+    type: K, listener: (event: GlobalEventHandlersEventMap[K]) => void, options?: boolean | AddEventListenerOptions,
+  ): void;
+  removeEventListener<K extends keyof GlobalEventHandlersEventMap>(
+    type: K, listener: (event: GlobalEventHandlersEventMap[K]) => void, options?: boolean | EventListenerOptions,
+  ): void;
+};
+
 export class MapRenderer {
   private svg: SVGSVGElement;
-  private surface: HTMLElement | SVGElement;
+  private surface: MapSurface;
   private callbacks: MapRendererCallbacks;
   private state: MapRenderState | null = null;
 
@@ -593,7 +603,7 @@ export class MapRenderer {
   // outAdj/inAdj too, which this is derived from).
   private linkCache: { sel: number; result: { shown: RankedEdge[]; total: number } } | null = null;
 
-  constructor(svg: SVGSVGElement, callbacks: MapRendererCallbacks, surface: HTMLElement | SVGElement = svg) {
+  constructor(svg: SVGSVGElement, callbacks: MapRendererCallbacks, surface: MapSurface = svg) {
     this.svg = svg;
     this.surface = surface;
     this.hoverCard = new HoverCard(svg, this.HOVER);
@@ -1181,6 +1191,7 @@ export class MapRenderer {
       this.callbacks.onDistrictViewport?.({ visible: new Set(), protected: new Set(), candidates: [], overview: true, limit });
       terminateJsonWorker();
       // An interrupted glide must be able to request its previous pieces again.
+      this.symAsked.clear();
       this.lastDistrictViewport = undefined;
       this.lastDistrictCamera = undefined;
     }
@@ -4354,8 +4365,8 @@ export class MapRenderer {
     const zf = this.k / this.fitScale();
     // A folder earns a label only after its district spans one quarter of
     // the viewport's shorter side. World side, text and medians were all
-    // computed once for the document; this pass only projects candidates.
-    // zf > 1 keeps the fitted overview uncluttered.
+    // computed when the document or district piece arrived. This pass only
+    // projects candidates, and zf > 1 keeps the fitted overview uncluttered.
     if (zf > 1) for (const label of this.state!.folderLabels) {
       if (this.state!.activeDirectory && this.state!.activeDirectory !== label.path) continue;
       if (label.worldSide * this.k < Math.min(this.VW, this.VH) * 0.25) continue;
@@ -5072,16 +5083,16 @@ export class MapRenderer {
     this.syncRenderHold();
   }
 
-  /** docs/UX.md §7.1 rule 3: losing capture resets the gesture. Only the
-   * <svg>'s OWN capture counts (`e.target === this.svg`): lostpointercapture
+  /** docs/UX.md §7.1 rule 3: losing the map surface's capture resets the
+   * gesture. Only the surface's own capture counts: lostpointercapture
    * bubbles, and a touch pointer is implicitly captured to the element it
-   * went down on, so taking capture onto the <svg> for a pan or a pinch
+   * went down on, so taking capture onto the surface for a pan or a pinch
    * fires lostpointercapture at that child first -- treating that as a
    * reset would cancel every pan and pinch the moment it started. The one
-   * the <svg> gets right after a captured pointer's own pointerup is a
+   * the surface gets right after a captured pointer's own pointerup is a
    * no-op in the recognizer (that pointer is no longer tracked). */
   private lostCapture(e: PointerEvent) {
-    if (e.target !== this.svg) return;
+    if (e.target !== this.surface) return;
     this.applyGestureIntents(this.gestures.handle(this.gestureEvent(e, "lostcapture")));
     this.syncRenderHold();
   }

@@ -131,11 +131,16 @@ const b = file(1, 12, "b.ts");
 const pieceA: MapDistrictDetail = { district: 0, files: { 0: a }, edges: [], uses: {}, neighbourhoods: {}, symbols: raw };
 const pieceB: MapDistrictDetail = { district: 1, files: { 1: b }, edges: [[1, 0]], uses: {}, neighbourhoods: {}, symbols: null };
 
-const onlyA = buildPiecePackageLayout(new Map([[0, pieceA]]));
-const bothPieces = buildPiecePackageLayout(new Map([[0, pieceA], [1, pieceB]]));
+const onlyA = buildPiecePackageLayout(new Map([[0, pieceA]]), base.districts);
+const bothPieces = buildPiecePackageLayout(new Map([[0, pieceA], [1, pieceB]]), base.districts);
 assert.deepEqual(onlyA.districtPaths.get(0), [{ path: "src", count: 1, share: 100, other: false }]);
 assert.equal(bothPieces.districtPaths.get(0), onlyA.districtPaths.get(0),
   "district cards reuse the same folder rows when another piece arrives");
+assert.deepEqual(onlyA.folderLabels, [
+  { district: 0, path: "src", x: 1, y: 2, worldSide: 10, longText: "src/", shortText: "src/" },
+]);
+assert.equal(bothPieces.folderLabels[0], onlyA.folderLabels[0],
+  "folder labels reuse the same geometry when another piece arrives");
 
 
 function state(parts: MapDistrictDetail[]): MapRenderState {
@@ -276,9 +281,11 @@ renderer.fit(false, replacement);
 assertResumed(replacement);
 
 reportedViewports.length = 0;
+caches.symAsked.add(0);
 renderer.fit(true, { ...caches.state, selD: null });
 assert.equal(frames.size, 1, "overview fit still schedules the glide");
 assert.equal(reportedViewports[0]?.overview, true, "overview fit releases district demand before the first glide frame");
+assert.equal(caches.symAsked.size, 0, "interrupting an overview fit can request evicted symbols again");
 
 renderer.destroy();
 
