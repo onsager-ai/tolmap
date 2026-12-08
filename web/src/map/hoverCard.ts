@@ -199,9 +199,12 @@ export class HoverCard {
   private readonly svg: SVGSVGElement;
   private readonly HOVER: boolean;
 
-  constructor(svg: SVGSVGElement, HOVER: boolean) {
+  private readonly host: Element | null;
+
+  constructor(svg: SVGSVGElement, HOVER: boolean, host: Element | null) {
     this.svg = svg;
     this.HOVER = HOVER;
+    this.host = host;
   }
 
   destroy() {
@@ -213,7 +216,7 @@ export class HoverCard {
     if (this.hoverCard) return this.hoverCard;
     const card = document.createElement("div");
     card.className = "tolmap-hover-card glass";
-    (this.svg.parentElement ?? this.svg.ownerDocument!.body).appendChild(card);
+    (this.host ?? this.svg.ownerDocument!.body).appendChild(card);
     this.hoverCard = card;
     return card;
   }
@@ -265,7 +268,7 @@ export class HoverCard {
 
   positionCard(clientX: number, clientY: number, target: Element, keyElements: ReadonlyMap<string, Element[]>) {
     if (!this.hoverCard || this.hoverCard.style.display === "none") return;
-    const host = this.svg.parentElement;
+    const host = this.host;
     const origin = host ? host.getBoundingClientRect() : this.svg.getBoundingClientRect();
     const width = host?.clientWidth ?? origin.width;
     const height = host?.clientHeight ?? origin.height;

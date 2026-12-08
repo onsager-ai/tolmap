@@ -27,6 +27,7 @@ export interface PhoneChromeProps {
   activeLens?: ReactNode;
   comparison?: ReactNode;
   doc: MapDocument;
+  overviewDoc?: MapDocument;
   mapPath?: string;
   detailStatus?: ReactNode;
   pendingFile?: string;
@@ -189,7 +190,7 @@ export function PhoneChrome(p: PhoneChromeProps) {
   );
   const overview = (
     <OverviewCard
-      doc={p.doc}
+      doc={p.overviewDoc ?? p.doc}
       summaries={p.summaries}
       slug={p.repoLabel}
       layer={p.layer}

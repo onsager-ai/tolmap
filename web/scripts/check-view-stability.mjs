@@ -297,10 +297,10 @@ async function readDot(page, dataK) {
     // down. A district polygon's first point is a perfectly good fixed world
     // point for a k/pan measurement; it just isn't a "centre" of anything.
     if (Number.isNaN(cx) || Number.isNaN(cy)) {
-      const m = el.getAttribute("d")?.match(/-?\d+(?:\.\d+)?/g);
-      if (m && m.length >= 2) {
-        cx = Number(m[0]);
-        cy = Number(m[1]);
+      if (el instanceof SVGPathElement) {
+        const point = el.getPointAtLength(0).matrixTransform(el.getCTM());
+        cx = point.x;
+        cy = point.y;
       }
     }
     return { cx, cy, r: el.hasAttribute("r") ? parseFloat(el.getAttribute("r")) : null };
@@ -1962,12 +1962,13 @@ async function fitFraming(page, doc) {
     const centreY = (rect[1] + rect[3]) / 2;
     const ty = centreY - (b[1] + b[3]) * scale / 2;
     const d = Object.keys(map.districts).find(mainland);
-    const actual = document.querySelector(`svg.map-svg path.hit[data-k="d:${d}"]`).getAttribute("d").match(/-?\d+(?:\.\d+)?/g).map(Number);
+    const outline = document.querySelector(`svg.map-svg path.hit[data-k="d:${d}"]`);
+    const actual = outline.getPointAtLength(0).matrixTransform(outline.getCTM());
     const first = map.districts[d].blob[0][0];
     const sx = first[0] * scale + tx, sy = first[1] * scale + ty;
     const islandsAtFit = [...document.querySelectorAll('svg.map-svg path.hit[data-k^="d:"]')]
       .filter((el) => map.districts[el.getAttribute("data-k").slice(2)].class === "island").length;
-    return { expectedWidth: (b[2] - b[0]) * scale, scale, pointError: Math.hypot(actual[0] - sx, actual[1] - sy), islandsAtFit,
+    return { expectedWidth: (b[2] - b[0]) * scale, scale, pointError: Math.hypot(actual.x - sx, actual.y - sy), islandsAtFit,
       viewport: [vw, vh], rect };
   }, doc);
 }
@@ -2856,13 +2857,15 @@ async function checkDistrictHueAdjacency(browser, base) {
     for (const p of paths) {
       const key = p.getAttribute("data-k");
       const fill = p.getAttribute("fill");
-      // paint() builds `d` as "M<x> <y>L<x> <y>L...Z" (MapRenderer.ts's
-      // district-polygon block) -- strip the command letters, split on
-      // whitespace, pair consecutive numbers back into [x, y] points.
+      // Read the cached world vertices and apply the SVG camera transform.
       const raw = (p.getAttribute("d") || "").replace(/[MLZ]/g, " ");
       const nums = raw.trim().split(/\s+/).filter(Boolean).map(Number);
       const points = [];
-      for (let i = 0; i + 1 < nums.length; i += 2) points.push([nums[i], nums[i + 1]]);
+      const matrix = p.getCTM();
+      for (let i = 0; i + 1 < nums.length; i += 2) {
+        const point = new DOMPoint(nums[i], nums[i + 1]).matrixTransform(matrix);
+        points.push([point.x, point.y]);
+      }
       if (!byDistrict.has(key)) byDistrict.set(key, { fill, points: [] });
       byDistrict.get(key).points.push(...points);
     }
@@ -3791,14 +3794,16 @@ async function checkDesktopLabelRules(browser, base) {
     const priorityViolations = () => page.evaluate(({ names, sizes }) => {
       const svg = document.querySelector("svg.map-svg");
       if (!svg) return null;
-      // District polygons exactly as drawn: "M x yL x y ... Z" in the SVG's
-      // own user space, one path per blob polygon.
+      // Project each cached blob polygon into the labels' viewport space.
       const polys = new Map();
       for (const path of svg.querySelectorAll('path.hit[data-k^="d:"]')) {
         const id = path.getAttribute("data-k").slice(2);
+        const matrix = path.getCTM();
         const points = (path.getAttribute("d") ?? "").replace(/[MZ]/g, "").split("L")
           .map((pair) => pair.trim().split(/[ ,]+/).map(Number))
-          .filter((point) => point.length === 2 && point.every(Number.isFinite));
+          .filter((point) => point.length === 2 && point.every(Number.isFinite))
+          .map(([x, y]) => new DOMPoint(x, y).matrixTransform(matrix))
+          .map(({ x, y }) => [x, y]);
         if (points.length < 3) continue;
         if (!polys.has(id)) polys.set(id, []);
         polys.get(id).push(points);

@@ -140,8 +140,23 @@ function metricFiles(doc: MapDocument, column: 4 | 5, districtIds: ReadonlySet<n
 /** Derive the layer summaries from one loaded map. Package membership comes
  * from packageLayout.ts's already-computed grouping so its depth, package
  * cap and "other" bucket stay identical to the Package renderer layer. */
-export function buildLayerOverview(doc: MapDocument, grouping: PackageGrouping): LayerOverview {
+export function buildLayerOverview(doc: MapDocument, grouping: PackageGrouping, layer?: Layer): LayerOverview {
   const indexClasses = districtIndexClassIds(doc);
+  const district: DistrictOverviewStats = {
+    mainlandDistricts: indexClasses.mainland.length,
+    islandDistricts: indexClasses.islands.length,
+    files: doc.F.length,
+  };
+  if (layer === "d") {
+    return {
+      district,
+      churn: { windowCommits: CHURN_HISTORY_WINDOW_COMMITS, knownFiles: 0, fileCommitTouches: 0,
+        districts: [], smallDistrictCount: 0, smallIslandCount: 0, mostActiveDistrict: null, files: [] },
+      complexity: { median: null, districts: [], smallDistrictCount: 0, smallIslandCount: 0,
+        mostComplexDistrict: null, files: [] },
+      package: { language: null, groups: [], mixedDistricts: [] },
+    };
+  }
   const indexDistrictIds = new Set(districtIndexDistrictIds(doc));
   const islandDistrictIds = new Set(indexClasses.islands.map(Number));
   const districtFiles = new Map<number, number[]>();
@@ -153,12 +168,6 @@ export function buildLayerOverview(doc: MapDocument, grouping: PackageGrouping):
     if (members) members.push(file);
     else districtFiles.set(district, [file]);
   }
-
-  const district: DistrictOverviewStats = {
-    mainlandDistricts: indexClasses.mainland.length,
-    islandDistricts: indexClasses.islands.length,
-    files: doc.F.length,
-  };
 
   const churnByDistrict: ChurnDistrictRow[] = [];
   let knownChurnFiles = 0;
@@ -313,13 +322,17 @@ export function buildLayerOverview(doc: MapDocument, grouping: PackageGrouping):
   };
 }
 
+export function formatInteger(value: number): string {
+  return String(Math.round(value)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
 export function layerOverviewHeadline(overview: LayerOverview, layer: Layer): { primary: string; secondary?: string } {
   const number = (value: number) => value.toLocaleString("en-US", { maximumFractionDigits: 1 });
   switch (layer) {
     case "d": {
       const islandText = overview.district.islandDistricts === 1 ? "island" : "islands";
       return {
-        primary: `${overview.district.mainlandDistricts} districts${overview.district.islandDistricts ? ` + ${overview.district.islandDistricts} ${islandText}` : ""} · ${overview.district.files.toLocaleString("en-US")} files`,
+        primary: `${formatInteger(overview.district.mainlandDistricts)} districts${overview.district.islandDistricts ? ` + ${formatInteger(overview.district.islandDistricts)} ${islandText}` : ""} · ${formatInteger(overview.district.files)} files`,
       };
     }
     case "c":
@@ -327,7 +340,7 @@ export function layerOverviewHeadline(overview: LayerOverview, layer: Layer): { 
       // A short title that fits one line in the panel and the sheet; the
       // "non-merge" qualifier moves to the quiet line rather than being lost.
       return {
-        primary: `Churn · up to ${overview.churn.windowCommits.toLocaleString("en-US")} commits`,
+        primary: `Churn · up to ${formatInteger(overview.churn.windowCommits)} commits`,
         secondary: `Merge commits excluded${overview.churn.mostActiveDistrict ? ` · most active ${overview.churn.mostActiveDistrict.island ? "island" : "district"}: ${overview.churn.mostActiveDistrict.name}` : ""}`,
       };
     case "x":
@@ -342,8 +355,8 @@ export function layerOverviewHeadline(overview: LayerOverview, layer: Layer): { 
       const mixedIslands = overview.package.mixedDistricts.length - mixedDistricts;
       const islandLabel = mixedIslands === 1 ? "island" : "islands";
       return {
-        primary: `${overview.package.groups.length.toLocaleString("en-US")} package groups · ${overview.package.groups.reduce((sum, row) => sum + row.files, 0).toLocaleString("en-US")} files`,
-        secondary: `${mixedDistricts.toLocaleString("en-US")} ${mixedDistricts === 1 ? "district" : "districts"} + ${mixedIslands.toLocaleString("en-US")} ${islandLabel} mix packages`,
+        primary: `${formatInteger(overview.package.groups.length)} package groups · ${formatInteger(overview.package.groups.reduce((sum, row) => sum + row.files, 0))} files`,
+        secondary: `${formatInteger(mixedDistricts)} ${mixedDistricts === 1 ? "district" : "districts"} + ${formatInteger(mixedIslands)} ${islandLabel} mix packages`,
       };
     }
   }

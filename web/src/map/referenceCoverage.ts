@@ -8,6 +8,7 @@
 // term (symbol -> symbol / file -> file edges), not a map word -- never
 // call these "roads".
 import type { CoverageReport, ReferenceCoverage } from "@/types";
+import { formatInteger } from "./layerOverview";
 
 export type ReferenceCoverageStatus = "exact" | "partial" | "heuristic";
 
@@ -51,7 +52,7 @@ export interface ReferenceCoverageSummary {
 export function filesWithoutLinksLabel(coverage: CoverageReport | null | undefined): string {
   const count = coverage?.zero_edge_files;
   if (count == null) return "Link coverage unavailable";
-  return `${count.toLocaleString("en-US")} ${count === 1 ? "file" : "files"} without links`;
+  return `${formatInteger(count)} ${count === 1 ? "file" : "files"} without links`;
 }
 
 const LANGUAGE_NAMES: Record<string, string> = { py: "Python", go: "Go", ts: "TypeScript", rs: "Rust" };

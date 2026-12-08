@@ -11,7 +11,7 @@ import {
 } from "@/api/client";
 import { fetchJsonTracked } from "@/api/streaming";
 import { hostProfile, personalWeb } from "@/host";
-import { scheduleSymbolCards, type SymbolCardDemand } from "./symbolCardRequests";
+import { hasSymbolCard, scheduleSymbolCards, symbolCardKey, type SymbolCardBatch, type SymbolCardDemand } from "./symbolCardRequests";
 import { receiveDistrictSymbols, type DistrictSymbolData } from "./symbolCardsMerge";
 
 // The catalogue index is small (one row per repo) -- no streaming/worker
@@ -247,8 +247,8 @@ export function useEvictUnobservedMapQueries(keys: readonly QueryKey[]) {
 const EMPTY_SYMBOL_STATE = {
   scope: "",
   entries: new Map<number, DistrictSymbolData>(),
-  active: new Map<number, readonly number[]>(),
-  failed: new Map<number, ReadonlySet<number>>(),
+  active: new Map<number, SymbolCardBatch>(),
+  failed: new Map<number, ReadonlySet<string>>(),
 };
 
 export function useDistrictSymbolsMap(
@@ -266,15 +266,15 @@ export function useDistrictSymbolsMap(
   const state = saved.scope === scope ? saved : EMPTY_SYMBOL_STATE;
   const retained = new Set([...districts, ...cards.districts.keys()]);
   const full = districts.filter(d => !embedded?.has(d) && !state.entries.get(d)?.hasFull);
-  const batches = [...state.active].filter(([d, files]) =>
+  const batches = [...state.active].filter(([d, { files }]) =>
     source === "service" && ready && !embedded?.has(d) && !state.entries.get(d)?.hasFull &&
     (!cards.centerLoading || d === cards.centerDistrict) &&
-    cards.districts.get(d)?.some(file => files.includes(file)))
+    cards.districts.get(d)?.some(({ file }) => files.includes(file)))
     .sort(([a], [b]) => Number(b === cards.centerDistrict) - Number(a === cards.centerDistrict))
     .slice(0, cards.compact ? 1 : 2);
 
   const fullKeys = full.map(d => ["symbols", source, owner, repo, d, pin.commit]);
-  const cardKeys = batches.map(([d, files]) => ["symbol-cards", source, owner, repo, d, pin.commit, files]);
+  const cardKeys = batches.map(([d, { files, depth }]) => ["symbol-cards", source, owner, repo, d, pin.commit, files, depth]);
   const fullQueries = useQueries({
     queries: full.map((d, i) => ({
       queryKey: fullKeys[i],
@@ -289,10 +289,10 @@ export function useDistrictSymbolsMap(
     })),
   });
   const cardQueries = useQueries({
-    queries: batches.map(([d, files], i) => ({
+    queries: batches.map(([d, { files, depth }], i) => ({
       queryKey: cardKeys[i],
       queryFn: ({ signal }: { signal: AbortSignal }) =>
-        getServiceDistrictSymbols(owner, repo, d, pin.commit, signal, { files, view: "cards" }),
+        getServiceDistrictSymbols(owner, repo, d, pin.commit, signal, { files, view: "cards", depth: depth === "top" ? "top" : undefined }),
       staleTime: Infinity,
       gcTime: 0,
       retry: (count: number, error: Error) =>
@@ -311,7 +311,7 @@ export function useDistrictSymbolsMap(
       if (!visible?.length || embedded?.has(d) || entries.get(d)?.hasFull) {
         failed.delete(d);
       } else {
-        const remaining = new Set(visible.filter(file => files.has(file)));
+        const remaining = new Set(visible.map(({ file, depth }) => symbolCardKey(file, depth)).filter(key => files.has(key)));
         if (!remaining.size) failed.delete(d);
         else if (remaining.size !== files.size) failed.set(d, remaining);
       }
@@ -320,18 +320,19 @@ export function useDistrictSymbolsMap(
     fullQueries.forEach(({ data }, i) => {
       if (data) entries.set(full[i], receiveDistrictSymbols(entries.get(full[i]), data));
     });
-    const active = new Map<number, readonly number[]>();
+    const active = new Map<number, SymbolCardBatch>();
     cardQueries.forEach(({ data, isError }, i) => {
-      const [d, files] = batches[i];
+      const [d, batch] = batches[i];
+      const { files, depth } = batch;
       if (entries.get(d)?.hasFull) return;
       if (!data && !isError) {
-        active.set(d, files);
+        active.set(d, batch);
         return;
       }
-      if (data) entries.set(d, receiveDistrictSymbols(entries.get(d), data, files));
+      if (data) entries.set(d, receiveDistrictSymbols(entries.get(d), data, files, depth));
       const entry = entries.get(d);
       if (entry?.hasFull) return;
-      const missing = files.filter(file => !entry?.loadedFiles.has(file));
+      const missing = files.filter(file => !hasSymbolCard(entry, file, depth)).map(file => symbolCardKey(file, depth));
       if (missing.length) failed.set(d, new Set([...(failed.get(d) ?? []), ...missing]));
     });
 

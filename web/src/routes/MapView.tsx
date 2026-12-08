@@ -8,7 +8,7 @@ import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useReducer,
 import { useNavigate, useParams, useRouter, useSearch } from "@tanstack/react-router";
 import { useCatalogue, useMapDocument, useDistrictSymbolsMap } from "@/data/queries";
 import { usePersonalMap, usePersonalOverview } from "@/data/mapPieces";
-import type { SymbolCardRequest } from "@/data/symbolCardRequests";
+import type { SymbolCardFile, SymbolCardRequest } from "@/data/symbolCardRequests";
 import { retainDistricts, viewportRequests, type DistrictViewport } from "@/map/districtViewport";
 import { personalWeb } from "@/host";
 import { MapCanvas, type MapCanvasHandle } from "@/map/MapCanvas";
@@ -22,7 +22,7 @@ import { SnapshotFreshnessNote } from "@/components/SnapshotFreshnessNote";
 import { DetailStatusNote } from "@/components/DetailStatusNote";
 import { useEarlyMapJob } from "@/api/useEarlyMapJob";
 import { DesktopChrome, DesktopPanel } from "@/components/DesktopChrome";
-import { buildPackageLayout, buildPiecePackageLayout } from "@/map/packageLayout";
+import { buildPackageLayout, buildPiecePackageLayout, EMPTY_PACKAGE_LAYOUT } from "@/map/packageLayout";
 import { nextThemeChoice, useEffectiveTheme, useThemeChoice } from "@/lib/theme";
 import type { MapSearch } from "@/routes/search";
 import type { DistrictSymbols } from "@/types";
@@ -56,11 +56,11 @@ const SourceReader = lazy(() => import("@/reader/SourceReader").then(module => (
 const EMPTY_DEMAND = {
   districts: new Set<number>(),
   fullSymbols: new Set<number>(),
-  symbolCards: new Map<number, readonly number[]>(),
+  symbolCards: new Map<number, readonly SymbolCardFile[]>(),
   centerDistrict: null as number | null,
   compactViewport: false,
 };
-const NO_CARD_FILES: readonly number[] = [];
+const NO_CARD_FILES: readonly SymbolCardFile[] = [];
 
 class SourceReaderBoundary extends Component<{ children: ReactNode; modal: boolean; onClose: () => void }, { failed: boolean }> {
   state = { failed: false };
@@ -164,6 +164,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     base: personal.pieces.base, adjacency: personal.pieces.adjacency,
     districts: personal.pieces.districts, loaded: personal.pieces.loaded, flows, summaries,
   } : undefined, [flows, personal.pieces, summaries]);
+  const overviewDoc = pieces?.base ?? doc;
   const layer = personalWeb && full && !personal.whole ? "d" : search.layer;
 
   // Use the registration for display and keep the route's exact snapshot for reads.
@@ -229,13 +230,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
         return fullSymbols.size === current.fullSymbols.size ? current : { ...current, fullSymbols };
       }
 
-      const symbolCards = new Map<number, number[]>();
-      for (const { district, files } of requests) {
-        const queued = symbolCards.get(district);
-        if (queued) queued.push(...files);
-        else symbolCards.set(district, [...files]);
-      }
-      const retained = new Map<number, readonly number[]>(symbolCards);
+      const retained = new Map(requests.map(({ district, files }) => [district, files]));
       for (const district of current.symbolCards.keys()) {
         if (!retained.has(district)) retained.set(district, NO_CARD_FILES);
       }
@@ -319,7 +314,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   const districtPieces = pieces?.districts;
   const districtGeometry = pieces?.base.districts;
   const pieceLayout = useMemo(
-    () => districtPieces && districtGeometry && buildPiecePackageLayout(districtPieces, districtGeometry),
+    () => districtPieces && districtPieces.size > 0 && districtGeometry ? buildPiecePackageLayout(districtPieces, districtGeometry) : undefined,
     [districtPieces, districtGeometry],
   );
   // The directory and quality cards can open while the whole map is loading.
@@ -328,7 +323,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   // effectiveTheme invalidates the resolved package colours.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const wholeLayout = useMemo(() => layoutDocument ? buildPackageLayout(layoutDocument, layoutDistricts) : undefined, [layoutDocument, layoutDistricts, effectiveTheme]);
-  const packageLayout = wholeLayout ?? pieceLayout;
+  const packageLayout = wholeLayout ?? pieceLayout ?? EMPTY_PACKAGE_LAYOUT;
 
   // Fullscreen targets the whole desktop shell so its floating command bar,
   // actions, panel and controls stay present in both the API and CSS paths.
@@ -379,12 +374,12 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   // itself) would be a second identical scan of doc.E on this side too.
   const { adj, radj } = useMemo(() => pieces?.adjacency ?? (doc ? buildAdj(doc) : { adj: new Map(), radj: new Map() }), [doc, pieces]);
   const { maxCh, maxCx } = useMemo(() => {
-    if (!doc) return { maxCh: 1, maxCx: 1 };
+    if (!doc || (layer === "d" && !layersOpen)) return { maxCh: 1, maxCx: 1 };
     return {
       maxCh: doc.N.reduce((max, row) => Math.max(max, row[5]), 1),
       maxCx: doc.N.reduce((max, row) => Math.max(max, row[4]), 1),
     };
-  }, [doc]);
+  }, [doc, layer, layersOpen]);
 
   // Desktop used to auto-select the top landmark on load (the reference did
   // this too: `if(R.L.length && !NARROW()) select(R.L[0][0],true)`), landing
@@ -1100,6 +1095,24 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     onDistrictViewport,
   };
 
+  // Keep chrome actions stable across streamed map updates while using the
+  // current route and selection when the user invokes them.
+  const desktopActionsRef = useRef({ updateSearch, pickSearchResult, openDesktopQuality, toggleFullscreen, selectDistrict });
+  desktopActionsRef.current = { updateSearch, pickSearchResult, openDesktopQuality, toggleFullscreen, selectDistrict };
+  const desktopActions = useMemo(() => ({
+    onLayer: (layer: MapSearch["layer"]) => desktopActionsRef.current.updateSearch({ layer }),
+    onSearchPick: (pick: SearchPick) => desktopActionsRef.current.pickSearchResult(pick),
+    onOpenQuality: () => desktopActionsRef.current.openDesktopQuality(),
+    onToggleFullscreen: () => desktopActionsRef.current.toggleFullscreen(),
+    onSelectDistrict: (district: number) => desktopActionsRef.current.selectDistrict(district),
+    onHighlightDistricts: (districts: readonly number[] | null) => canvasRef.current?.highlightDistricts(districts),
+    onOpenSearch: () => setDesktopSearchOpen(true),
+    onCloseSearch: () => setDesktopSearchOpen(false),
+    onZoomIn: () => canvasRef.current?.zoomBy(1.6),
+    onZoomOut: () => canvasRef.current?.zoomBy(1 / 1.6),
+    onFit: () => canvasRef.current?.fit(true),
+  }), []);
+
   const comparisonChrome = search.lens_compare ? <LensComparisonPanel search={search} result={lensComparison} list={lenses.list.data} update={updateSearch} pick={pickLensStop} embedded={narrow} expanded={!narrow || landscape || detent !== "peek"} onExpand={() => changeDetent("half")} /> : search.compare ? <ComparisonPanel search={search} data={comparison.data} pending={comparison.isPending} refreshing={comparison.isFetching && !!comparison.data} error={comparison.error} retry={() => { void comparison.refetch(); }} update={updateSearch} read={(file, commit) => { if (narrow) { pushOverlay("reader"); updateSearch({file, source_commit: commit, read: true, line: 1, end: 1}); } else { desktopReaderEntry.current = true; navigate({to: ".", search: (prev: Record<string, unknown>) => ({...prev, file, source_commit: commit, read: true, line: 1, end: 1}), state: true}); } }} pick={(file, d) => { updateSearch({file, d, read: undefined, source_commit: undefined}); if (d != null) canvasRef.current?.panToDistrict(d); else if (file) { const i = doc?.F.indexOf(file) ?? -1; if (i >= 0) canvasRef.current?.panTo(i); } }} /> : <button className="impact-launch" onClick={() => updateSearch({compare: true})}>Compare commits</button>;
   if (isLoading) {
     return (
@@ -1108,7 +1121,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       </div>
     );
   }
-  if (isError || !doc || !packageLayout) {
+  if (isError || !doc || !overviewDoc) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-2 bg-[var(--chrome)] p-6 text-center text-small text-[var(--link-out)]">
         {comparisonChrome}
@@ -1269,6 +1282,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       folderLabels={packageLayout.folderLabels}
       activeDirectory={activeDirectory}
       districtSymbols={districtSymbolsMap}
+      unavailableCenterDistrict={centerDistrict != null && personal.unavailable.has(centerDistrict) ? centerDistrict : undefined}
       selHSym={renderHSym}
       insets={mapInsets}
       chromeLayoutKey={JSON.stringify([
@@ -1307,6 +1321,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
           activeLens={activeLens}
           sourceAction={sourceAction}
           doc={doc}
+          overviewDoc={overviewDoc}
           mapPath={personal.mapPath}
           summaries={summaries}
           detailStatus={detailStatus}
@@ -1488,35 +1503,35 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       {!narrow && sourceAction}
       <DesktopChrome
         catalogue={catalogue}
-        doc={doc}
+        overviewDoc={overviewDoc}
         mapPath={personal.mapPath}
         repoSlug={repoSlug}
         repoLabel={repoLabel}
         layer={layer}
-        onLayer={(layer) => updateSearch({ layer })}
+        onLayer={desktopActions.onLayer}
         touch={touch}
         panelTabLabel={panelTabLabel}
-        onOpenSearch={() => setDesktopSearchOpen(true)}
+        onOpenSearch={desktopActions.onOpenSearch}
         searchOpen={desktopSearchOpen}
-        onCloseSearch={() => setDesktopSearchOpen(false)}
-        onSearchPick={pickSearchResult}
+        onCloseSearch={desktopActions.onCloseSearch}
+        onSearchPick={desktopActions.onSearchPick}
         pathMode={!!pathPick && !pathEnds}
         pathEnd={pathPick?.dir === "to" ? "start" : "destination"}
         panelOpen={desktopPanelOpen}
         onPanelOpen={setDesktopPanelOpen}
-        onOpenQuality={openDesktopQuality}
+        onOpenQuality={desktopActions.onOpenQuality}
         keyboardOpen={keyboardOpen}
         onKeyboardOpen={setKeyboardOpen}
-        onZoomIn={() => canvasRef.current?.zoomBy(1.6)}
-        onZoomOut={() => canvasRef.current?.zoomBy(1 / 1.6)}
-        onFit={() => canvasRef.current?.fit(true)}
+        onZoomIn={desktopActions.onZoomIn}
+        onZoomOut={desktopActions.onZoomOut}
+        onFit={desktopActions.onFit}
         isFullscreen={isFullscreen}
-        onToggleFullscreen={toggleFullscreen}
+        onToggleFullscreen={desktopActions.onToggleFullscreen}
       />
       <DesktopPanel
         walkthrough={walkthrough}
         lenses={lensPanel}
-        doc={doc}
+        overviewDoc={overviewDoc}
         mapContext={mapContext}
         summaries={summaries}
         repoLabel={repoLabel}
@@ -1534,9 +1549,9 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
         onPanelOpen={setDesktopPanelOpen}
         onBack={desktopBack}
         onJump={desktopJump}
-        onOpenQuality={openDesktopQuality}
-        onSelectDistrict={selectDistrict}
-        onHighlightDistricts={(districts) => canvasRef.current?.highlightDistricts(districts)}
+        onOpenQuality={desktopActions.onOpenQuality}
+        onSelectDistrict={desktopActions.onSelectDistrict}
+        onHighlightDistricts={desktopActions.onHighlightDistricts}
         onFrameDistricts={(districts) => canvasRef.current?.frameDistricts(districts)}
         onSelectDirectory={selectDirectory}
         onDepth={(depth) => updateSearch({ depth: depth === packageLayout.autoDepth ? undefined : depth })}

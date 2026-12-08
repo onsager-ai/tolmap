@@ -189,7 +189,7 @@ export function OverviewCard({
   onPickKeyFile(i: number): void;
   onSelectDirectory(path?: string): void;
 }) {
-  const layerOverview = useLayerOverview(doc, packageGrouping);
+  const layerOverview = useLayerOverview(doc, packageGrouping, layer);
   return (
     <div data-sheet-card="overview">
       <div data-sheet-dragzone>

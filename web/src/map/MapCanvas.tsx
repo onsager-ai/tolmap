@@ -2,7 +2,7 @@ import type { LensComparison } from "@bindings/LensComparison";
 import type { CutRoad } from "@/lens/debt";
 import type { LensReport } from "@bindings/LensReport";
 import type { LensTarget } from "@bindings/LensTarget";
-import { useEffect, useImperativeHandle, useLayoutEffect, useRef } from "react";
+import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef } from "react";
 import type { DistrictSymbols, MapDocument } from "@/types";
 import { MapRenderer, type FrameInsets, type MapRenderState, type MapRendererCallbacks } from "./MapRenderer";
 import type { Geo, Layer } from "./constants";
@@ -62,6 +62,7 @@ interface MapCanvasProps {
   /** Issue #82 C2: every district's symbols document React currently has --
    * see data/queries.ts's useDistrictSymbolsMap. */
   districtSymbols: ReadonlyMap<number, DistrictSymbols>;
+  unavailableCenterDistrict?: number;
   selHSym: number | null;
   /** docs/UX.md §3.3: the real chrome around the map (MapRenderer's
    * FrameInsets doc comment). */
@@ -98,6 +99,7 @@ export function MapCanvas({
   folderLabels,
   activeDirectory,
   districtSymbols,
+  unavailableCenterDistrict,
   selHSym,
   insets,
   chromeLayoutKey = "",
@@ -105,8 +107,10 @@ export function MapCanvas({
   handleRef,
 }: MapCanvasProps) {
   const svgRef = useRef<SVGSVGElement>(null);
+  const layerRef = useRef<HTMLDivElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const rendererRef = useRef<MapRenderer | null>(null);
+  const finishOpening = useRef<(() => void) | null>(null);
   // Callbacks close over React state/URL setters that change every render;
   // stash the latest in a ref so the renderer (constructed once) always
   // calls the current version without needing to be torn down and rebuilt.
@@ -114,7 +118,7 @@ export function MapCanvas({
   callbacksRef.current = callbacks;
 
   useLayoutEffect(() => {
-    if (!svgRef.current || !wrapRef.current) return;
+    if (!svgRef.current || !wrapRef.current || !layerRef.current) return;
     const stableCallbacks: MapRendererCallbacks = {
       onSelectLensStop: (target) => callbacksRef.current.onSelectLensStop?.(target),
       onSelectDistrict: (d) => callbacksRef.current.onSelectDistrict(d),
@@ -133,7 +137,7 @@ export function MapCanvas({
       onPanDismiss: () => callbacksRef.current.onPanDismiss?.(),
       onTapStructure: (key, lines) => callbacksRef.current.onTapStructure?.(key, lines) ?? false,
     };
-    const renderer = new MapRenderer(svgRef.current, stableCallbacks, wrapRef.current);
+    const renderer = new MapRenderer(svgRef.current, stableCallbacks, wrapRef.current, layerRef.current);
     rendererRef.current = renderer;
     return () => {
       renderer.destroy();
@@ -141,97 +145,63 @@ export function MapCanvas({
     };
   }, []);
 
-  useImperativeHandle(
-    handleRef,
-    () => ({
-      fit: (anim = true) => rendererRef.current?.fit(anim),
-      panTo: (i, anim = true) => rendererRef.current?.panTo(i, anim),
-      panToDistrict: (d, anim = true) => rendererRef.current?.panToDistrict(d, anim),
-      frameDistricts: (districts) => rendererRef.current?.frameDistricts(districts),
-      frameLensStep: (target, hop, anim = true) => rendererRef.current?.frameLensStep(target, hop, anim),
-      highlightDistricts: (districts) => rendererRef.current?.highlightDistricts(districts),
-      zoomDistrict: (d) => rendererRef.current?.zoomDistrict(d),
-      zoomBy: (f) => rendererRef.current?.zoomBy(f),
-      hoverSymbol: (g) => rendererRef.current?.hoverSymbol(g),
-      setInsets: (next) => rendererRef.current?.setInsets(next),
-      setDirectFileTaps: (on) => rendererRef.current?.setDirectFileTaps(on),
-    }),
-    [],
-  );
-
-  // Repo changed: reset derived indices and fit before the first paint of
-  // the new document, so the map never flashes the old repo's zoom level.
-  // fit() below is passed this render's state explicitly rather than relying
-  // on the state-render effect further down to have set it first: layout
-  // effects run in the order they're declared, so at this point
-  // rendererRef.current's own `state` field still holds the PREVIOUS repo's
-  // document (that effect hasn't run yet this commit) -- frameBounds() would
-  // fit the wrong document's bounds otherwise. See MapRenderer.fit()'s doc
-  // comment for the full story and why this used to work by accident.
-  //
-  // Issue #51: justFittedRef flags that the fit() call below just baked this
-  // exact (doc, geo, layer, sel, selSym, selD, route) into the
-  // DOM, so the state-render effect immediately following it in this SAME
-  // commit (React runs a component's layout effects in declaration order,
-  // and repoKey changing always also changes `doc`, which is in that
-  // effect's own dep array) would otherwise call render() a second time
-  // with a byte-identical state -- a full second paint of exactly what fit()
-  // already drew, on every repo load and every repo switch. Measured as
-  // draw #2 of 5 on load (see the PR description); this is what collapses it
-  // back to one. The flag is scoped to "the very next state-render effect
-  // run", not "every run after a repoKey change": it's cleared the first
-  // time that effect sees it, so a later real state change in the same
-  // render pass this component happens to also pick up still repaints.
-  const justFittedRef = useRef(false);
+  const state = useMemo<MapRenderState>(() => ({
+    doc, pieces, lens, lensRoads, lensComparison, impactFiles, impactDistricts, geo, layer,
+    sel, selSym, selD, route, packageGrouping, districtPaths, folderFiles, folderOnlyIslands,
+    folderLabels, activeDirectory, districtSymbols, unavailableCenterDistrict, selHSym,
+  }), [doc, pieces, lens, lensRoads, lensComparison, impactFiles, impactDistricts, geo, layer,
+    sel, selSym, selD, route, packageGrouping, districtPaths, folderFiles, folderOnlyIslands,
+    folderLabels, activeDirectory, districtSymbols, unavailableCenterDistrict, selHSym]);
+  const latest = useRef({ state, chromeLayoutKey });
+  latest.current = { state, chromeLayoutKey };
+  const rendered = useRef<typeof latest.current | null>(null);
+  const lastSizeRef = useRef<{ w: number; h: number } | null>(null);
   const insetsRef = useRef(insets);
   insetsRef.current = insets;
+
+  // Clear the previous document at commit. Fit and paint with the latest
+  // state on the next frame, or sooner if a caller needs to move the camera.
   const repoKey = doc.repo;
   useLayoutEffect(() => {
     const renderer = rendererRef.current;
-    if (!renderer || !wrapRef.current) return;
-    renderer.loadDocument(doc, pieces);
-    const r = wrapRef.current.getBoundingClientRect();
-    renderer.resize(r.width, r.height);
-    // Before fit(): the opening frame is measured against the real chrome.
-    renderer.setInsets(insetsRef.current);
-    const state: MapRenderState = {
-      doc,
-      pieces,
-      lens,
-      lensRoads,
-      lensComparison,
-      impactFiles,
-      impactDistricts,
-      geo,
-      layer,
-      sel,
-      selSym,
-      selD,
-      route,
-      packageGrouping,
-      districtPaths,
-      folderFiles,
-      folderOnlyIslands,
-      folderLabels,
-      activeDirectory,
-      districtSymbols,
-      selHSym,
+    const wrap = wrapRef.current;
+    if (!renderer || !wrap) return;
+    const initial = latest.current.state;
+    renderer.loadDocument(initial.doc, initial.pieces);
+    const open = () => {
+      cancelAnimationFrame(frame);
+      finishOpening.current = null;
+      const opening = latest.current;
+      const next = opening.state;
+      if (next.doc !== initial.doc || next.pieces !== initial.pieces) renderer.loadDocument(next.doc, next.pieces);
+      const size = lastSizeRef.current;
+      if (size) {
+        renderer.resize(size.w, size.h);
+      } else {
+        const { width, height } = wrap.getBoundingClientRect();
+        renderer.resize(width, height);
+      }
+      renderer.fit(false, next);
+      // Deep links keep the opening scale while bringing an offscreen target into view.
+      if (next.sel != null) renderer.panTo(next.sel, false);
+      else if (next.selD != null) renderer.panToDistrict(next.selD, false);
+      rendered.current = opening;
     };
-    renderer.fit(false, state);
-    // Issue #82 A1: a `?file=`/`?d=` deep link must land with its target
-    // panned into view (never zoomed -- "selecting never moves the map"
-    // applies to a fresh load exactly as much as a later click), but fit()
-    // above already frames every mainland file, so this is a no-op except
-    // for a deep link into an ISLAND district (outside mainlandBounds, see
-    // MapRenderer.fit's own doc comment) or one otherwise placed outside the
-    // opening frame. `anim=false` to match fit()'s own instant (non-glide)
-    // first paint -- animating a pan immediately after an instant fit would
-    // read as two separate view changes instead of one settled opening view.
-    if (sel != null) renderer.panTo(sel, false);
-    else if (selD != null) renderer.panToDistrict(selD, false);
-    justFittedRef.current = true;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const frame = requestAnimationFrame(open);
+    finishOpening.current = open;
+    return () => {
+      cancelAnimationFrame(frame);
+      finishOpening.current = null;
+      rendered.current = null;
+    };
   }, [repoKey]);
+
+  // Chrome insets reach the renderer without moving the camera. MapView
+  // decides when a move is owed (for instance when a sheet covers a stop).
+  const insetsKey = JSON.stringify(insets);
+  useLayoutEffect(() => {
+    rendererRef.current?.setInsets(insetsRef.current);
+  }, [insetsKey]);
 
   useLayoutEffect(() => {
     rendererRef.current?.invalidateChromeBounds();
@@ -239,44 +209,54 @@ export function MapCanvas({
 
   useLayoutEffect(() => {
     const renderer = rendererRef.current;
-    if (!renderer) return;
-    if (justFittedRef.current) {
-      justFittedRef.current = false;
+    const previous = rendered.current;
+    if (!renderer || !previous) return;
+    const next = latest.current;
+    const render = () => {
+      renderer.render(state);
+      rendered.current = next;
+    };
+    const before = previous.state;
+    const piecesChanged = before.pieces !== state.pieces;
+    const samePieceBase = piecesChanged && !!state.pieces && state.pieces.base === before.pieces?.base;
+    const streamingOnly = previous.chromeLayoutKey === chromeLayoutKey &&
+      (piecesChanged || before.districtSymbols !== state.districtSymbols) &&
+      (Object.keys(state) as (keyof MapRenderState)[]).every(key =>
+        key === "pieces" || key === "districtSymbols" ||
+        (key === "doc" && samePieceBase) || before[key] === state[key]);
+    if (!streamingOnly) {
+      render();
       return;
     }
-    const state: MapRenderState = {
-      doc,
-      pieces,
-      lens,
-      lensRoads,
-      lensComparison,
-      impactFiles,
-      impactDistricts,
-      geo,
-      layer,
-      sel,
-      selSym,
-      selD,
-      route,
-      packageGrouping,
-      districtPaths,
-      folderFiles,
-      folderOnlyIslands,
-      folderLabels,
-      activeDirectory,
-      districtSymbols,
-      selHSym,
-    };
-    renderer.render(state);
-  }, [doc, pieces, lens, lensRoads, lensComparison, impactFiles, impactDistricts, geo, layer, sel, selSym, selD, route, packageGrouping, districtPaths, folderFiles, folderOnlyIslands, folderLabels, activeDirectory, districtSymbols, selHSym, chromeLayoutKey]);
+    // Piece and symbol arrivals can commit the React chrome now and paint
+    // the map on a separate frame. The renderer still gates active gestures.
+    const frame = requestAnimationFrame(render);
+    return () => cancelAnimationFrame(frame);
+  }, [state, chromeLayoutKey]);
 
-  // docs/UX.md §3.3: new chrome insets (a sheet detent, a resize) reach the
-  // renderer without moving the camera -- MapView decides when a move is
-  // owed (a raised sheet covering the selection) and asks for it itself.
-  const insetsKey = JSON.stringify(insets);
-  useLayoutEffect(() => {
-    rendererRef.current?.setInsets(insetsRef.current);
-  }, [insetsKey]);
+  useImperativeHandle(
+    handleRef,
+    (): MapCanvasHandle => {
+      const camera = () => {
+        finishOpening.current?.();
+        return rendererRef.current;
+      };
+      return {
+        fit: (anim = true) => camera()?.fit(anim),
+        panTo: (i, anim = true) => camera()?.panTo(i, anim),
+        panToDistrict: (d, anim = true) => camera()?.panToDistrict(d, anim),
+        frameDistricts: (districts) => camera()?.frameDistricts(districts),
+        frameLensStep: (target, hop, anim = true) => camera()?.frameLensStep(target, hop, anim),
+        highlightDistricts: (districts) => rendererRef.current?.highlightDistricts(districts),
+        zoomDistrict: (d) => camera()?.zoomDistrict(d),
+        zoomBy: (f) => camera()?.zoomBy(f),
+        hoverSymbol: (g) => rendererRef.current?.hoverSymbol(g),
+        setInsets: (next) => rendererRef.current?.setInsets(next),
+        setDirectFileTaps: (on) => rendererRef.current?.setDirectFileTaps(on),
+      };
+    },
+    [],
+  );
 
   // The wrapper's box, watched once for the component's life. Selection,
   // layer, geo and route changes must never touch this subscription: the
@@ -291,12 +271,11 @@ export function MapCanvas({
   // observed (below) is what makes this safe to subscribe once: a real
   // resize (rotation, the phone URL bar, the sidebar opening) still reaches
   // resize(), an initial or spurious same-size callback does not.
-  const lastSizeRef = useRef<{ w: number; h: number } | null>(null);
   useEffect(() => {
     const wrap = wrapRef.current;
     if (!wrap) return;
-    const ro = new ResizeObserver(() => {
-      const r = wrap.getBoundingClientRect();
+    const ro = new ResizeObserver(([entry]) => {
+      const r = entry.contentRect;
       const last = lastSizeRef.current;
       if (last && last.w === r.width && last.h === r.height) return;
       lastSizeRef.current = { w: r.width, h: r.height };
@@ -315,12 +294,14 @@ export function MapCanvas({
       data-fit-insets={`${insets.frame.left},${insets.frame.top},${insets.frame.right},${insets.frame.bottom}`}
       data-safe-insets={`${insets.safe.left},${insets.safe.top},${insets.safe.right},${insets.safe.bottom}`}
     >
-      <svg
-        ref={svgRef}
-        className="map-svg"
-        role="img"
-        aria-label="Pannable, zoomable map of a source repository with computed districts and import routes"
-      />
+      <div className="map-layer" ref={layerRef}>
+        <svg
+          ref={svgRef}
+          className="map-svg"
+          role="img"
+          aria-label="Pannable, zoomable map of a source repository with computed districts and import routes"
+        />
+      </div>
     </div>
   );
 }

@@ -442,7 +442,7 @@ export function buildPackageLayout(doc: MapDocument, loaded?: ReadonlySet<number
 }
 
 const emptyGrouping: PackageGrouping = { depth: 1, groups: [], filePackages: [], fileColors: [] };
-const emptyLayout: PackageLayout = {
+export const EMPTY_PACKAGE_LAYOUT: PackageLayout = {
   autoDepth: 1, minDepth: 1, maxDepth: 1, groupings: new Map([[1, emptyGrouping]]),
   directoryRoots: [], directories: [], filesByDirectory: new Map(), islandOnlyDirectories: new Set(),
   districtPaths: new Map(), folderLabels: [], unconnectedFiles: [], unconnectedGroups: [],
@@ -472,7 +472,7 @@ export function buildPiecePackageLayout(
     districtPaths.set(district, layout.paths);
     folderLabels.push(...layout.labels);
   }
-  return { ...emptyLayout, districtPaths, folderLabels };
+  return { ...EMPTY_PACKAGE_LAYOUT, districtPaths, folderLabels };
 }
 
 export function formatDirectory(path: string): string {
