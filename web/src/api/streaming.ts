@@ -38,8 +38,8 @@ async function readBodyText(response: Response, onProgress?: (progress: StreamPr
   return { text, receivedBytes: received };
 }
 
-const WORKER_MIN_BYTES = 1024 * 1024;
-const WORKER_IDLE_MS = 250;
+const WORKER_MIN_BYTES = 400 * 1024;
+const WORKER_IDLE_MS = 200;
 let worker: Worker | undefined;
 let idleTimer: ReturnType<typeof setTimeout> | undefined;
 let releaseWhenIdle = false;

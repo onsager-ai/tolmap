@@ -10,7 +10,10 @@ import { buildAdj } from "../src/map/graph";
 import { MapRenderer, type MapRenderState } from "../src/map/MapRenderer";
 import type { RenderGate } from "../src/map/renderGate";
 import { decodeDistrictSymbols, externalReferences, type DecodedDistrictSymbols } from "../src/map/symbolCards";
-import { getServiceDistrictSymbols } from "../src/api/client";
+import { ApiRequestError, getMapPiece, getServiceDistrictSymbols } from "../src/api/client";
+import { getLoadProgress } from "../src/api/loadProgress";
+import { terminateJsonWorker } from "../src/api/streaming";
+import { isStreamingUpdate, StreamingRender } from "../src/map/streamingRender";
 import { mergeDistrictSymbols, receiveDistrictSymbols } from "../src/data/symbolCardsMerge";
 import { scheduleSymbolCards, symbolCardKey, type SymbolCardDepth, type SymbolCardFile } from "../src/data/symbolCardRequests";
 
@@ -238,6 +241,63 @@ try {
   globalThis.fetch = nativeFetch;
 }
 
+const nativeWorker = globalThis.Worker;
+const parseSizes: number[] = [];
+let workersTerminated = 0;
+let abortParse: (() => void) | undefined;
+class TestJsonWorker extends EventTarget {
+  postMessage({ id, text }: { id: number; text: string }) {
+    parseSizes.push(text.length);
+    if (abortParse) abortParse();
+    else this.dispatchEvent(new MessageEvent("message", { data: { id, ok: true, data: JSON.parse(text) } }));
+  }
+  terminate() {
+    workersTerminated++;
+  }
+}
+try {
+  globalThis.Worker = TestJsonWorker as unknown as typeof Worker;
+  let size = 478 * 1024;
+  let receivedSignal: AbortSignal | null | undefined;
+  globalThis.fetch = async (input, init) => {
+    receivedSignal = init?.signal;
+    const kind = new URL(String(input), "https://fixture.invalid").searchParams.get("kind");
+    return Response.json({ kind, data: "x".repeat(size) }, { headers: {
+      "x-tolmap-snapshot": "fixture",
+      "x-tolmap-commit": "pinned",
+      "x-tolmap-repository-id": "test-repo",
+    } });
+  };
+  const next = new AbortController();
+  const overview = await getMapPiece<"overview">("test/pieces", { kind: "overview", commit: "pinned" }, next.signal);
+  assert.equal(receivedSignal, next.signal);
+  assert.equal(overview.snapshot, "fixture");
+  assert.equal(overview.indexedCommit, "pinned");
+  assert.equal(overview.repositoryId, "test-repo");
+  assert.equal(getLoadProgress("map:test/pieces"), null, "completed queries clear progress");
+  size = 1160 * 1024;
+  await getMapPiece<"district">("snapshot/fixture", { kind: "district", district: 0 });
+  size = 350 * 1024;
+  await getMapPiece<"district">("snapshot/fixture", { kind: "district", district: 1 });
+  assert.equal(parseSizes.length, 2, "large overview and district pieces use the worker, but small pieces parse inline");
+  const abort = new AbortController();
+  const reason = new DOMException("request cancelled", "AbortError");
+  abortParse = () => abort.abort(reason);
+  size = 440 * 1024;
+  await assert.rejects(getMapPiece<"district">("snapshot/fixture", { kind: "district", district: 2 }, abort.signal),
+    error => error === reason);
+  assert.equal(getLoadProgress("map-piece:snapshot/fixture:2"), null, "aborted parses clear progress");
+  globalThis.fetch = async () => Response.json({ error: "unavailable" }, { status: 503 });
+  await assert.rejects(getMapPiece<"overview">("test/pieces", { kind: "overview" }),
+    error => error instanceof ApiRequestError && error.status === 503);
+  assert.equal(parseSizes.length, 3, "error responses never enter the parser");
+} finally {
+  terminateJsonWorker();
+  globalThis.Worker = nativeWorker;
+  globalThis.fetch = nativeFetch;
+}
+assert.equal(workersTerminated, 1, "the shared parser isolate is released");
+
 function file(district: number, x: number, path: string): MapFileDetail {
   const node: NodeRow = [district, x, 2, 12, 1, 1, 0, x, 0, 1, 1];
   return { node, path, code_lines: 12, is_test: false, parcel: rectangle([x, 1, x + 1, 3]), centroid: [x + 0.5, 2], neighbourhood: null, symbols: [] };
@@ -288,6 +348,67 @@ Object.defineProperties(globalThis, {
   requestAnimationFrame: { value: (fn: FrameRequestCallback) => { frames.set(++nextFrame, fn); return nextFrame; }, configurable: true },
   cancelAnimationFrame: { value: (id: number) => frames.delete(id), configurable: true },
 });
+const beforeStreaming = state([pieceA]);
+const afterStreaming = {
+  ...beforeStreaming, doc: { ...beforeStreaming.doc }, pieces: state([pieceA, pieceB]).pieces,
+  districtPaths: bothPieces.districtPaths, folderLabels: bothPieces.folderLabels,
+};
+assert.ok(isStreamingUpdate(beforeStreaming, afterStreaming), "derived folder data can change with pieces from the same overview");
+assert.ok(!isStreamingUpdate(beforeStreaming, { ...afterStreaming, selD: 1 }), "a simultaneous selection commits synchronously");
+assert.ok(!isStreamingUpdate(beforeStreaming, { ...afterStreaming, pieces: { ...afterStreaming.pieces!, base: { ...base } } }),
+  "a replacement overview commits synchronously");
+
+const streaming = new StreamingRender();
+const streamed: string[] = [];
+function runFrame() {
+  assert.equal(frames.size, 1);
+  const [id, callback] = [...frames][0];
+  frames.delete(id);
+  callback(performance.now());
+}
+const nativeSetTimeout = globalThis.setTimeout;
+const nativeClearTimeout = globalThis.clearTimeout;
+let pendingStreamTimer: (() => void) | undefined;
+const performanceDescriptor = Object.getOwnPropertyDescriptor(globalThis, "performance")!;
+let timestamp = 0;
+try {
+  Object.defineProperty(globalThis, "performance", { value: { now: () => timestamp }, configurable: true });
+  globalThis.setTimeout = ((fn: () => void, delay: number) => {
+    assert.ok(delay > 0 && delay <= 80);
+    assert.equal(pendingStreamTimer, undefined, "arrivals share the same timer");
+    pendingStreamTimer = fn;
+    return 1;
+  }) as unknown as typeof setTimeout;
+  globalThis.clearTimeout = (() => { pendingStreamTimer = undefined; }) as typeof clearTimeout;
+  streaming.schedule(() => streamed.push("first"));
+  assert.equal(pendingStreamTimer, undefined, "the first arrival doesn't wait for a timer");
+  runFrame();
+  streaming.schedule(() => streamed.push("superseded"));
+  streaming.schedule(() => streamed.push("latest"));
+  assert.equal(frames.size, 0, "the burst waits for its single timer");
+  const runTimer = pendingStreamTimer!;
+  pendingStreamTimer = undefined;
+  timestamp = 80;
+  runTimer();
+  runFrame();
+  streaming.schedule(() => streamed.push("cancelled timer"));
+  streaming.cancel();
+  assert.equal(pendingStreamTimer, undefined);
+  timestamp = 160;
+  streaming.schedule(() => streamed.push("cancelled frame"));
+  streaming.cancel();
+  assert.equal(frames.size, 0);
+  streaming.schedule(() => streamed.push("flush"));
+  streaming.flush();
+  assert.equal(frames.size, 0);
+  assert.deepEqual(streamed, ["first", "latest", "flush"]);
+} finally {
+  streaming.cancel();
+  globalThis.setTimeout = nativeSetTimeout;
+  globalThis.clearTimeout = nativeClearTimeout;
+  Object.defineProperty(globalThis, "performance", performanceDescriptor);
+}
+
 const reportedViewports: DistrictViewport[] = [];
 const previewAttributes = new Map<string, string>();
 const previewClasses = new Set<string>();
@@ -322,8 +443,11 @@ const caches = renderer as unknown as {
   wheelActive: boolean;
   renderGate: RenderGate<MapRenderState>;
   districtWorldBounds: Map<number, Bounds>;
+  districtBlobPaths: Map<number, readonly string[]>;
   districtFiles: Map<number, number[]>;
   footprintIndexes: Map<number, FootprintIndex>;
+  footprintBatches: Map<number, unknown>;
+  getFootprintBatches(doc: MapDocument, district: number): unknown;
   symDecodedByDistrict: Map<number, DecodedDistrictSymbols>;
   symLocalByGlobal: Map<number, { decoded: DecodedDistrictSymbols }>;
   symFullAsked: Set<number>;
@@ -348,6 +472,10 @@ caches.draw = () => {
 };
 const withA = state([pieceA]);
 renderer.render(withA);
+assert.equal(caches.districtBlobPaths.size, 0, "indexing the overview doesn't serialize its outlines");
+assert.equal(caches.footprintBatches.size, 0, "indexing a district doesn't serialize its parcels");
+const batches = caches.getFootprintBatches(withA.doc, 0);
+assert.equal(caches.getFootprintBatches(withA.doc, 0), batches, "parcel batches are cached after the first draw");
 caches.state.pieces!.loaded.delete(0);
 caches.reportDistrictViewport([0, 0, 8, 8], new Set([0]), new Set(), 1.3, true, true);
 assert.deepEqual(reportedViewports.at(-1)?.candidates, [], "cards below the piece gate do not force a center piece request");
@@ -420,6 +548,7 @@ assert.equal(caches.symDecodedByDistrict.get(0), decoded, "full upgrades refresh
 renderer.render(state([pieceB]));
 assert.equal(loads, 0, "district eviction does not reload the snapshot");
 assert.equal(caches.footprintIndexes.has(0), false);
+assert.equal(caches.footprintBatches.has(0), false);
 assert.equal(caches.symDecodedByDistrict.has(0), false);
 assert.equal(caches.loadedFilesByDistrict.has(0), false);
 assert.equal(caches.symFullAsked.has(0), false);
@@ -481,23 +610,29 @@ assertResumed(replacement);
 
 reportedViewports.length = 0;
 const detailAttributes = new Map<string, string>();
-caches.detailLayer = {
+const detail = {
+  textContent: "detail",
   setAttribute: (name: string, value: string) => detailAttributes.set(name, value),
   removeAttribute: (name: string) => detailAttributes.delete(name),
-} as unknown as SVGGElement;
+};
+caches.detailLayer = detail as unknown as SVGGElement;
 caches.k = caches.fitScale() * 2;
 caches.symFullAsked.add(0);
 caches.symFilesAsked.set(0, "top");
 renderer.fit(true, { ...caches.state, selD: null });
 assert.equal(frames.size, 1, "overview fit still schedules the glide");
 assert.equal(detailAttributes.get("display"), "none", "zoom-out hides detail before its first frame");
-assert.equal(reportedViewports.length, 0, "overview fit keeps district demand during the glide");
-assert.equal(caches.symFullAsked.size, 1);
+assert.equal(detail.textContent, "", "zoom-out releases detail before its first frame");
+assert.equal(reportedViewports.at(-1)?.overview, true, "overview fit releases district demand before its first frame");
+assert.equal(caches.symFullAsked.size, 0);
+assert.equal(caches.symFilesAsked.size, 0);
+assert.equal(caches.renderGate.held, true);
 fakeSvg.firstChild = {};
 const [overviewFrame, stepOverview] = [...frames][0];
 frames.delete(overviewFrame);
 stepOverview(performance.now() + 260);
 assert.equal(frames.size, 1, "the intermediate glide frame schedules only the next animation frame");
+assert.equal(detailAttributes.get("display"), "none");
 assert.match(fakeLayer.style.transform, /^translate3d\(/);
 assert.equal(fakeSvg.style.transform, "", "the SVG root stays untransformed");
 assert.equal(previewClasses.has("previewing"), true);
@@ -525,7 +660,8 @@ caches.symFilesAsked.set(0, "top");
 renderer.fit(true);
 caches.wheel(wheelEvent);
 assert.equal(detailAttributes.has("display"), false, "interrupting fit restores the hidden detail layer");
-assert.equal(reportedViewports.length, 0, "interrupted fits leave district demand in place");
+assert.deepEqual(reportedViewports.map(view => view.overview), [true, false],
+  "interrupting the fit re-reports demand at the current camera");
 assert.equal(caches.symFullAsked.size, 0, "interrupting an overview fit can request districts again");
 assert.equal(caches.symFilesAsked.size, 0, "interrupting an overview fit can request file cards again");
 

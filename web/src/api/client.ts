@@ -263,14 +263,27 @@ export async function getMapPiece<K extends MapPieceRequest["kind"]>(
   if ("commit" in request && request.commit) params.set("commit", request.commit);
   if ("q" in request) params.set("q", request.q);
   if ("district" in request) params.set("district", String(request.district));
-  const response = await fetch(`${API_BASE}/maps/${mapPath}/query?${params}`, { signal });
-  if (!response.ok) throw new ApiRequestError(response.status, await parseErrorBody(response), "Saved map query failed");
-  const piece = await response.json() as MapPiece;
+  const url = `${API_BASE}/maps/${mapPath}/query?${params}`;
+  let headers = new Headers();
+  const observe = async (response: Response) => {
+    if (!response.ok) throw new ApiRequestError(response.status, await parseErrorBody(response), "Saved map query failed");
+    headers = response.headers;
+  };
+  let piece: MapPiece;
+  if (request.kind === "search") {
+    const response = await fetch(url, { signal });
+    await observe(response);
+    piece = await response.json() as MapPiece;
+  } else {
+    const progressKey = request.kind === "overview" ? `map:${decodeURIComponent(mapPath)}`
+      : `map-piece:${mapPath}:${params.get("district")}`;
+    piece = await fetchJsonTracked<MapPiece>(url, progressKey, observe, signal);
+  }
   if (piece.kind !== request.kind) throw new Error("Unexpected saved map query response");
   return {
     data: piece.data as MapPieceData<K>,
-    snapshot: response.headers.get("x-tolmap-snapshot"),
-    indexedCommit: response.headers.get("x-tolmap-commit") ?? undefined,
-    repositoryId: response.headers.get("x-tolmap-repository-id") ?? undefined,
+    snapshot: headers.get("x-tolmap-snapshot"),
+    indexedCommit: headers.get("x-tolmap-commit") ?? undefined,
+    repositoryId: headers.get("x-tolmap-repository-id") ?? undefined,
   };
 }

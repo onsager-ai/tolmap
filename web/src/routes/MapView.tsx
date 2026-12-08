@@ -169,6 +169,10 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
 
   // Use the registration for display and keep the route's exact snapshot for reads.
   const routeSlug = `${owner}/${repo}`;
+  const canvasKey = mapKey ?? routeSlug;
+  const mapReady = !isLoading && !isError && !!doc && !!overviewDoc;
+  const [paintedMapKey, setPaintedMapKey] = useState<string>();
+  useLayoutEffect(() => setPaintedMapKey(undefined), [canvasKey, mapReady]);
   const mapContext = (personalWeb ? snapshot : mapSha256 ?? resolvedCommit) ?? routeSlug;
   const repoSlug = repositoryId && owner === "snapshot" ? `personal/${repositoryId}` : routeSlug;
   const repositoryLabel = owner === "personal" || owner === "snapshot"
@@ -1114,13 +1118,21 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   }), []);
 
   const comparisonChrome = search.lens_compare ? <LensComparisonPanel search={search} result={lensComparison} list={lenses.list.data} update={updateSearch} pick={pickLensStop} embedded={narrow} expanded={!narrow || landscape || detent !== "peek"} onExpand={() => changeDetent("half")} /> : search.compare ? <ComparisonPanel search={search} data={comparison.data} pending={comparison.isPending} refreshing={comparison.isFetching && !!comparison.data} error={comparison.error} retry={() => { void comparison.refetch(); }} update={updateSearch} read={(file, commit) => { if (narrow) { pushOverlay("reader"); updateSearch({file, source_commit: commit, read: true, line: 1, end: 1}); } else { desktopReaderEntry.current = true; navigate({to: ".", search: (prev: Record<string, unknown>) => ({...prev, file, source_commit: commit, read: true, line: 1, end: 1}), state: true}); } }} pick={(file, d) => { updateSearch({file, d, read: undefined, source_commit: undefined}); if (d != null) canvasRef.current?.panToDistrict(d); else if (file) { const i = doc?.F.indexOf(file) ?? -1; if (i >= 0) canvasRef.current?.panTo(i); } }} /> : <button className="impact-launch" onClick={() => updateSearch({compare: true})}>Compare commits</button>;
-  if (isLoading) {
+  // Keep the same status element in the same box across the shell commit.
+  // MapCanvas removes it after its opening frame has populated the SVG.
+  function withStartupProgress(content?: ReactNode) {
     return (
-      <div role="status" data-map-progress className="flex h-full items-center justify-center bg-[var(--chrome)] text-small text-[var(--dim)]">
-        <LoadProgressIndicator progressKey={`map:${owner}/${repo}`} label={`${owner}/${repo}`} />
+      <div className="relative h-full">
+        {content}
+        {(isLoading || paintedMapKey !== canvasKey) && (
+          <div role="status" data-map-progress className="absolute inset-0 z-[80] flex items-center justify-center bg-[var(--chrome)] text-small text-[var(--dim)]">
+            <LoadProgressIndicator progressKey={`map:${routeSlug}`} label={routeSlug} />
+          </div>
+        )}
       </div>
     );
   }
+  if (isLoading) return withStartupProgress();
   if (isError || !doc || !overviewDoc) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-2 bg-[var(--chrome)] p-6 text-center text-small text-[var(--link-out)]">
@@ -1261,7 +1273,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     : desktopPanelCrumbs(desktopViews, doc, repoLabel)[desktopViews.length - 1]?.label ?? "Map details";
   const mapCanvas = (
     <MapCanvas
-      key={mapKey ?? `${owner}/${repo}`}
+      key={canvasKey}
       doc={doc}
       pieces={pieces}
       impactFiles={!comparison.isFetching && !comparison.error ? comparison.data?.report.files.map(f => f.base_path ?? f.path) : undefined}
@@ -1292,6 +1304,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
         sel, selD, quality, structure?.key, activeDirectory, search.dir, search.lens, search.path, route, pathPick,
       ])}
       callbacks={{ ...rendererCallbacks, onSelectLensStop: pickLensStop }}
+      onFirstPaint={() => setPaintedMapKey(canvasKey)}
       handleRef={canvasRef}
     />
   );
@@ -1300,7 +1313,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     const mapLeft = landscape && sideOpen ? `${SIDE_SHEET_WIDTH_PX}px + env(safe-area-inset-left, 0px)` : "env(safe-area-inset-left, 0px)";
     // docs/UX.md §3: the map is full screen; everything else floats over it
     // or lives in the one sheet. No fullscreen mode on phones (§3).
-    return (
+    return withStartupProgress(
       <div className="relative h-full overflow-clip bg-[var(--canvas)]" data-phone-shell data-profile={profile} data-touch="" style={mapSafeAreaStyle}>
         <div ref={mapAreaRef} className="absolute inset-0">
           {mapCanvas}
@@ -1474,7 +1487,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   };
   const desktopNotesLeft = DESKTOP_PANEL_LEFT_PX + DESKTOP_PANEL_WIDTH_PX + DESKTOP_PANEL_SAFE_GAP_PX;
   const desktopNotesRight = DESKTOP_GUTTER_PX + desktopControlSize(profile) + DESKTOP_GAP_PX;
-  return (
+  return withStartupProgress(
     <div
       ref={mapAreaRef}
       data-map-area
