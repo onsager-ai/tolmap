@@ -21,9 +21,10 @@ import { SnapshotFreshnessNote } from "@/components/SnapshotFreshnessNote";
 import { DetailStatusNote } from "@/components/DetailStatusNote";
 import { useEarlyMapJob } from "@/api/useEarlyMapJob";
 import { DesktopChrome, DesktopPanel } from "@/components/DesktopChrome";
-import { buildPackageLayout } from "@/map/packageLayout";
+import { buildPackageLayout, buildPiecePackageLayout } from "@/map/packageLayout";
 import { nextThemeChoice, useEffectiveTheme, useThemeChoice } from "@/lib/theme";
 import type { MapSearch } from "@/routes/search";
+import type { DistrictSymbols } from "@/types";
 import { useLayoutProfile } from "@/hooks/useLayoutProfile";
 import { usePhoneMetrics } from "@/hooks/usePhoneMetrics";
 import { detentHeights, safeInsets, type Detent } from "@/map/phoneShell";
@@ -281,23 +282,20 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   function framePeekNow() {
     canvasRef.current?.setInsets(selectionInsets());
   }
-  // Issue #82 "chrome follows the theme": buildPackageLayout resolves every
-  // `--pN`/`--canvas` custom property it needs ONCE, into a plain colour
-  // array per depth (map/packageLayout.ts's own cssCache) -- correct for a
-  // page load, stale the moment a System/Light/Dark toggle changes those
-  // custom properties without a reload. Keying this memo on `effectiveTheme`
-  // too (lib/theme.ts already invalidates the underlying cache on every
-  // theme change) forces a fresh build, which is also what actually gets
-  // MapCanvas to repaint: its own effect already lists `packageGrouping` in
-  // its dependency array, so a new object reference here re-triggers
-  // renderer.render() for every layer, not just "p" -- geometry.ts's own
-  // districtColor/ramp caches are invalidated the same way, but nothing else
-  // in this component's props changes on a theme toggle to trigger a
-  // repaint for THEM without this.
   const effectiveTheme = useEffectiveTheme();
-  // effectiveTheme is a deliberate cache-busting key, not a value buildPackageLayout reads directly.
+  const districtPieces = pieces?.districts;
+  const districtGeometry = pieces?.base.districts;
+  const pieceLayout = useMemo(
+    () => districtPieces && districtGeometry && buildPiecePackageLayout(districtPieces, districtGeometry),
+    [districtPieces, districtGeometry],
+  );
+  // The directory and quality cards can open while the whole map is loading.
+  const layoutDocument = !pieces || search.dir || quality ? doc : undefined;
+  const layoutDistricts = layoutDocument ? pieces?.loaded : undefined;
+  // effectiveTheme invalidates the resolved package colours.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const packageLayout = useMemo(() => (doc ? buildPackageLayout(doc, pieces?.loaded) : null), [doc, pieces?.loaded, effectiveTheme]);
+  const wholeLayout = useMemo(() => layoutDocument ? buildPackageLayout(layoutDocument, layoutDistricts) : undefined, [layoutDocument, layoutDistricts, effectiveTheme]);
+  const packageLayout = wholeLayout ?? pieceLayout;
 
   // Fullscreen targets the whole desktop shell so its floating command bar,
   // actions, panel and controls stay present in both the API and CSS paths.
@@ -487,27 +485,23 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     });
   }
 
-  // Resolves a card tap's GLOBAL symbol index back to its file, across every
-  // district currently loaded -- the renderer only ever reports a symbol it
-  // just decoded and drew, so this always has an answer for it.
-  const globalSymbolFile = useMemo(() => {
-    const m = new Map<number, number>();
-    for (const raw of districtSymbolsMap.values()) {
-      raw.symbol_indices.forEach((g, idx) => m.set(g, raw.symbols[idx][0]));
-    }
-    return m;
-  }, [districtSymbolsMap]);
-
   function selectHierSymbol(global: number) {
     if (!doc) return;
-    const fileIdx = globalSymbolFile.get(global);
-    if (fileIdx == null) return;
+    // A tap reports a global ID from a loaded district. Search the existing
+    // index on demand, keeping symbol arrivals off this React hot path.
+    let match: DistrictSymbols["symbols"][number] | undefined;
+    for (const raw of districtSymbolsMap.values()) {
+      const local = raw.symbol_indices.indexOf(global);
+      if (local !== -1) {
+        match = raw.symbols[local];
+        break;
+      }
+    }
+    if (!match) return;
+    const fileIdx = match[0];
     if (!narrow) {
       const district = D_(doc, fileIdx);
-      const raw = districtSymbolsMap.get(district);
-      const local = raw?.symbol_indices.indexOf(global) ?? -1;
-      const label = raw && local >= 0 ? rowName(raw.symbols[local]) : "Symbol";
-      dispatchDesktopView({ type: "map-symbol", district, file: fileIdx, label, hierarchicalSymbol: global });
+      dispatchDesktopView({ type: "map-symbol", district, file: fileIdx, label: rowName(match), hierarchicalSymbol: global });
     }
     // Scope item 3: "setting all levels" -- file, symbol, and dropping
     // whatever else (a bare district, a directory highlight, the old `sym`)
@@ -1203,6 +1197,10 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       pendingText="Loading district detail…" failedText="Saved district detail unavailable."
       retry={() => void personal.retryDistrict(selD)} />
   ) : undefined;
+  const activeDesktopView = desktopViews.at(-1);
+  const panelTabLabel = narrow ? "" : activeDesktopView?.type === "overview"
+    ? `Districts ${Object.values(doc.districts).filter((district) => districtClass(district) === "mainland").length.toLocaleString("en-US")}`
+    : desktopPanelCrumbs(desktopViews, doc, repoLabel)[desktopViews.length - 1]?.label ?? "Map details";
   const mapCanvas = (
     <MapCanvas
       key={mapKey ?? `${owner}/${repo}`}
@@ -1228,6 +1226,12 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       districtSymbols={districtSymbolsMap}
       selHSym={renderHSym}
       insets={mapInsets}
+      chromeLayoutKey={JSON.stringify([
+        profile, isFullscreen, effectiveTheme, repoLabel, desktopPanelOpen, activeDesktopView?.type, panelTabLabel,
+        desktopSearchOpen, keyboardOpen, layer, packageDepth, indexTab, detent, sideOpen,
+        searchOpen, layersOpen, reposOpen, !!search.read, !!search.lens_compare,
+        sel, selD, quality, structure?.key, activeDirectory, search.dir, search.lens, search.path, route, pathPick,
+      ])}
       callbacks={{ ...rendererCallbacks, onSelectLensStop: pickLensStop }}
       handleRef={canvasRef}
     />
@@ -1408,10 +1412,6 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     onBreadcrumbRepo: clearAll,
     onBreadcrumbFile: (i: number) => updateSearch({ file: doc.F[i], sym: undefined, hsym: undefined, d: undefined, dir: undefined }),
   };
-  const activeDesktopView = desktopViews[desktopViews.length - 1];
-  const panelTabLabel = activeDesktopView?.type === "overview"
-    ? `Districts ${Object.values(doc.districts).filter((district) => districtClass(district) === "mainland").length.toLocaleString("en-US")}`
-    : desktopPanelCrumbs(desktopViews, doc, repoLabel)[desktopViews.length - 1]?.label ?? "Map details";
   const desktopNotesLeft = DESKTOP_PANEL_LEFT_PX + DESKTOP_PANEL_WIDTH_PX + DESKTOP_PANEL_SAFE_GAP_PX;
   const desktopNotesRight = DESKTOP_GUTTER_PX + desktopControlSize(profile) + DESKTOP_GAP_PX;
   return (

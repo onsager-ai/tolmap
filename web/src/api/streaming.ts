@@ -1,15 +1,6 @@
-// Streamed fetch + off-main-thread parse for the two big documents this
-// app loads whole: the map document and a district's symbols sibling
-// (docs/API.md). Before this, both were one `fetch().then(r => r.json())`
-// with no indicator -- fine for the small acceptance fixtures, not for
-// dify's 6.7 MB map. This reads the body via a stream (so a caller can show
-// bytes received, and the total when Content-Length is known) and parses
-// off the main thread in a Web Worker (so a large document doesn't freeze
-// panning/typing while it parses) -- see src/workers/jsonParse.worker.ts.
-//
-// TanStack Query caching semantics are unaffected: this is just what a
-// queryFn awaits before returning the parsed value; nothing here bypasses
-// or duplicates the query cache.
+// Read decoded bytes for the progress indicator and to keep small JSON
+// parses in the current isolate. Large maps and symbol payloads share a
+// worker for concurrent parses, then release its isolate when idle.
 import { clearLoadProgress, setLoadProgress } from "./loadProgress";
 
 export interface StreamProgress {
@@ -17,7 +8,7 @@ export interface StreamProgress {
   totalBytes: number | null;
 }
 
-async function readBodyText(response: Response, onProgress?: (progress: StreamProgress) => void): Promise<string> {
+async function readBodyText(response: Response, onProgress?: (progress: StreamProgress) => void): Promise<{ text: string; receivedBytes: number }> {
   const encoding = response.headers.get("content-encoding");
   const lengthHeader = response.headers.get("content-length");
   // A compressed body's Content-Length is the wire size, not the decoded
@@ -29,8 +20,9 @@ async function readBodyText(response: Response, onProgress?: (progress: StreamPr
     // thing at once, still reporting one progress frame so a caller's
     // indicator has something to show rather than nothing at all.
     const text = await response.text();
-    onProgress?.({ receivedBytes: text.length, totalBytes });
-    return text;
+    const receivedBytes = new TextEncoder().encode(text).byteLength;
+    onProgress?.({ receivedBytes, totalBytes });
+    return { text, receivedBytes };
   }
   const decoder = new TextDecoder();
   let received = 0;
@@ -43,17 +35,37 @@ async function readBodyText(response: Response, onProgress?: (progress: StreamPr
     onProgress?.({ receivedBytes: received, totalBytes });
   }
   text += decoder.decode();
-  return text;
+  return { text, receivedBytes: received };
 }
 
-// One persistent worker, multiplexed by request id -- not one worker per
-// parse call. District-symbol fetches happen several at a time
-// (useDistrictSymbolsMap fires one query per wanted district), so a naive
-// "attach a message listener, remove it on the first reply" pattern would
-// let one call's listener consume another call's response.
+const WORKER_MIN_BYTES = 512 * 1024;
+const WORKER_IDLE_MS = 250;
 let worker: Worker | undefined;
+let idleTimer: ReturnType<typeof setTimeout> | undefined;
+let releaseWhenIdle = false;
 let nextRequestId = 0;
-const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+const pending = new Map<number, {
+  resolve: (value: unknown) => void;
+  reject: (error: unknown) => void;
+  cleanup: () => void;
+}>();
+
+/** Release the idle isolate immediately. In-flight parses may belong to
+ * another query, so let them finish or be cancelled by their own signal. */
+export function terminateJsonWorker(): void {
+  if (idleTimer !== undefined) clearTimeout(idleTimer);
+  idleTimer = undefined;
+  releaseWhenIdle = pending.size > 0;
+  if (releaseWhenIdle) return;
+  worker?.terminate();
+  worker = undefined;
+}
+
+function releaseAfterParse(): void {
+  if (pending.size || !worker) return;
+  if (releaseWhenIdle) terminateJsonWorker();
+  else idleTimer = setTimeout(terminateJsonWorker, WORKER_IDLE_MS);
+}
 
 interface ParseSuccess {
   id: number;
@@ -68,28 +80,59 @@ interface ParseFailure {
 
 function getWorker(): Worker {
   if (worker) return worker;
-  worker = new Worker(new URL("../workers/jsonParse.worker.ts", import.meta.url), { type: "module" });
-  worker.addEventListener("message", (event: MessageEvent<ParseSuccess | ParseFailure>) => {
+  const parser = new Worker(new URL("../workers/jsonParse.worker.ts", import.meta.url), { type: "module" });
+  worker = parser;
+  parser.addEventListener("message", (event: MessageEvent<ParseSuccess | ParseFailure>) => {
     const entry = pending.get(event.data.id);
     if (!entry) return;
-    pending.delete(event.data.id);
+    entry.cleanup();
     if (event.data.ok) entry.resolve(event.data.data);
     else entry.reject(new Error(event.data.error));
+    releaseAfterParse();
   });
-  return worker;
+  const fail = () => {
+    if (worker !== parser) return;
+    for (const entry of pending.values()) {
+      entry.cleanup();
+      entry.reject(new Error("JSON worker failed"));
+    }
+    terminateJsonWorker();
+  };
+  parser.addEventListener("error", fail);
+  parser.addEventListener("messageerror", fail);
+  return parser;
 }
 
-function parseJsonInWorker<T>(text: string): Promise<T> {
+function parseJsonInWorker<T>(text: string, signal?: AbortSignal): Promise<T> {
   const id = nextRequestId++;
+  const parser = getWorker();
+  if (idleTimer !== undefined) clearTimeout(idleTimer);
+  idleTimer = undefined;
+  releaseWhenIdle = false;
   return new Promise<T>((resolve, reject) => {
-    pending.set(id, { resolve: resolve as (value: unknown) => void, reject });
-    getWorker().postMessage({ id, text });
+    const cleanup = () => {
+      pending.delete(id);
+      signal?.removeEventListener("abort", abort);
+    };
+    const abort = () => {
+      cleanup();
+      reject(signal?.reason);
+      releaseAfterParse();
+    };
+    pending.set(id, { resolve: resolve as (value: unknown) => void, reject, cleanup });
+    signal?.addEventListener("abort", abort, { once: true });
+    try {
+      parser.postMessage({ id, text });
+    } catch (error) {
+      cleanup();
+      reject(error);
+      releaseAfterParse();
+    }
   });
 }
 
 /** Fetches `url`, reporting download (and then parse) progress under
- * `progressKey` (src/api/loadProgress.ts), and parses the body in the
- * worker above. `onResponse` is called once headers arrive, before the
+ * `progressKey` (src/api/loadProgress.ts). `onResponse` is called once headers arrive, before the
  * body is read -- callers that need to turn a non-2xx response into their
  * own error type (ApiRequestError, in src/api/client.ts) do that there
  * rather than this module needing to know about that shape. */
@@ -103,12 +146,14 @@ export async function fetchJsonTracked<T>(
     const response = await fetch(url, { signal });
     if (onResponse) await onResponse(response);
     setLoadProgress(progressKey, { phase: "downloading", receivedBytes: 0, totalBytes: null });
-    const text = await readBodyText(response, (progress) =>
+    const { text, receivedBytes } = await readBodyText(response, (progress) =>
       setLoadProgress(progressKey, { phase: "downloading", ...progress }),
     );
-    setLoadProgress(progressKey, { phase: "parsing", receivedBytes: text.length, totalBytes: text.length });
-    const data = await parseJsonInWorker<T>(text);
-    return data;
+    setLoadProgress(progressKey, { phase: "parsing", receivedBytes, totalBytes: receivedBytes });
+    signal?.throwIfAborted();
+    return receivedBytes < WORKER_MIN_BYTES
+      ? JSON.parse(text) as T
+      : await parseJsonInWorker<T>(text, signal);
   } finally {
     clearLoadProgress(progressKey);
   }
