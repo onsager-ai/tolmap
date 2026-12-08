@@ -149,7 +149,7 @@ async fn snapshot_symbols_support_file_scoped_cards_and_immutable_cache() {
                 [4, "Child", 1, 2, 3, 10, 1, false],
                 [7, "Other", 1, 1, 2, -1, 1, false]
             ],
-            "edges": [[10, 11, 2, 1], [11, 11, 2, 1]],
+            "edges": [[10, 11, 2, 1], [11, 12, 2, 1]],
             "kinds": ["function"],
             "module_code_lines": {"4": 2, "7": 3},
             "coverage": {"calls_total": 0, "calls_resolved": 0, "unresolved": {}},
@@ -208,7 +208,7 @@ async fn snapshot_symbols_support_file_scoped_cards_and_immutable_cache() {
             {
                 "district": 0,
                 "files": [4],
-                "symbol_indices": [10],
+                "symbol_indices": [10, 11],
                 "symbols": [[4, "x", 0, 0, 1, -1, 1, false]],
                 "edges": [],
                 "kinds": [],

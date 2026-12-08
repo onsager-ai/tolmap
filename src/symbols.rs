@@ -89,7 +89,7 @@ impl DistrictSymbols {
                 rings
                     .iter()
                     .filter(|(file, _)| requested_files.contains(file))
-                    .map(|(&file, rings)| (file, rings.clone()))
+                    .map(|(&sym_idx, rings)| (sym_idx, rings.clone()))
                     .collect()
             }),
             header_rings: self.header_rings.as_ref().map(|rings| {
@@ -2578,6 +2578,18 @@ mod tests {
         assert!(filtered.module_code_lines.is_empty());
         assert!(filtered.module_rings.unwrap().is_empty());
         assert!(filtered.header_rings.unwrap().is_empty());
+    }
+
+    #[test]
+    fn file_filter_rejects_mismatched_symbol_arrays() {
+        let requested = BTreeSet::new();
+        let mut symbols = filter_fixture();
+        symbols.symbol_indices.pop();
+        assert!(symbols.filter_files(&requested, false).is_none());
+
+        let mut symbols = filter_fixture();
+        symbols.symbol_rings.as_mut().unwrap().pop();
+        assert!(symbols.filter_files(&requested, false).is_none());
     }
 
     // CI-only fixture exporter: reuse the pinned acceptance map verbatim and
