@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { hashKey, useQueries, useQuery, useQueryClient, type QueryKey } from "@tanstack/react-query";
 import type { CatalogueEntry, DistrictSymbols, MapDocument } from "@/types";
 import {
+  ApiRequestError,
   getServiceCatalogue,
   getServiceDistrictSymbols,
   getServiceMapSnapshot,
@@ -10,6 +11,8 @@ import {
 } from "@/api/client";
 import { fetchJsonTracked } from "@/api/streaming";
 import { hostProfile, personalWeb } from "@/host";
+import { scheduleSymbolCards, type SymbolCardDemand } from "./symbolCardRequests";
+import { receiveDistrictSymbols, type DistrictSymbolData } from "./symbolCardsMerge";
 
 // The catalogue index is small (one row per repo) -- no streaming/worker
 // parse needed. The map document and district symbols below are the two
@@ -209,21 +212,6 @@ export function useMapDocument(owner: string, repo: string, pin: MapDocumentPin 
   };
 }
 
-/** Issue #82 C2 scope item 1: "Fetch a district only when one of its files
- * crosses the symbol gate, or when a file in it is selected." `districts` is
- * the caller's (MapView's) `wantedDistricts` set -- MapRenderer decides WHEN
- * a district becomes wanted (it alone knows the current zoom/viewport) and
- * reports it up through `onNeedSymbols`; this hook only fetches and caches
- * whatever it's told. `useQueries` (a dynamic-length array, unlike
- * `useQuery`) is the one hook in this file that can do that without calling
- * a hook conditionally.
- *
- * `staleTime: Infinity` + `retry: false`: a district's symbols never change
- * within one loaded map (same doc, same commit), and a map with NO symbols
- * sibling at all (any repo built before #85, or one still without the
- * static `.symbols/` collection) 404s once per requested district and
- * degrades silently rather than retrying a request that will 404 the same
- * way three more times (same reasoning as useMapDocument's own retry:false). */
 export interface DistrictSymbolsMap {
   map: Map<number, DistrictSymbols>;
   /** Districts whose symbols fetch is currently in flight (query enabled,
@@ -256,35 +244,113 @@ export function useEvictUnobservedMapQueries(keys: readonly QueryKey[]) {
   });
 }
 
+const EMPTY_SYMBOL_STATE = {
+  scope: "",
+  entries: new Map<number, DistrictSymbolData>(),
+  active: new Map<number, readonly number[]>(),
+  failed: new Map<number, ReadonlySet<number>>(),
+};
+
 export function useDistrictSymbolsMap(
   owner: string,
   repo: string,
   source: "static" | "service" | undefined,
   districts: readonly number[],
-  pin: SymbolsPin = {},
+  pin: SymbolsPin,
+  cards: SymbolCardDemand,
+  embedded: ReadonlyMap<number, DistrictSymbols> | undefined,
 ): DistrictSymbolsMap {
-  const ready = pin.ready ?? true;
-  const keys = districts.map(d => pin.commit ? ["symbols", source, owner, repo, d, pin.commit] : ["symbols", source, owner, repo, d]);
-  const queries = useQueries({
-    queries: districts.map((d, i) => ({
-      queryKey: keys[i],
+  const ready = !!source && !!owner && !!repo && (pin.ready ?? true);
+  const scope = hashKey([source, owner, repo, pin.commit]);
+  const [saved, setSaved] = useState(EMPTY_SYMBOL_STATE);
+  const state = saved.scope === scope ? saved : EMPTY_SYMBOL_STATE;
+  const retained = new Set([...districts, ...cards.districts.keys()]);
+  const full = districts.filter(d => !embedded?.has(d) && !state.entries.get(d)?.hasFull);
+  const batches = [...state.active].filter(([d, files]) =>
+    source === "service" && ready && !embedded?.has(d) && !state.entries.get(d)?.hasFull &&
+    (!cards.centerLoading || d === cards.centerDistrict) &&
+    cards.districts.get(d)?.some(file => files.includes(file)))
+    .sort(([a], [b]) => Number(b === cards.centerDistrict) - Number(a === cards.centerDistrict))
+    .slice(0, cards.compact ? 1 : 2);
+
+  const fullKeys = full.map(d => ["symbols", source, owner, repo, d, pin.commit]);
+  const cardKeys = batches.map(([d, files]) => ["symbol-cards", source, owner, repo, d, pin.commit, files]);
+  const fullQueries = useQueries({
+    queries: full.map((d, i) => ({
+      queryKey: fullKeys[i],
       queryFn: ({ signal }: { signal: AbortSignal }) =>
         source === "service"
           ? getServiceDistrictSymbols(owner, repo, d, pin.commit, signal)
           : fetchStaticDistrictSymbols(owner, repo, d, signal),
-      enabled: !!source && !!owner && !!repo && ready,
+      enabled: ready,
       staleTime: Infinity,
       gcTime: 0,
       retry: false,
     })),
   });
-  useEvictUnobservedMapQueries(keys);
-  // Start/settle of a fetch only affects the card's loading indicator.
-  // Keep the renderer's map identity until there is symbol data to change.
-  const loaded = queries.flatMap((query, i) => query.data ? [[districts[i], query.data] as const] : []);
-  const signature = hashKey([source, owner, repo, pin.commit,
-    ...queries.flatMap((query, i) => query.data ? [[districts[i], query.dataUpdatedAt]] : []).sort((a, b) => a[0] - b[0])]);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const map = useMemo(() => new Map<number, DistrictSymbols>(loaded), [signature]);
-  return { map, loading: new Set(districts.filter((_, i) => queries[i].isLoading)) };
+  const cardQueries = useQueries({
+    queries: batches.map(([d, files], i) => ({
+      queryKey: cardKeys[i],
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        getServiceDistrictSymbols(owner, repo, d, pin.commit, signal, { files, view: "cards" }),
+      staleTime: Infinity,
+      gcTime: 0,
+      retry: (count: number, error: Error) =>
+        count < 1 && (!(error instanceof ApiRequestError) || error.status >= 500),
+    })),
+  });
+  useEvictUnobservedMapQueries([...fullKeys, ...cardKeys]);
+
+  useEffect(() => {
+    const entries = new Map(state.entries);
+    const failed = new Map(state.failed);
+    for (const d of entries.keys()) if (!retained.has(d) || embedded?.has(d)) entries.delete(d);
+    // Failed or omitted files can be retried when they leave and re-enter view.
+    for (const [d, files] of failed) {
+      const visible = cards.districts.get(d);
+      if (!visible?.length || embedded?.has(d) || entries.get(d)?.hasFull) {
+        failed.delete(d);
+      } else {
+        const remaining = new Set(visible.filter(file => files.has(file)));
+        if (!remaining.size) failed.delete(d);
+        else if (remaining.size !== files.size) failed.set(d, remaining);
+      }
+    }
+
+    fullQueries.forEach(({ data }, i) => {
+      if (data) entries.set(full[i], receiveDistrictSymbols(entries.get(full[i]), data));
+    });
+    const active = new Map<number, readonly number[]>();
+    cardQueries.forEach(({ data, isError }, i) => {
+      const [d, files] = batches[i];
+      if (entries.get(d)?.hasFull) return;
+      if (!data && !isError) {
+        active.set(d, files);
+        return;
+      }
+      if (data) entries.set(d, receiveDistrictSymbols(entries.get(d), data, files));
+      const entry = entries.get(d);
+      if (entry?.hasFull) return;
+      const missing = files.filter(file => !entry?.loadedFiles.has(file));
+      if (missing.length) failed.set(d, new Set([...(failed.get(d) ?? []), ...missing]));
+    });
+
+    const next = ready && source === "service"
+      ? scheduleSymbolCards(cards, active, entries, failed, embedded) : active;
+    const same = <T,>(a: ReadonlyMap<number, T>, b: ReadonlyMap<number, T>) =>
+      a.size === b.size && [...a].every(([d, value]) => b.get(d) === value);
+    const nextEntries = same(entries, state.entries) ? state.entries : entries;
+    if (nextEntries !== state.entries || !same(next, state.active) || !same(failed, state.failed) || saved.scope !== scope) {
+      setSaved({ scope, entries: nextEntries, active: next, failed });
+    }
+  });
+
+  // Query status changes do not invalidate decoded symbols in the renderer.
+  const map = useMemo(() => {
+    const docs = new Map(embedded);
+    for (const [d, entry] of state.entries) docs.set(d, entry.doc);
+    return docs;
+  }, [embedded, state.entries]);
+
+  return { map, loading: new Set(full.filter((_, i) => fullQueries[i].isLoading)) };
 }

@@ -9,6 +9,9 @@ import { buildAdj } from "../src/map/graph";
 import { MapRenderer, type MapRenderState } from "../src/map/MapRenderer";
 import type { RenderGate } from "../src/map/renderGate";
 import { decodeDistrictSymbols, externalReferences, type DecodedDistrictSymbols } from "../src/map/symbolCards";
+import { getServiceDistrictSymbols } from "../src/api/client";
+import { mergeDistrictSymbols, receiveDistrictSymbols } from "../src/data/symbolCardsMerge";
+import { scheduleSymbolCards } from "../src/data/symbolCardRequests";
 
 function rectangle([left, top, right, bottom]: Bounds): Array<[number, number]> {
   return [[left, top], [right, top], [right, bottom], [left, bottom]];
@@ -54,7 +57,7 @@ const candidates = [
 const ordered = rankViewportDistricts(candidates, [0, 0, 10, 10], (id) => id === 3);
 assert.deepEqual(ordered, [3, 2, 4, 5, 8], "centre, then actual clipped area, then numeric district ID");
 const view: DistrictViewport = {
-  visible: new Set([3, 2, 4, 5, 8]), protected: new Set([1]), candidates: ordered, overview: false, limit: 2,
+  visible: new Set([3, 2, 4, 5, 8]), protected: new Set([1]), candidates: ordered, centerDistrict: 3, overview: false, limit: 2,
 };
 assert.deepEqual([...viewportRequests(view, new Set(), new Set())], [3, 2]);
 assert.deepEqual([...viewportRequests({ ...view, protected: new Set([3]) }, new Set(), new Set())], [3, 2],
@@ -121,6 +124,80 @@ const reloadedContours = decoded.cardContours(2);
 assert.notEqual(reloadedContours, remoteContours, "leaving the viewport drops decoded contours for that file");
 assert.deepEqual(reloadedContours, remoteContours);
 
+const firstCard: DistrictSymbols = {
+  ...raw, files: [0], symbols: raw.symbols.slice(0, 2), symbol_indices: [10, 11], edges: [],
+  symbol_rings: [rootRings, null], module_code_lines: { 0: 12 },
+};
+const nextCard: DistrictSymbols = {
+  ...firstCard, files: [1, 0], symbols: [raw.symbols[0], raw.symbols[2]], symbol_indices: [10, 20],
+  symbol_rings: [rootRings, remoteRings], header_rings: { 20: remoteRings },
+  module_rings: { 1: remoteRings }, module_code_lines: { 1: 5 },
+};
+const merged = mergeDistrictSymbols(firstCard, nextCard, false);
+assert.deepEqual(merged.files, [0, 1]);
+assert.deepEqual(merged.symbol_indices, [10, 11, 20]);
+assert.deepEqual(merged.symbols, raw.symbols.slice(0, 3));
+assert.deepEqual(merged.symbol_rings, [rootRings, null, remoteRings]);
+assert.deepEqual(merged.module_code_lines, { 0: 12, 1: 5 });
+assert.deepEqual(merged.module_rings, { ...moduleRings, 1: remoteRings });
+assert.deepEqual(merged.header_rings, { ...headerRings, 20: remoteRings });
+assert.equal(merged.kinds, firstCard.kinds);
+assert.equal(mergeDistrictSymbols(raw, nextCard, false).edges, raw.edges);
+assert.equal(mergeDistrictSymbols(firstCard, raw, true), raw);
+
+const partial = receiveDistrictSymbols(undefined, firstCard, [0]);
+const full = receiveDistrictSymbols(partial, raw, [0]);
+assert.equal(full.hasFull, true, "edges identify a legacy full response");
+assert.equal(full.doc, raw);
+assert.equal(receiveDistrictSymbols(full, nextCard, [0, 1]), full, "late cards preserve the full district");
+const outsideRequest = receiveDistrictSymbols(partial, nextCard, [1]);
+assert.equal(outsideRequest.hasFull, true, "extra files identify a legacy full response");
+assert.deepEqual(outsideRequest.loadedFiles, new Set([0, 1]));
+assert.equal(receiveDistrictSymbols(partial, firstCard).hasFull, true, "unfiltered requests load the full district");
+
+const cardDemand = {
+  districts: new Map([[1, [7]], [0, [0, 2, 3]], [2, [9]]]),
+  centerDistrict: 0, centerLoading: true, compact: false,
+};
+const entries = new Map([[0, partial]]);
+const failures = new Map([[0, new Set([2])]]);
+const centerBatch = scheduleSymbolCards(cardDemand, new Map(), entries, failures);
+assert.deepEqual([...centerBatch], [[0, [3]]], "off-center requests wait for the center piece");
+assert.deepEqual([...scheduleSymbolCards({
+  ...cardDemand, centerLoading: true, districts: new Map([[1, [7]]]),
+}, new Map(), entries, failures)], [], "a missing center batch still holds its neighbors");
+const readyDemand = { ...cardDemand, centerLoading: false };
+assert.deepEqual([...scheduleSymbolCards({ ...readyDemand, compact: true }, centerBatch, entries, failures)],
+  [[0, [3]]], "compact waits for its one active batch");
+assert.deepEqual([...scheduleSymbolCards(readyDemand, new Map(), entries, failures)],
+  [[0, [3]], [1, [7]]], "desktop starts two batches in center-first order");
+const arrived = receiveDistrictSymbols(partial, { ...firstCard, files: [3] }, [3]);
+assert.deepEqual([...scheduleSymbolCards({
+  ...readyDemand, compact: true, districts: new Map([[0, [0, 2, 3, 4]], [1, [7]]]),
+}, new Map(), new Map([[0, arrived]]), failures)], [[0, [4]]], "new files follow a settled batch");
+
+const nativeFetch = globalThis.fetch;
+const urls: URL[] = [];
+try {
+  globalThis.fetch = async input => {
+    urls.push(new URL(String(input), "https://fixture.invalid"));
+    return Response.json(firstCard);
+  };
+  await getServiceDistrictSymbols("test", "pieces", 0, "pinned", undefined, { files: [7, 1, 3, 7], view: "cards" });
+  await getServiceDistrictSymbols("test", "pieces", 0, undefined, undefined, {
+    files: Array.from({ length: 260 }, (_, i) => 259 - i), view: "cards",
+  });
+  await getServiceDistrictSymbols("test", "pieces", 0, undefined, undefined, { files: [] });
+  assert.equal(urls[0].searchParams.get("district"), "0");
+  assert.equal(urls[0].searchParams.get("commit"), "pinned");
+  assert.equal(urls[0].searchParams.get("files"), "1,3,7");
+  assert.equal(urls[0].searchParams.get("view"), "cards");
+  assert.equal(urls[1].searchParams.get("files"), Array.from({ length: 256 }, (_, i) => i).join(","));
+  assert.deepEqual([...urls[2].searchParams], [["district", "0"]]);
+} finally {
+  globalThis.fetch = nativeFetch;
+}
+
 function file(district: number, x: number, path: string): MapFileDetail {
   const node: NodeRow = [district, x, 2, 12, 1, 1, 0, x, 0, 1, 1];
   return { node, path, code_lines: 12, is_test: false, parcel: rectangle([x, 1, x + 1, 3]), centroid: [x + 0.5, 2], neighbourhood: null, symbols: [] };
@@ -184,6 +261,7 @@ const caches = renderer as unknown as {
   state: MapRenderState;
   draw(): void;
   refreshDecodedSymbols(symbols: ReadonlyMap<number, DistrictSymbols>, filesNeedingCards: readonly number[]): void;
+  reportDistrictViewport(view: Bounds, visible: ReadonlySet<number>, pinned: ReadonlySet<number>, zoom: number, noSelection: boolean, hasCards: boolean): void;
   wheel(event: WheelEvent): void;
   glide(k: number, tx: number, ty: number): void;
   wheelActive: boolean;
@@ -192,7 +270,10 @@ const caches = renderer as unknown as {
   districtFiles: Map<number, number[]>;
   footprintIndexes: Map<number, FootprintIndex>;
   symDecodedByDistrict: Map<number, DecodedDistrictSymbols>;
-  symAsked: Set<number>;
+  symLocalByGlobal: Map<number, { decoded: DecodedDistrictSymbols }>;
+  symFullAsked: Set<number>;
+  symFilesAsked: Set<number>;
+  loadedFilesByDistrict: Map<number, Set<number>>;
   outAdj: Map<number, number[]>;
 };
 // Run render and cache synchronization without the SVG paint.
@@ -203,6 +284,10 @@ caches.draw = () => {
 };
 const withA = state([pieceA]);
 renderer.render(withA);
+caches.reportDistrictViewport([0, 0, 8, 8], new Set([0]), new Set(), 2, true, true);
+assert.equal(reportedViewports.at(-1)?.centerDistrict, 0);
+caches.reportDistrictViewport([6, 6, 24, 24], new Set([0, 1]), new Set(), 2, true, true);
+assert.equal(reportedViewports.at(-1)?.centerDistrict, null, "bounds overlap alone cannot choose a center district");
 const fullLoad = renderer.loadDocument.bind(renderer);
 let loads = 0;
 renderer.loadDocument = (...args) => { loads++; fullLoad(...args); };
@@ -210,7 +295,9 @@ const bounds = caches.districtWorldBounds.get(0);
 const files = caches.districtFiles.get(0);
 const oldIndex = buildFootprintIndex(withA.doc, files);
 caches.footprintIndexes.set(0, oldIndex);
-caches.symAsked.add(2);
+caches.symFullAsked.add(2);
+caches.symFullAsked.add(0);
+caches.symFilesAsked.add(0);
 
 renderer.render(state([pieceA, pieceB]));
 assert.equal(loads, 0, "district arrivals do not reload the snapshot");
@@ -218,20 +305,32 @@ assert.equal(caches.districtWorldBounds.get(0), bounds);
 assert.equal(caches.districtFiles.get(0), files);
 assert.equal(caches.footprintIndexes.get(0), oldIndex);
 assert.equal(caches.symDecodedByDistrict.get(0), decoded);
-assert.equal(caches.symAsked.has(2), true);
+assert.equal(caches.symFullAsked.has(2), true);
 assert.deepEqual(caches.outAdj.get(1), [0]);
+
+const both = caches.state;
+const neighborCard: DistrictSymbols = { ...nextCard, district: 1, files: [1], symbols: [raw.symbols[2]], symbol_indices: [20] };
+renderer.render({ ...both, districtSymbols: new Map([[0, firstCard], [1, neighborCard]]) });
+assert.equal(caches.symDecodedByDistrict.get(0)?.raw, firstCard);
+renderer.render({ ...both, districtSymbols: new Map([[0, raw], [1, neighborCard]]) });
+assert.equal(caches.symLocalByGlobal.get(20)?.decoded.raw, neighborCard, "a full upgrade keeps the neighboring symbol's owner");
+renderer.render(both);
+assert.equal(caches.symDecodedByDistrict.get(0), decoded, "full upgrades refresh the renderer's decoded reference edges");
 
 renderer.render(state([pieceB]));
 assert.equal(loads, 0, "district eviction does not reload the snapshot");
 assert.equal(caches.footprintIndexes.has(0), false);
 assert.equal(caches.symDecodedByDistrict.has(0), false);
+assert.equal(caches.loadedFilesByDistrict.has(0), false);
+assert.equal(caches.symFullAsked.has(0), false);
+assert.equal(caches.symFilesAsked.has(0), false);
 assert.equal(caches.districtFiles.has(0), false);
 
 const nextSnapshot = state([pieceB]);
 nextSnapshot.pieces = { ...nextSnapshot.pieces!, base: { ...base } };
 renderer.render(nextSnapshot);
 assert.equal(loads, 1, "a different overview reloads snapshot caches");
-assert.equal(caches.symAsked.has(2), false);
+assert.equal(caches.symFullAsked.has(2), false);
 
 const wheelEvent = { preventDefault: noop, clientX: 150, clientY: 120, deltaY: -100 } as WheelEvent;
 function queueRenderAfterWheel() {
@@ -281,12 +380,14 @@ renderer.fit(false, replacement);
 assertResumed(replacement);
 
 reportedViewports.length = 0;
-caches.symAsked.add(0);
+caches.symFullAsked.add(0);
+caches.symFilesAsked.add(0);
 renderer.fit(true, { ...caches.state, selD: null });
 assert.equal(frames.size, 1, "overview fit still schedules the glide");
 assert.equal(reportedViewports[0]?.overview, true, "overview fit releases district demand before the first glide frame");
-assert.equal(caches.symAsked.size, 0, "interrupting an overview fit can request evicted symbols again");
+assert.equal(caches.symFullAsked.size, 0, "interrupting an overview fit can request evicted districts again");
+assert.equal(caches.symFilesAsked.size, 0, "interrupting an overview fit can request evicted file cards again");
 
 renderer.destroy();
 
-console.log("viewer piece caches, bounded footprint hits, viewport requests, eviction, external references and wheel interruptions passed");
+console.log("viewer piece caches, viewport requests, symbol card batches, eviction, references and wheel interruptions passed");

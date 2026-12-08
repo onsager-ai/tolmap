@@ -126,6 +126,9 @@ export function MapCanvas({
       onPreviewDirectory: (path) => callbacksRef.current.onPreviewDirectory(path),
       onDistrictViewport: (view) => callbacksRef.current.onDistrictViewport?.(view),
       onNeedSymbols: (d) => callbacksRef.current.onNeedSymbols(d),
+      onNeedSymbolCards: callbacksRef.current.onNeedSymbolCards
+        ? (requests) => callbacksRef.current.onNeedSymbolCards?.(requests)
+        : undefined,
       onDragStart: () => callbacksRef.current.onDragStart?.(),
       onPanDismiss: () => callbacksRef.current.onPanDismiss?.(),
       onTapStructure: (key, lines) => callbacksRef.current.onTapStructure?.(key, lines) ?? false,
