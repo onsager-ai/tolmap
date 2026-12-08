@@ -423,7 +423,7 @@ export function DistrictSheetCard({
           d={d}
           paths={paths}
           detailStatus={detailStatus}
-          folderCount={summary && "folder_count" in summary && typeof summary.folder_count === "number" ? summary.folder_count : undefined}
+          folderCount={summary?.folder_count ?? undefined}
           onSelectFile={onSelectFile}
           onSelectDistrict={onSelectDistrict}
           onSelectDirectory={onSelectDirectory}
@@ -914,7 +914,7 @@ export function StructureSheetCard({
       ) : (
         <>
           <Section title={`${detail.pairTotal} import${detail.pairTotal === 1 ? "" : "s"} behind it`} />
-          {card.status && <p role="status" className="py-2 text-meta">{card.status}</p>}
+          {card.status && <p role="status" className="sr-only">{card.status}</p>}
           <div className="-mx-5 border-t border-[var(--rule)]">
             {detail.pairs.map(([a, b], n) => (
               <div key={n} className="flex min-h-[44px] items-center gap-1.5 border-b border-[var(--rule)] px-5 font-mono text-meta">
@@ -1008,7 +1008,7 @@ export function SelectionCard(p: SelectionCardProps) {
   if (p.quality) {
     return <QualityCard doc={p.doc} packageLayout={p.packageLayout} onClose={p.onCloseQuality} onSelectFile={p.onSelectFile} desktopPanel={p.desktopPanel} compactRows={p.compactRows} touchTargets={p.touchTargets} />;
   }
-  if (p.detailStatus) return <p role="status" className="p-4 text-small">{p.detailStatus}</p>;
+  if (p.detailStatus) return <p role="status" className="sr-only">{p.detailStatus}</p>;
   if (p.sel != null) {
     return (
       <FileSheetCard

@@ -1153,13 +1153,11 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     const status = ready ? undefined : personal.unavailable.has(road.a) ? "Saved imports unavailable." : "Loading imports…";
     visibleStructure = { ...structure, detail: { ...detail, pairTotal: road.total }, status };
   }
-  const wholeNote = personal.wholePending || personal.wholeError ? (
+  const wholeNote = personal.wholeError ? (
     <div className="pointer-events-auto rounded-md bg-[var(--chrome)] p-2 text-small" role="status">
-      {personal.wholePending ? "Loading map data…" : (
-        <button type="button" onClick={() => void personal.retryWhole()}>Map data unavailable. Retry</button>
-      )}
+      <button type="button" onClick={() => void personal.retryWhole()}>Map data unavailable. Retry</button>
     </div>
-  ) : null;
+  ) : personal.wholePending ? <p role="status" className="sr-only">Loading map data…</p> : null;
   const detailStatus = personal.selectionError ? "Saved detail could not be loaded." : personal.selectionPending ? "Loading detail…" : undefined;
   const districtDetailStatus = summaries && selD != null && !personal.loaded?.has(selD)
     ? personal.unavailable.has(selD) ? "Saved district detail could not be loaded." : "Loading district detail…"

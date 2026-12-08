@@ -371,7 +371,7 @@ export function DistrictBody({
           </ul>
         </div>
       )}
-      {detailStatus && (foldersExpanded || filesExpanded) && <p role="status">{detailStatus}</p>}
+      {detailStatus && (foldersExpanded || filesExpanded) && <p role="status" className="sr-only">{detailStatus}</p>}
     </div>
   );
 }

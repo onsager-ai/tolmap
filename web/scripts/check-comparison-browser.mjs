@@ -151,7 +151,7 @@ async function checkDelayedDesktopState(page, slug, delayed, rebuiltDistrict) {
     await folders.click();
     await files.click();
     await requesting;
-    await panel.getByText('Loading district detail…', { exact: true }).waitFor();
+    await panel.getByText('Loading district detail…', { exact: true }).waitFor({ state: 'attached' });
     await assertDisclosures(true);
   } finally {
     delayed.district.resolve();
