@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import type { MapDocument, SymbolRow } from "@/types";
 import { D_, FI, LOC, districtColor } from "@/map/geometry";
 import { KCOL } from "@/map/constants";
@@ -243,7 +243,7 @@ export function DistrictBody({
   doc: MapDocument;
   d: number;
   paths: readonly DistrictPathRow[];
-  detailStatus?: string;
+  detailStatus?: ReactNode;
   folderCount?: number;
   onSelectFile: Props["onSelectFile"];
   onSelectDistrict: Props["onSelectDistrict"];
@@ -302,6 +302,7 @@ export function DistrictBody({
             <ChevronIcon className={`shrink-0 text-[var(--dim)] transition-transform ${foldersExpanded ? "rotate-90" : ""}`} />
             folders{folders != null && ` (${folders})`}
           </button>
+          {foldersExpanded && detailStatus}
           {foldersExpanded && !detailStatus && paths.map((path, index) =>
             path.other ? (
               <div
@@ -340,6 +341,7 @@ export function DistrictBody({
           <ChevronIcon className={`shrink-0 text-[var(--dim)] transition-transform ${filesExpanded ? "rotate-90" : ""}`} />
           key files ({detailStatus ? Math.min(6, doc.districts[String(d)]?.size ?? 0) : top.length})
         </button>
+        {filesExpanded && !foldersExpanded && detailStatus}
         {filesExpanded && top.map((i) => (
           <button
             key={i}
@@ -371,7 +373,6 @@ export function DistrictBody({
           </ul>
         </div>
       )}
-      {detailStatus && (foldersExpanded || filesExpanded) && <p role="status" className="sr-only">{detailStatus}</p>}
     </div>
   );
 }

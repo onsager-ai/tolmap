@@ -28,8 +28,9 @@ export interface PhoneChromeProps {
   comparison?: ReactNode;
   doc: MapDocument;
   mapPath?: string;
-  detailStatus?: string;
-  districtDetailStatus?: string;
+  detailStatus?: ReactNode;
+  pendingFile?: string;
+  districtDetailStatus?: ReactNode;
   onRequestDistrictDetail?(district: number): void;
   summaries?: Record<number, DistrictSummary>;
   packageLayout: PackageLayout;
@@ -147,6 +148,7 @@ export function PhoneChrome(p: PhoneChromeProps) {
     <SelectionCard
       doc={p.doc}
       detailStatus={p.detailStatus}
+      pendingFile={p.pendingFile}
       districtDetailStatus={p.districtDetailStatus}
       districtSummary={p.selD == null ? undefined : p.summaries?.[p.selD]}
       onRequestDistrictDetail={p.onRequestDistrictDetail}

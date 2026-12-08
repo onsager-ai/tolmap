@@ -107,7 +107,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     ...search,
     compare: search.compare && !search.lens_compare && (!personalWeb || !!snapshot),
   });
-  const flows = personal.overview?.flows;
+  const flows = personal.whole ? undefined : personal.overview?.flows;
   const summaries = !personal.whole ? personal.overview?.summaries : undefined;
   const pieces = useMemo(() => flows ? {
     flows, requested: wantedDistricts, loaded: personal.whole ? undefined : personal.loaded, summaries,
@@ -750,7 +750,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       clearPath();
     }
   };
-  const phoneHasSelection = sel != null || selD != null || (!!search.file && personal.selectionPending) || !!search.dir || !!structure || !!pathPick;
+  const phoneHasSelection = sel != null || selD != null || (!!search.file && (personal.selectionPending || !!personal.selectionError)) || !!search.dir || !!structure || !!pathPick;
   // Source can finish loading before the map. Establish deep-link history
   // from its URL immediately, including files absent from the map document.
   const phoneHistorySelection = phoneHasSelection || (!!search.file && (!doc || !!search.read));
@@ -1150,18 +1150,28 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   if (structure && road && !personal.whole) {
     const detail = structureDetail(doc, structure.key) ?? structure.detail;
     const ready = personal.loaded?.has(road.a) || personal.loaded?.has(road.b);
-    const status = ready ? undefined : personal.unavailable.has(road.a) ? "Saved imports unavailable." : "Loading imports…";
+    const status = !ready && (
+      <DetailStatusNote inline narrow={narrow} pending={!personal.unavailable.has(road.a)}
+        failed="imports" pendingText="Loading imports…" failedText="Saved imports unavailable."
+        retry={() => void personal.retryDistrict(road.a)} />
+    );
     visibleStructure = { ...structure, detail: { ...detail, pairTotal: road.total }, status };
   }
-  const wholeNote = personal.wholeError ? (
-    <div className="pointer-events-auto rounded-md bg-[var(--chrome)] p-2 text-small" role="status">
-      <button type="button" onClick={() => void personal.retryWhole()}>Map data unavailable. Retry</button>
-    </div>
-  ) : personal.wholePending ? <p role="status" className="sr-only">Loading map data…</p> : null;
-  const detailStatus = personal.selectionError ? "Saved detail could not be loaded." : personal.selectionPending ? "Loading detail…" : undefined;
-  const districtDetailStatus = summaries && selD != null && !personal.loaded?.has(selD)
-    ? personal.unavailable.has(selD) ? "Saved district detail could not be loaded." : "Loading district detail…"
-    : undefined;
+  const wholeNote = (personal.wholeError || personal.wholePending) && (
+    <DetailStatusNote inline narrow={narrow} pending={personal.wholePending} failed="map"
+      pendingText="Loading map data…" failedText="Map data unavailable."
+      retry={() => void personal.retryWhole()} />
+  );
+  const detailStatus = (personal.selectionError || personal.selectionPending) ? (
+    <DetailStatusNote inline narrow={narrow} pending={personal.selectionPending} failed="file"
+      pendingText="Loading file detail…" failedText="Saved file detail unavailable."
+      retry={() => void personal.retrySelection()} />
+  ) : undefined;
+  const districtDetailStatus = summaries && selD != null && !personal.loaded?.has(selD) ? (
+    <DetailStatusNote inline narrow={narrow} pending={!personal.unavailable.has(selD)} failed="district"
+      pendingText="Loading district detail…" failedText="Saved district detail unavailable."
+      retry={() => void personal.retryDistrict(selD)} />
+  ) : undefined;
   const mapCanvas = (
     <MapCanvas
       key={mapKey ?? `${owner}/${repo}`}
@@ -1220,6 +1230,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
           mapPath={personal.mapPath}
           summaries={summaries}
           detailStatus={detailStatus}
+          pendingFile={search.file}
           districtDetailStatus={districtDetailStatus}
           onRequestDistrictDetail={summaries ? requestDistrictDetail : undefined}
           packageLayout={packageLayout}
@@ -1322,6 +1333,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   const cardProps = {
     doc,
     detailStatus,
+    pendingFile: search.file,
     districtDetailStatus,
     districtSummary: selD == null ? undefined : summaries?.[selD],
     onRequestDistrictDetail: summaries ? requestDistrictDetail : undefined,

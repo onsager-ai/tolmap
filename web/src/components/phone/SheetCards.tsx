@@ -354,7 +354,7 @@ export function DistrictSheetCard({
   d: number;
   packageLayout: PackageLayout;
   summary?: DistrictSummary;
-  detailStatus?: string;
+  detailStatus?: ReactNode;
   onRequestDetail?(district: number): void;
   onClose(): void;
   onZoomDistrict(d: number): void;
@@ -377,9 +377,10 @@ export function DistrictSheetCard({
   const filesExpanded = controlledFilesExpanded ?? localFilesExpanded;
   const onToggleFolders = onToggleFoldersProp ?? (() => setLocalFoldersExpanded((v) => !v));
   const onToggleFiles = onToggleFilesProp ?? (() => setLocalFilesExpanded((v) => !v));
+  const needsDetail = !!detailStatus && (foldersExpanded || filesExpanded);
   useEffect(() => {
-    if (detailStatus && (foldersExpanded || filesExpanded)) onRequestDetail?.(d);
-  }, [d, detailStatus, foldersExpanded, filesExpanded, onRequestDetail]);
+    if (needsDetail) onRequestDetail?.(d);
+  }, [d, needsDetail, onRequestDetail]);
   const paths = packageLayout.districtPaths.get(d) ?? [];
   const largest = paths.find((p) => !p.other);
   const mostly = summary ? summary.mostly : largest && largest.share >= 40 ? largest.path : null;
@@ -488,6 +489,7 @@ export function FileSheetCard({
   selHSym,
   symbolsDoc,
   symbolsLoading,
+  detailStatus,
   adj,
   radj,
   detent,
@@ -512,6 +514,7 @@ export function FileSheetCard({
   selHSym: number | null;
   symbolsDoc?: DistrictSymbols;
   symbolsLoading: boolean;
+  detailStatus?: ReactNode;
   adj: AdjMap;
   radj: AdjMap;
   detent: Detent;
@@ -626,7 +629,7 @@ export function FileSheetCard({
             breadcrumb's file segment and the sheet's own Half: with the
             shared breadcrumb in the header (44 px segments), Peek has no
             room for a second row of the same actions. */}
-        <LinkCounts
+        {detailStatus ?? <LinkCounts
           outDeg={outFiles.length}
           inDeg={inFiles.length}
           open={listDir}
@@ -634,10 +637,10 @@ export function FileSheetCard({
             setListDir((cur) => (cur === dir ? null : dir));
             if (detent === "peek") onDetent("half");
           }}
-        />
+        />}
       </div>
       {unconnected && <p className="mt-3 text-small text-[var(--dim)]">not connected to anything, so it isn't placed on the map</p>}
-      {listDir && (
+      {!detailStatus && listDir && (
         <>
           <Section title={listDir === "out" ? `Imports ${outFiles.length}` : `Imported by ${inFiles.length}`} />
           <FileRows doc={doc} files={(listDir === "out" ? outFiles : inFiles).slice(0, 50)} onSelectFile={onSelectFile} dataKey={listDir} />
@@ -682,7 +685,7 @@ export function FileSheetCard({
           </p>
         </div>
       )}
-      <BlastLine blast={blast} doc={doc} />
+      {!detailStatus && <BlastLine blast={blast} doc={doc} />}
       {decoded ? (
         detent === "full" ? (
           <HierOutline outline={outline} external={external} selHSym={selHSym} onSelectHierSymbol={onSelectHierSymbol} onHoverHierSymbol={onHoverHierSymbol} nested={false} compactRows={compactRows} />
@@ -861,7 +864,7 @@ export interface StructureCardState {
   key: string;
   lines: string[];
   detail: StructureDetail;
-  status?: string;
+  status?: ReactNode;
 }
 
 export function StructureSheetCard({
@@ -914,7 +917,7 @@ export function StructureSheetCard({
       ) : (
         <>
           <Section title={`${detail.pairTotal} import${detail.pairTotal === 1 ? "" : "s"} behind it`} />
-          {card.status && <p role="status" className="sr-only">{card.status}</p>}
+          {card.status}
           <div className="-mx-5 border-t border-[var(--rule)]">
             {detail.pairs.map(([a, b], n) => (
               <div key={n} className="flex min-h-[44px] items-center gap-1.5 border-b border-[var(--rule)] px-5 font-mono text-meta">
@@ -939,8 +942,9 @@ export function StructureSheetCard({
 
 export interface SelectionCardProps {
   doc: MapDocument;
-  detailStatus?: string;
-  districtDetailStatus?: string;
+  detailStatus?: ReactNode;
+  pendingFile?: string;
+  districtDetailStatus?: ReactNode;
   districtSummary?: DistrictSummary;
   onRequestDistrictDetail?(district: number): void;
   repositoryLabel?: string;
@@ -1008,7 +1012,6 @@ export function SelectionCard(p: SelectionCardProps) {
   if (p.quality) {
     return <QualityCard doc={p.doc} packageLayout={p.packageLayout} onClose={p.onCloseQuality} onSelectFile={p.onSelectFile} desktopPanel={p.desktopPanel} compactRows={p.compactRows} touchTargets={p.touchTargets} />;
   }
-  if (p.detailStatus) return <p role="status" className="sr-only">{p.detailStatus}</p>;
   if (p.sel != null) {
     return (
       <FileSheetCard
@@ -1020,6 +1023,7 @@ export function SelectionCard(p: SelectionCardProps) {
         selHSym={p.selHSym}
         symbolsDoc={p.symbolsDoc}
         symbolsLoading={p.symbolsLoading}
+        detailStatus={p.detailStatus}
         adj={p.adj}
         radj={p.radj}
         detent={p.detent}
@@ -1037,6 +1041,20 @@ export function SelectionCard(p: SelectionCardProps) {
         compactRows={p.compactRows}
         touchTargets={p.touchTargets}
       />
+    );
+  }
+  if (p.pendingFile && p.detailStatus) {
+    return (
+      <div data-sheet-card="file">
+        <div data-sheet-dragzone className="flex items-start gap-2">
+          <div className="min-w-0 flex-1">
+            <SheetTitle mono>{p.pendingFile.split("/").pop()}</SheetTitle>
+            <p className="mt-1 truncate font-mono text-meta text-[var(--dim)]">{p.pendingFile}</p>
+          </div>
+          <CloseButton label="Clear selection" onClick={p.onClearSelection} />
+        </div>
+        {p.detailStatus}
+      </div>
     );
   }
   if (p.selD != null) {

@@ -5152,7 +5152,7 @@ export class MapRenderer {
 
   private outlinesOnly(zoom: number) {
     const state = this.state;
-    return !!state?.pieces && zoom <= 1 && state.sel == null && state.selD == null;
+    return !!state?.pieces?.loaded && zoom <= 1 && state.sel == null && state.selD == null;
   }
 
   /** Bug fix #3's own data-k walk, extended (perf follow-up, issue #82): a
