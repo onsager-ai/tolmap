@@ -66,7 +66,8 @@ export function rankViewportDistricts(
 export interface DistrictViewport {
   visible: ReadonlySet<number>;
   protected: ReadonlySet<number>;
-  candidates: readonly number[];
+  /** Null for a state update at the same camera, which does not start a batch. */
+  candidates: readonly number[] | null;
   overview: boolean;
   limit: number;
 }
@@ -75,10 +76,16 @@ export function viewportRequests(
   view: DistrictViewport,
   wanted: ReadonlySet<number>,
   settled: ReadonlySet<number>,
-): number[] {
-  const inFlight = [...wanted].filter(id => !settled.has(id)).length;
-  return view.candidates.filter(id => !wanted.has(id) && !settled.has(id))
-    .slice(0, Math.max(0, view.limit - inFlight));
+): ReadonlySet<number> {
+  if (view.candidates == null) return wanted;
+  const priority = view.candidates.filter(id => !settled.has(id) && !view.protected.has(id)).slice(0, view.limit);
+  // A rapid second zoom can settle while the first batch is still in flight.
+  // Unsubscribe from superseded requests so the latest view can use the
+  // budget. Loaded pieces and explicit selections keep their observers.
+  const next = new Set([...wanted].filter(id =>
+    settled.has(id) || view.protected.has(id) || priority.includes(id)));
+  for (const id of priority) next.add(id);
+  return next;
 }
 
 /** The Set is ordered least to most recently used. A fitted overview

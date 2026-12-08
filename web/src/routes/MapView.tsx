@@ -454,8 +454,8 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     const viewport = { ...view, protected: pinned, overview: view.overview && pinned.size === 0 && !search.file };
     const settled = new Set([...(personal.loaded ?? []), ...personal.unavailable]);
     updateDemand(current => {
-      const additions = viewportRequests(viewport, current.districts, settled);
-      const districts = retainDistricts(new Set([...current.districts, ...additions]), viewport);
+      const requests = viewportRequests(viewport, current.districts, settled);
+      const districts = retainDistricts(requests, viewport);
       const symbols = retainDistricts(current.symbols, viewport);
       if (pieces) for (const id of symbols) if (!districts.has(id) && !pinned.has(id)) symbols.delete(id);
       return sameOrder(current.districts, districts) && sameOrder(current.symbols, symbols)

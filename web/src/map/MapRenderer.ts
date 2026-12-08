@@ -2437,7 +2437,7 @@ export class MapRenderer {
           const perFilePx = this.k * Math.sqrt((this.districtArea.get(id) ?? 0) / Math.max(1, size));
           return [{ id, bounds, perFilePx, polygons: state.doc.districts[id].blob }];
         }), view, (id, x, y) => this.districtContains(id, x, y))
-      : [];
+      : moved ? [] : null;
     this.callbacks.onDistrictViewport?.({ visible, protected: pinned, candidates, overview, limit });
   }
 

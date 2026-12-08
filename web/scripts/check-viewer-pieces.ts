@@ -54,9 +54,13 @@ assert.deepEqual(ordered, [3, 2, 4, 5, 8], "centre, then actual clipped area, th
 const view: DistrictViewport = {
   visible: new Set([3, 2, 4, 5, 8]), protected: new Set([1]), candidates: ordered, overview: false, limit: 2,
 };
-assert.deepEqual(viewportRequests(view, new Set(), new Set()), [3, 2]);
-assert.deepEqual(viewportRequests(view, new Set([9]), new Set()), [3]);
-assert.deepEqual(viewportRequests({ ...view, limit: 3 }, new Set([3]), new Set([3])), [2, 4, 5]);
+assert.deepEqual([...viewportRequests(view, new Set(), new Set())], [3, 2]);
+assert.deepEqual([...viewportRequests(view, new Set([9, 1, 2]), new Set())], [1, 2, 3],
+  "new centre starts immediately, obsolete in-flight work is dropped and explicit requests stay");
+assert.deepEqual([...viewportRequests({ ...view, limit: 3 }, new Set([3]), new Set([3]))], [3, 2, 4, 5]);
+const sameCamera = new Set([9, 1, 2]);
+assert.equal(viewportRequests({ ...view, candidates: null }, sameCamera, new Set([2])), sameCamera,
+  "a result arriving at the same camera does not start another batch");
 assert.deepEqual([...retainDistricts(new Set([0, 1, 2, 3, 4, 5, 6, 7]), view)], [1, 7, 2, 3, 4, 5]);
 assert.deepEqual([...retainDistricts(new Set([1, 2, 3]), { ...view, protected: new Set(), overview: true })], []);
 
