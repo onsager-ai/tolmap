@@ -51,8 +51,11 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('candidate/web/pnpm-lock.yaml') }}
-      - run: pnpm exec playwright install --with-deps chromium
+          key: playwright-${{ runner.os }}-${{ hashFiles('candidate/web/pnpm-lock.yaml') }}${{ matrix.revision == 'head' && '-webkit' || '' }}
+      - if: matrix.revision == 'base'
+        run: pnpm exec playwright install --with-deps chromium
+      - if: matrix.revision == 'head'
+        run: pnpm exec playwright install --with-deps chromium webkit
       - name: Start the shared API fixture and candidate
         env:
           TOLMAP_API_PROXY_TARGET: http://127.0.0.1:8787
