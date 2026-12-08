@@ -122,9 +122,10 @@ gzip, or identity and vary by `Accept-Encoding`.
 - `kind=search&q=...` returns up to 14 file or symbol matches. An exact path
   ranks first. The server reuses the latest queried snapshot index and keeps
   at most 14 ranked candidates per query. Empty queries open no artifacts.
-- `kind=district&district=N` returns the district's file geometry, touching
-  imports, and available symbol detail. File and symbol indices are stable
-  within the snapshot.
+- `kind=district&district=N` returns the district's file geometry and touching
+  imports. It omits embedded `symbols`; fetch them separately from
+  `/api/maps/{owner}/{id}/symbols?district=N` (added in PR #478). File and
+  symbol indices are stable within the snapshot.
 
 Search and district reads use the exact `snapshot/{snapshot_id}` route from
 the overview response. New snapshots write their pieces before publication.
@@ -134,6 +135,9 @@ Whole-map reads remain available for features that use the full graph.
 
 Both map paths support `/symbols?district=N`, `/provenance`, `/source?commit=SHA&path=...`,
 `/freshness`, `/debt`, `/lenses` and `/lenses/{name}` using retained artifacts/source.
+A symbols request may add `files=F[,F...]` with 1–256 non-negative file IDs to
+retain only their symbols. Add `view=cards` to omit relationship edges; it may be used with
+or without `files`.
 A snapshot URL never substitutes a different snapshot at the same commit. Source
 requires the snapshot's immutable commit and uses the existing bounded Git-blob
 reader. Missing source remains explicit. Individual snapshot deletion and the

@@ -9,6 +9,7 @@ use crate::{
     map_pieces::{self, MapOverview, MapPiece, MapPieceQuery, SearchIndex, StoredOverview},
     personal::{Library, SourceArgs},
     personal_index::PersonalControl,
+    schema::DistrictSymbols,
 };
 use axum::{
     body::Body,
@@ -23,7 +24,7 @@ use rustix::fs::{open, openat, Mode, OFlags};
 use serde::Deserialize;
 use sha2::Digest;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs::File,
     io,
     os::unix::fs::MetadataExt,
@@ -62,6 +63,22 @@ impl WebState {
 }
 fn invalid(error: anyhow::Error) -> ApiError {
     ApiError::invalid_request(format!("{error:#}"))
+}
+fn parse_file_filter(value: &str) -> Result<BTreeSet<usize>, ApiError> {
+    let entries: Vec<_> = value.split(',').collect();
+    if entries.is_empty() || entries.len() > 256 || entries.iter().any(|entry| entry.is_empty()) {
+        return Err(ApiError::invalid_request(
+            "files must contain 1 to 256 file IDs",
+        ));
+    }
+    entries
+        .into_iter()
+        .map(|entry| {
+            entry
+                .parse::<usize>()
+                .map_err(|_| ApiError::invalid_request("files must contain non-negative integers"))
+        })
+        .collect()
 }
 fn action(path: String, method: ActionMethod) -> RepositoryAction {
     RepositoryAction { path, method }
@@ -743,6 +760,8 @@ struct MapQuery {
     commit: Option<String>,
     path: Option<String>,
     district: Option<usize>,
+    files: Option<String>,
+    view: Option<String>,
 }
 fn resolve_snapshot(
     state: &WebState,
@@ -1128,6 +1147,8 @@ async fn query_map(
             ))
         }
     };
+    let immutable_district =
+        owner == "snapshot" && matches!(&query, MapPieceQuery::District { .. });
     if !matches!(query, MapPieceQuery::Overview) && owner != "snapshot" {
         return Err(ApiError::invalid_request("exact snapshot route required"));
     }
@@ -1137,7 +1158,14 @@ async fn query_map(
         let piece = read_piece(&state, &snapshot, query)?;
         Ok((
             [
-                (header::CACHE_CONTROL.as_str(), "private, no-store"),
+                (
+                    header::CACHE_CONTROL.as_str(),
+                    if immutable_district {
+                        "private, max-age=3600, immutable"
+                    } else {
+                        "private, no-store"
+                    },
+                ),
                 ("x-tolmap-snapshot", &snapshot.id),
                 ("x-tolmap-repository-id", &snapshot.repository),
                 ("x-tolmap-commit", &snapshot.commit),
@@ -1216,11 +1244,57 @@ async fn map_detail(
     let repository = format!("{owner}/{id}");
     match rest.as_str() {
         "symbols" => {
-            let district = query.district.ok_or_else(|| ApiError::invalid_request("district required"))?;
+            let district = query
+                .district
+                .ok_or_else(|| ApiError::invalid_request("district required"))?;
+            let files = query.files.as_deref().map(parse_file_filter).transpose()?;
+            if query.view.as_deref().is_some_and(|view| view != "cards") {
+                return Err(ApiError::invalid_request("unsupported symbols view"));
+            }
+            let cards_only = query.view.as_deref() == Some("cards");
             let dir = snapshot_dir(&state.library.config.data, &snapshot).map_err(piece_error)?;
-            let symbols = optional_dir(&dir, "symbols").map_err(piece_error)?
+            let symbols = optional_dir(&dir, "symbols")
+                .map_err(piece_error)?
                 .ok_or_else(|| ApiError::not_found("saved symbols unavailable"))?;
-            artifact(stored_file(&symbols, &format!("{district}.json")).map_err(piece_error)?, None).await
+            let file =
+                stored_file(&symbols, &format!("{district}.json")).map_err(piece_error)?;
+            let Some(files) = files.or_else(|| cards_only.then(BTreeSet::new)) else {
+                let mut response = artifact(file, None).await?;
+                if owner == "snapshot" {
+                    response.headers_mut().insert(
+                        header::CACHE_CONTROL,
+                        "private, max-age=3600, immutable".parse().unwrap(),
+                    );
+                }
+                return Ok(response);
+            };
+            let all_files = query.files.is_none() && cards_only;
+            let filtered = tokio::task::spawn_blocking(move || {
+                let document: DistrictSymbols = serde_json::from_reader(file)
+                    .map_err(|_| ApiError::not_found("saved symbols unavailable"))?;
+                let requested = if all_files {
+                    document.files.iter().copied().collect()
+                } else {
+                    files
+                };
+                document
+                    .filter_files(&requested, cards_only)
+                    .ok_or_else(|| ApiError::not_found("saved symbols unavailable"))
+            })
+            .await
+            .map_err(|_| ApiError::internal("saved symbols query stopped"))??;
+            let mut response = Json(filtered).into_response();
+            if owner == "snapshot" {
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    "private, max-age=3600, immutable".parse().unwrap(),
+                );
+            } else {
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+            }
+            Ok(response)
         },
         "provenance" => Ok(Json(serde_json::json!({"version":crate::source::VERSION,"repository":repository,"commit":snapshot.commit})).into_response()),
         "source" => {
