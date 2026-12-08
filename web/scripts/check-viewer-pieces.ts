@@ -62,6 +62,11 @@ assert.deepEqual([...viewportRequests({ ...view, limit: 3 }, new Set([3]), new S
 const sameCamera = new Set([9, 1, 2]);
 assert.equal(viewportRequests({ ...view, candidates: null }, sameCamera, new Set([2])), sameCamera,
   "a result arriving at the same camera does not start another batch");
+const selectedOverview = { ...view, protected: new Set([1]), candidates: null };
+assert.deepEqual([...viewportRequests(selectedOverview, new Set(), new Set())], [],
+  "a selected overview district does not start a detail request");
+assert.deepEqual([...retainDistricts(new Set([1]), selectedOverview)], [1],
+  "a selected overview district already requested stays pinned");
 assert.deepEqual([...retainDistricts(new Set([0, 1, 2, 3, 4, 5, 6, 7]), view)], [1, 7, 2, 3, 4, 5]);
 assert.deepEqual([...retainDistricts(new Set([1, 2, 3]), { ...view, protected: new Set(), overview: true })], []);
 

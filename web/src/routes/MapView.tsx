@@ -139,7 +139,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     });
   }, [updateDemand]);
   const full = search.layer !== "d" || !!(quality || indexTab === "folders" || pathPick || search.dir || search.lens || search.compare);
-  const personal = usePersonalMap(overview, pin.wait, demand.districts, search.d, search.file, full, hint?.pin === mapKey ? hint : undefined);
+  const personal = usePersonalMap(overview, pin.wait, demand.districts, search.file, full, hint?.pin === mapKey ? hint : undefined);
   const legacy = useMapDocument(owner, repo, pin);
   const { data: doc, isLoading, isError, error, source, indexedCommit, mapSha256, repositoryId } = personalWeb ? personal : legacy;
   const readOwner = snapshot ? "snapshot" : owner;
@@ -457,12 +457,11 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     !demand.symbols.has(selFileDistrict) || symbolsLoadingDistricts.has(selFileDistrict)
   );
 
-  // URL selections bypass the viewport budget, including a plain district
-  // deep link and a file whose district was resolved by the search index.
+  // A selected file's district bypasses the viewport budget so its detail is
+  // available for the file card. A plain district selection stays at overview.
   useEffect(() => {
-    const district = personal.detailId ?? search.d;
-    if (district != null) requestDistrictDetail(district);
-  }, [personal.detailId, search.d, requestDistrictDetail]);
+    if (personal.detailId != null) requestDistrictDetail(personal.detailId);
+  }, [personal.detailId, requestDistrictDetail]);
   useEffect(() => {
     if (selFileDistrict != null) onNeedSymbols(selFileDistrict);
   }, [selFileDistrict, onNeedSymbols]);
@@ -570,7 +569,6 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   // panning (its target can be genuinely off screen) -- see the dedicated
   // wrapper passed to <Sidebar> below, which calls this and then pans.
   function selectDistrict(d: number) {
-    requestDistrictDetail(d);
     if (!narrow) dispatchDesktopView({ type: "map-district", district: d });
     updateSearch({ file: undefined, sym: undefined, d, dir: undefined });
     if (!narrow) {

@@ -89,7 +89,6 @@ export function usePersonalMap(
   overview: ReturnType<typeof usePersonalOverview>,
   waiting: boolean,
   wanted: ReadonlySet<number>,
-  selectedDistrict: number | undefined,
   file: string | undefined,
   full: boolean,
   hint: { path: string; district: number } | undefined,
@@ -109,7 +108,7 @@ export function usePersonalMap(
   const detailId = file
     ? hintedDistrict ?? find.data?.data.find(hit => hit.path === file && hit.symbol_index == null)?.district
     : undefined;
-  const orderedIds = [...new Set([detailId, selectedDistrict, ...wanted])]
+  const orderedIds = [...new Set([detailId, ...wanted])]
     .filter((id): id is number => id != null);
   const keys = orderedIds.map(d => ["map-piece", mapPath, "district", d]);
   const details = useQueries({
