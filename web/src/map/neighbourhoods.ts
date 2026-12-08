@@ -54,7 +54,7 @@ export function assignNeighbourhoodShades(doc: MapDocument, ids = Object.keys(do
       y1 = Math.max(y1, by1);
     }
     const span = Math.max(x1 - x0, y1 - y0) || 1;
-    const threshold = span * NEIGHBOURHOOD_ADJACENCY_SPAN_FRACTION;
+    const near = nearBlobs(span * NEIGHBOURHOOD_ADJACENCY_SPAN_FRACTION);
     // Determinism (CLAUDE.md): visited size-descending, ties by id ascending
     // -- the exact tie-break rule assignDistrictHues uses one scale up.
     const ordered = [...ids].sort((a, b) => neighbourhoods[b].size - neighbourhoods[a].size || (a < b ? -1 : a > b ? 1 : 0));
@@ -62,7 +62,7 @@ export function assignNeighbourhoodShades(doc: MapDocument, ids = Object.keys(do
     for (const id of ordered) neighbourSets.set(id, []);
     for (let i = 0; i < ordered.length; i++) {
       for (let j = i + 1; j < ordered.length; j++) {
-        if (nearBlobs(neighbourhoods[ordered[i]].blob, neighbourhoods[ordered[j]].blob, threshold)) {
+        if (near(neighbourhoods[ordered[i]].blob, neighbourhoods[ordered[j]].blob)) {
           neighbourSets.get(ordered[i])!.push(ordered[j]);
           neighbourSets.get(ordered[j])!.push(ordered[i]);
         }

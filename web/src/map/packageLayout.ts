@@ -1,3 +1,4 @@
+import type { MapDistrictDetail } from "@bindings/MapDistrictDetail";
 import type { MapDocument } from "@/types";
 import { D_, districtClass, districtWorldArea, mixTowardCanvas } from "./geometry";
 
@@ -90,7 +91,7 @@ function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-let cssCache: CSSStyleDeclaration | null = null;
+let packagePalette: string[] | null = null;
 
 /** Issue #82 "chrome follows the theme": this module's own copy of
  * geometry.ts's cache-invalidation problem (see that file's
@@ -100,7 +101,7 @@ let cssCache: CSSStyleDeclaration | null = null;
  * theme change (its own `useMemo` dependency), which is what actually gets
  * this module to call packageColor() again with the now-cleared cache. */
 export function invalidatePackageColourCache(): void {
-  cssCache = null;
+  packagePalette = null;
 }
 
 function packageColor(index: number): string {
@@ -119,9 +120,12 @@ function packageColor(index: number): string {
   // still owns which path gets which INDEX (the categorical assignment,
   // ranked by count then path), geometry.ts still owns the one "how bright
   // does a map colour get to be" rule.
-  if (!cssCache) cssCache = getComputedStyle(document.documentElement);
-  const token = cssCache.getPropertyValue(`--p${index % PACKAGE_GROUP_LIMIT}`).trim();
-  return mixTowardCanvas(token);
+  if (!packagePalette) {
+    const style = getComputedStyle(document.documentElement);
+    packagePalette = Array.from({ length: PACKAGE_GROUP_LIMIT }, (_, i) =>
+      mixTowardCanvas(style.getPropertyValue(`--p${i}`).trim()));
+  }
+  return packagePalette[index];
 }
 
 function packagePath(parts: readonly string[], depth: number): string {
@@ -156,7 +160,7 @@ function makeGrouping(fileParts: readonly (readonly string[])[], depth: number):
     filePackages: paths,
     fileColors: paths.map((path) => {
       const index = shownIndex.get(path);
-      return index == null ? PACKAGE_OTHER_COLOR : packageColor(index);
+      return index == null ? PACKAGE_OTHER_COLOR : groups[index].color;
     }),
   };
 }
@@ -414,6 +418,32 @@ export function buildPackageLayout(doc: MapDocument, loaded?: ReadonlySet<number
     unconnectedFiles,
     unconnectedGroups,
   };
+}
+
+const emptyGrouping: PackageGrouping = { depth: 1, groups: [], filePackages: [], fileColors: [] };
+const emptyLayout: PackageLayout = {
+  autoDepth: 1, minDepth: 1, maxDepth: 1, groupings: new Map([[1, emptyGrouping]]),
+  directoryRoots: [], directories: [], filesByDirectory: new Map(), islandOnlyDirectories: new Set(),
+  districtPaths: new Map(), folderLabels: [], unconnectedFiles: [], unconnectedGroups: [],
+};
+const piecePaths = new WeakMap<MapDistrictDetail, readonly DistrictPathRow[]>();
+
+/** The streamed District layer only needs folder breakdowns for its cards.
+ * Folders and the other layers already request the whole document. */
+export function buildPiecePackageLayout(districts: ReadonlyMap<number, MapDistrictDetail>): PackageLayout {
+  const districtPaths = new Map<number, readonly DistrictPathRow[]>();
+  for (const [district, piece] of districts) {
+    let paths = piecePaths.get(piece);
+    if (!paths) {
+      const parts = Object.values(piece.files)
+        .filter(({ node }) => node[0] === district)
+        .map(({ path }) => directoryParts(path));
+      paths = districtBreakdown(parts.map((_, i) => i), parts);
+      piecePaths.set(piece, paths);
+    }
+    districtPaths.set(district, paths);
+  }
+  return { ...emptyLayout, districtPaths };
 }
 
 export function formatDirectory(path: string): string {

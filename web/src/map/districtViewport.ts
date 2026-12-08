@@ -98,7 +98,7 @@ export function retainDistricts(
   const { visible, protected: pinned } = view;
   const recent = new Set([...ids].filter(id => !visible.has(id)));
   for (const id of ids) if (visible.has(id)) recent.add(id);
-  const cap = view.limit === 2 ? 6 : 12;
+  const cap = view.limit === 2 ? 3 : 12;
   for (const id of recent) {
     if (recent.size <= cap) break;
     if (!visible.has(id) && !pinned.has(id)) recent.delete(id);

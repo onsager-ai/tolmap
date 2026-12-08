@@ -13,6 +13,13 @@
   box-shadow: var(--chrome-shadow);
 }
 
+/* The browser otherwise re-blurs moving pixels behind every floating panel
+   on each preview frame. Keep the same tint and restore the blur on settle. */
+[data-map-previewing="1"] .glass {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
 .desktop-panel {
   transition: transform 280ms cubic-bezier(.2,.8,.2,1), opacity 200ms;
 }
@@ -473,15 +480,22 @@ body {
   touch-action: none;
 }
 
-/* The map's own <svg> never gets touch-scroll gestures — panning and pinching
-   are handled entirely by the pointer handlers in MapRenderer. See the
-   pointerdown/pointermove comments there for why capture is deferred. */
+/* The stationary wrapper clips the moving SVG and owns map gestures,
+   including over exposed canvas during a zoom-out preview. */
+.map-surface {
+  overflow: hidden;
+  cursor: grab;
+  touch-action: none;
+}
+.map-surface:has(.map-svg.dragging) {
+  cursor: grabbing;
+}
+
 .map-svg {
   display: block;
   width: 100%;
   height: 100%;
-  cursor: grab;
-  touch-action: none;
+  overflow: visible;
   /* docs/UX.md §7.1 rule 6: no grey flash over the map on every tap. */
   -webkit-tap-highlight-color: transparent;
   /* District, landmark and symbol labels are real <text> nodes, so a pan that
@@ -503,13 +517,9 @@ body {
   user-select: none;
   -webkit-user-select: none;
 }
-.map-svg.dragging {
-  cursor: grabbing;
-}
-/* Composite the drawn group during gestures. Keep strokes in the group so
-   the browser can scale the same layer until the settled paint. */
-.map-svg.previewing > g {
-  transform-box: view-box;
+/* Composite the SVG at its CSS box origin until the settled paint. */
+.map-svg.previewing {
+  transform-box: border-box;
   transform-origin: 0 0;
   will-change: transform;
 }

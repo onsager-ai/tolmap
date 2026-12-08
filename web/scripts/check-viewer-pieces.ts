@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import type { MapDistrictDetail } from "../../bindings/MapDistrictDetail";
 import type { MapFileDetail } from "../../bindings/MapFileDetail";
 import type { DistrictSymbols, MapDocument, NodeRow } from "../src/types";
+import { buildPiecePackageLayout } from "../src/map/packageLayout";
 import { rankViewportDistricts, retainDistricts, viewportRequests, type Bounds, type DistrictViewport } from "../src/map/districtViewport";
 import { buildFootprintIndex, hitTestFootprint, MAX_CELLS_PER_POLY, type FootprintIndex } from "../src/map/footprints";
 import { buildAdj } from "../src/map/graph";
@@ -73,7 +74,9 @@ assert.deepEqual([...viewportRequests({ ...selectedOverview, candidates: [] }, n
   "a selected overview district with no candidates does not start a detail request");
 assert.deepEqual([...retainDistricts(new Set([1]), selectedOverview)], [1],
   "a selected overview district already requested stays pinned");
-assert.deepEqual([...retainDistricts(new Set([0, 1, 2, 3, 4, 5, 6, 7]), view)], [1, 7, 2, 3, 4, 5]);
+assert.deepEqual([...retainDistricts(new Set([0, 1, 2, 3, 4, 5, 6, 7]), view)], [1, 2, 3, 4, 5], "visible and pinned pieces can exceed the compact cap");
+assert.deepEqual([...retainDistricts(new Set([0, 1, 2, 3, 7]), { ...view, visible: new Set([3]) })], [1, 7, 3],
+  "compact maps retain at most three pieces when only one is visible");
 assert.deepEqual([...retainDistricts(new Set([1, 2, 3]), { ...view, protected: new Set(), overview: true })], []);
 
 const rootRings = [[1e11, 2e11, 1e11, -1e11, -2e11, 0], [1e11, 1e11, 1e10, 0]];
@@ -123,10 +126,17 @@ function file(district: number, x: number, path: string): MapFileDetail {
   return { node, path, code_lines: 12, is_test: false, parcel: rectangle([x, 1, x + 1, 3]), centroid: [x + 0.5, 2], neighbourhood: null, symbols: [] };
 }
 
-const a = file(0, 1, "a.ts");
+const a = file(0, 1, "src/a.ts");
 const b = file(1, 12, "b.ts");
 const pieceA: MapDistrictDetail = { district: 0, files: { 0: a }, edges: [], uses: {}, neighbourhoods: {}, symbols: raw };
 const pieceB: MapDistrictDetail = { district: 1, files: { 1: b }, edges: [[1, 0]], uses: {}, neighbourhoods: {}, symbols: null };
+
+const onlyA = buildPiecePackageLayout(new Map([[0, pieceA]]));
+const bothPieces = buildPiecePackageLayout(new Map([[0, pieceA], [1, pieceB]]));
+assert.deepEqual(onlyA.districtPaths.get(0), [{ path: "src", count: 1, share: 100, other: false }]);
+assert.equal(bothPieces.districtPaths.get(0), onlyA.districtPaths.get(0),
+  "district cards reuse the same folder rows when another piece arrives");
+
 
 function state(parts: MapDistrictDetail[]): MapRenderState {
   const doc = { ...base, F: new Array<string>(4), N: new Array<NodeRow>(4), P: {} as NonNullable<MapDocument["P"]>, E: parts.flatMap(part => part.edges) };
@@ -156,12 +166,14 @@ Object.defineProperties(globalThis, {
   requestAnimationFrame: { value: (fn: FrameRequestCallback) => { frames.set(++nextFrame, fn); return nextFrame; }, configurable: true },
   cancelAnimationFrame: { value: (id: number) => frames.delete(id), configurable: true },
 });
+const reportedViewports: DistrictViewport[] = [];
 const renderer = new MapRenderer({
   addEventListener: noop, removeEventListener: noop,
   getBoundingClientRect: () => ({ left: 0, top: 0, width: 600, height: 400 }),
 } as unknown as SVGSVGElement, {
   onSelectDistrict: noop, onSelectFile: noop, onSelectSymbol: noop, onSelectHierSymbol: noop,
   onClearSelection: noop, onSelectDirectory: noop, onPreviewDirectory: noop, onNeedSymbols: noop,
+  onDistrictViewport: (view) => reportedViewports.push(view),
 });
 const caches = renderer as unknown as {
   state: MapRenderState;
@@ -262,6 +274,11 @@ caches.glide(2, 10, 10);
 const replacement = { ...caches.state, selD: 0 };
 renderer.fit(false, replacement);
 assertResumed(replacement);
+
+reportedViewports.length = 0;
+renderer.fit(true, { ...caches.state, selD: null });
+assert.equal(frames.size, 1, "overview fit still schedules the glide");
+assert.equal(reportedViewports[0]?.overview, true, "overview fit releases district demand before the first glide frame");
 
 renderer.destroy();
 

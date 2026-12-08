@@ -73,7 +73,7 @@ const ownerRepoRoute = createRoute({
 
 export const routeTree = rootRoute.addChildren([indexRoute, newRoute, batchRoute, repositoryRoute, ...reservedRoutes, ownerRepoRoute]);
 
-export const router = createRouter({ routeTree });
+export const router = createRouter({ routeTree, defaultGcTime: 0 });
 
 declare module "@tanstack/react-router" {
   interface Register {

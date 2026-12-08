@@ -66,6 +66,7 @@ interface MapCanvasProps {
   /** docs/UX.md §3.3: the real chrome around the map (MapRenderer's
    * FrameInsets doc comment). */
   insets: FrameInsets;
+  chromeLayoutKey: string;
   callbacks: MapRendererCallbacks;
   handleRef?: React.Ref<MapCanvasHandle>;
 }
@@ -99,6 +100,7 @@ export function MapCanvas({
   districtSymbols,
   selHSym,
   insets,
+  chromeLayoutKey,
   callbacks,
   handleRef,
 }: MapCanvasProps) {
@@ -112,7 +114,7 @@ export function MapCanvas({
   callbacksRef.current = callbacks;
 
   useLayoutEffect(() => {
-    if (!svgRef.current) return;
+    if (!svgRef.current || !wrapRef.current) return;
     const stableCallbacks: MapRendererCallbacks = {
       onSelectLensStop: (target) => callbacksRef.current.onSelectLensStop?.(target),
       onSelectDistrict: (d) => callbacksRef.current.onSelectDistrict(d),
@@ -128,7 +130,7 @@ export function MapCanvas({
       onPanDismiss: () => callbacksRef.current.onPanDismiss?.(),
       onTapStructure: (key, lines) => callbacksRef.current.onTapStructure?.(key, lines) ?? false,
     };
-    const renderer = new MapRenderer(svgRef.current, stableCallbacks);
+    const renderer = new MapRenderer(svgRef.current, stableCallbacks, wrapRef.current);
     rendererRef.current = renderer;
     return () => {
       renderer.destroy();
@@ -229,6 +231,10 @@ export function MapCanvas({
   }, [repoKey]);
 
   useLayoutEffect(() => {
+    rendererRef.current?.invalidateChromeBounds();
+  }, [chromeLayoutKey]);
+
+  useLayoutEffect(() => {
     const renderer = rendererRef.current;
     if (!renderer) return;
     if (justFittedRef.current) {
@@ -259,7 +265,7 @@ export function MapCanvas({
       selHSym,
     };
     renderer.render(state);
-  }, [doc, pieces, lens, lensRoads, lensComparison, impactFiles, impactDistricts, geo, layer, sel, selSym, selD, route, packageGrouping, districtPaths, folderFiles, folderOnlyIslands, folderLabels, activeDirectory, districtSymbols, selHSym]);
+  }, [doc, pieces, lens, lensRoads, lensComparison, impactFiles, impactDistricts, geo, layer, sel, selSym, selD, route, packageGrouping, districtPaths, folderFiles, folderOnlyIslands, folderLabels, activeDirectory, districtSymbols, selHSym, chromeLayoutKey]);
 
   // docs/UX.md §3.3: new chrome insets (a sheet detent, a resize) reach the
   // renderer without moving the camera -- MapView decides when a move is
@@ -300,7 +306,7 @@ export function MapCanvas({
   return (
     <div
       ref={wrapRef}
-      className="absolute inset-0"
+      className="map-surface absolute inset-0"
       // Read by the viewer checks (check-view-stability.mjs) so they assert
       // against the insets the app actually framed with, not a copy of them.
       data-fit-insets={`${insets.frame.left},${insets.frame.top},${insets.frame.right},${insets.frame.bottom}`}

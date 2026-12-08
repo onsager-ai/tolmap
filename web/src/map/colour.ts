@@ -72,68 +72,58 @@ export function blobBox(blob: Blob): readonly [number, number, number, number] {
   blobBoxes.set(blob, box);
   return box;
 }
-/** A uniform grid over `pts` (cell size = `threshold`), so `near()` below
- * never does an O(points_a * points_b) double loop -- dify alone has a
- * district with 984 outline points, and an all-pairs check across 78
- * districts would be billions of distance calls. Each point only needs to
- * check its own cell plus the 8 neighbours (a point in an adjacent cell can
- * still be within `threshold`, but nothing two cells away can). */
-function buildGrid(pts: Point[], cell: number): Map<string, Point[]> {
-  const grid = new Map<string, Point[]>();
-  for (const p of pts) {
-    const key = `${Math.floor(p[0] / cell)},${Math.floor(p[1] / cell)}`;
-    let bucket = grid.get(key);
-    if (!bucket) {
-      bucket = [];
-      grid.set(key, bucket);
+// The threshold is a fraction of the enclosing span, so each axis uses
+// only a few dozen cells. Pack the two signed cell coordinates in one number.
+const CELL_OFFSET = 0x100000;
+const GRID_STRIDE = 0x200000;
+const cellKey = (x: number, y: number) => (x + CELL_OFFSET) * GRID_STRIDE + y + CELL_OFFSET;
+
+/** Reuse one lazily built grid per blob for an adjacency pass, then release
+ * it with the pass. A point only needs its own cell and eight neighbours. */
+export function nearBlobs(threshold: number): (a: Blob, b: Blob) => boolean {
+  const grids = new Map<Blob, Map<number, Point[]>>();
+  const squared = threshold * threshold;
+  function index(blob: Blob): Map<number, Point[]> {
+    const cached = grids.get(blob);
+    if (cached) return cached;
+    const cells = new Map<number, Point[]>();
+    for (const ring of blob) {
+      for (const point of ring) {
+        const key = cellKey(Math.floor(point[0] / threshold), Math.floor(point[1] / threshold));
+        const bucket = cells.get(key);
+        if (bucket) bucket.push(point);
+        else cells.set(key, [point]);
+      }
     }
-    bucket.push(p);
+    grids.set(blob, cells);
+    return cells;
   }
-  return grid;
-}
 
-function flatten(blob: Blob): Point[] {
-  const out: Point[] = [];
-  for (const poly of blob) for (const p of poly) out.push(p);
-  return out;
-}
-
-/** True once any point of `a`'s outline comes within `threshold` of any
- * point of `b`'s outline. Grid-accelerated (see buildGrid); bbox-rejected
- * first so two blobs nowhere near each other never even build a grid.
- * Exported (as `nearBlobs`) so neighbourhoods.ts's smaller-scale adjacency
- * check is the SAME algorithm, not a second implementation -- only the
- * threshold and which blobs get compared differ at that scope. */
-export function nearBlobs(a: Blob, b: Blob, threshold: number): boolean {
-  const boxA = blobBox(a);
-  const boxB = blobBox(b);
-  if (boxA[2] + threshold < boxB[0] || boxB[2] + threshold < boxA[0]) return false;
-  if (boxA[3] + threshold < boxB[1] || boxB[3] + threshold < boxA[1]) return false;
-  const ptsA = flatten(a);
-  const ptsB = flatten(b);
-  if (ptsA.length === 0 || ptsB.length === 0) return false;
-  const grid = buildGrid(ptsA.length <= ptsB.length ? ptsA : ptsB, threshold);
-  const probe = ptsA.length <= ptsB.length ? ptsB : ptsA;
-  const t2 = threshold * threshold;
-  for (const p of probe) {
-    const cx = Math.floor(p[0] / threshold);
-    const cy = Math.floor(p[1] / threshold);
-    for (let dx = -1; dx <= 1; dx++) {
-      for (let dy = -1; dy <= 1; dy++) {
-        const bucket = grid.get(`${cx + dx},${cy + dy}`);
-        if (!bucket) continue;
-        for (const q of bucket) {
-          const ddx = p[0] - q[0];
-          const ddy = p[1] - q[1];
-          if (ddx * ddx + ddy * ddy < t2) return true;
+  return (a, b) => {
+    const boxA = blobBox(a);
+    const boxB = blobBox(b);
+    if (boxA[2] + threshold < boxB[0] || boxB[2] + threshold < boxA[0]) return false;
+    if (boxA[3] + threshold < boxB[1] || boxB[3] + threshold < boxA[1]) return false;
+    const gridA = index(a);
+    const gridB = index(b);
+    const [probe, grid] = gridA.size <= gridB.size ? [gridA, gridB] : [gridB, gridA];
+    for (const [key, points] of probe) {
+      for (let dx = -GRID_STRIDE; dx <= GRID_STRIDE; dx += GRID_STRIDE) {
+        for (let dy = -1; dy <= 1; dy++) {
+          const bucket = grid.get(key + dx + dy);
+          if (!bucket) continue;
+          for (const point of points) {
+            for (const q of bucket) {
+              const ddx = point[0] - q[0];
+              const ddy = point[1] - q[1];
+              if (ddx * ddx + ddy * ddy < squared) return true;
+            }
+          }
         }
       }
     }
-  }
-  return false;
-}
-function near(a: District, b: District, threshold: number): boolean {
-  return nearBlobs(a.blob, b.blob, threshold);
+    return false;
+  };
 }
 
 export interface DistrictAdjacency {
@@ -152,11 +142,12 @@ export function districtAdjacency(doc: MapDocument): DistrictAdjacency {
   const bounds = blobBounds(doc.districts, ids);
   const span = Math.max(bounds[2] - bounds[0], bounds[3] - bounds[1]) || 1;
   const threshold = span * ADJACENCY_SPAN_FRACTION;
+  const near = nearBlobs(threshold);
   const neighbours = new Map<number, number[]>();
   for (const id of ids) neighbours.set(+id, []);
   for (let i = 0; i < ids.length; i++) {
     for (let j = i + 1; j < ids.length; j++) {
-      if (near(doc.districts[ids[i]], doc.districts[ids[j]], threshold)) {
+      if (near(doc.districts[ids[i]].blob, doc.districts[ids[j]].blob)) {
         neighbours.get(+ids[i])!.push(+ids[j]);
         neighbours.get(+ids[j])!.push(+ids[i]);
       }

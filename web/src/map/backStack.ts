@@ -20,7 +20,7 @@
 // reload or a shared link never lands in one.
 //
 // Closing an overlay from the UI (its close button, picking a search result,
-// a tap on empty map) does not touch history: it marks the entry dead, and a
+// a tap on empty map) does not touch history: it drops the live entry, and a
 // later back that closes nothing but dead entries goes back once more, so
 // the person never presses back for nothing. (The prototype skips only when
 // it LANDS on a dead entry; popping a dead entry onto a live one then did
@@ -35,14 +35,16 @@ export interface BackEntry {
   kind: OverlayKind;
   /** The history index the entry lives at. */
   index: number;
-  /** False once the overlay was closed from the UI. */
-  live: boolean;
 }
 
 export interface BackState {
   /** The history index the page is at. */
   index: number;
   entries: readonly BackEntry[];
+  /** The current history entry was pushed for an overlay. */
+  overlay: boolean;
+  /** Ignore closed selection markers while backing through this visit. */
+  closedSelectionThrough?: number;
 }
 
 export function isOverlayKind(value: unknown): value is OverlayKind {
@@ -54,33 +56,36 @@ export function isOverlayKind(value: unknown): value is OverlayKind {
  * the URL is adopted as live (back will clear it); any other marked entry
  * is dead, because its overlay did not survive the reload. */
 export function initBack(index: number, marker: unknown, hasSelection: boolean, hasReader = false): BackState {
-  if (!isOverlayKind(marker)) return { index, entries: [] };
-  if (marker === "reader" && hasReader && hasSelection) return { index, entries: [{ kind: "sel", index: index - 1, live: true }, { kind: "reader", index, live: true }] };
-  return { index, entries: [{ kind: marker, index, live: (marker === "sel" && hasSelection) || (marker === "reader" && hasReader) }] };
+  const overlay = isOverlayKind(marker);
+  if (marker === "reader" && hasReader && hasSelection) {
+    return { index, overlay, entries: [{ kind: "sel", index: index - 1 }, { kind: "reader", index }] };
+  }
+  const entries: BackEntry[] = (marker === "sel" && hasSelection) || (marker === "reader" && hasReader)
+    ? [{ kind: marker, index }] : [];
+  return { index, overlay, entries };
 }
 
 /** An overlay opened at history index `index`. Returns `push: true` when the
  * caller must push one history entry; opening an overlay that is already
  * open pushes nothing. */
 export function openOverlay(state: BackState, kind: OverlayKind, index: number): { state: BackState; push: boolean } {
-  if (state.entries.some((e) => e.live && e.kind === kind)) return { state: { ...state, index }, push: false };
+  if (state.entries.some((e) => e.kind === kind)) return { state: { ...state, index }, push: false };
   // A push discards forward history, and with it any entry above `index`.
   const kept = state.entries.filter((e) => e.index <= index);
-  return { state: { index: index + 1, entries: [...kept, { kind, index: index + 1, live: true }] }, push: true };
+  const closedSelectionThrough = state.closedSelectionThrough == null
+    ? undefined : Math.min(state.closedSelectionThrough, index);
+  return { state: { index: index + 1, overlay: true, closedSelectionThrough, entries: [...kept, { kind, index: index + 1 }] }, push: true };
 }
 
-/** An overlay closed from the UI: its entry stays in history, dead. */
+/** An overlay closed from the UI stays marked in browser history. */
 export function closeOverlay(state: BackState, kind: OverlayKind): BackState {
-  let at = -1;
-  for (let i = state.entries.length - 1; i >= 0; i--) {
-    if (state.entries[i].live && state.entries[i].kind === kind) {
-      at = i;
-      break;
-    }
-  }
-  if (at < 0) return state;
-  const entries = state.entries.map((e, i) => (i === at ? { ...e, live: false } : e));
-  return { ...state, entries };
+  const entry = state.entries.find((e) => e.kind === kind);
+  if (!entry) return state;
+  return {
+    ...state,
+    entries: state.entries.filter((e) => e !== entry),
+    closedSelectionThrough: kind === "sel" ? entry.index : state.closedSelectionThrough,
+  };
 }
 
 export interface PopResult {
@@ -100,23 +105,21 @@ export interface PopResult {
 export function popTo(state: BackState, index: number, marker: unknown, hasSelection: boolean): PopResult {
   const back = index < state.index;
   const popped = state.entries.filter((e) => e.index > index).sort((a, b) => b.index - a.index);
-  const undo = popped.filter((e) => e.live).map((e) => e.kind);
-  let entries = state.entries.filter((e) => e.index <= index);
-  let landed = entries.find((e) => e.index === index);
-  if (!landed && isOverlayKind(marker)) {
-    const liveSel = marker === "sel" && hasSelection && !undo.includes("sel") && !entries.some((e) => e.live && e.kind === "sel");
-    landed = { kind: marker, index, live: liveSel };
-    entries = [...entries, landed];
-  }
-  // A back press that closed nothing visible -- it only popped entries the
-  // UI had already closed, or landed on one -- goes back again, so one
-  // press always does something: closes the next live overlay, or leaves
-  // the map.
-  const skipBack = back && undo.length === 0 && (popped.length > 0 || (!!landed && !landed.live));
-  return { state: { index, entries }, undo, skipBack };
+  const undo = popped.map((e) => e.kind);
+  const entries = state.entries.filter((e) => e.index <= index);
+  const overlay = isOverlayKind(marker);
+  const liveSel = marker === "sel" && hasSelection && !undo.includes("sel") &&
+    !entries.some((e) => e.kind === "sel") && index > (state.closedSelectionThrough ?? -1);
+  if (liveSel) entries.push({ kind: "sel", index });
+  // After a UI close, the history marker is enough to skip the old entry.
+  // Remember the marker of the page we left as well, in case the page we
+  // land on is live or has no marker.
+  const landedDead = overlay && !entries.some((e) => e.index === index);
+  const skipBack = back && undo.length === 0 && (state.overlay || landedDead);
+  return { state: { ...state, index, overlay, entries }, undo, skipBack };
 }
 
 /** Whether any overlay is live -- i.e. whether back stays on the map. */
 export function hasLiveOverlay(state: BackState): boolean {
-  return state.entries.some((e) => e.live);
+  return state.entries.length > 0;
 }

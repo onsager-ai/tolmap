@@ -5,7 +5,8 @@
 // deterministic: no DOM here (like map/graph.ts), so the
 // selection/aggregation half can be exercised from a plain Node script the
 // same way check-district-colours.ts exercises colour.ts.
-import type { District, MapDocument } from "@/types";
+import type { MapDocument } from "@/types";
+import type { Bounds } from "./districtViewport";
 import { D_, districtClass, districtWorldArea } from "./geometry";
 
 type Pt = [number, number];
@@ -106,12 +107,15 @@ export function districtRadius(area: number): number {
  * a list of one or more closed polygons -- a district can be several
  * disjoint blobs)? Ported directly from the prototype's `inRings`. */
 export function inRings(p: Pt, rings: Pt[][]): boolean {
+  const [x, y] = p;
   let c = false;
-  for (const r of rings) {
-    for (let a = 0, b = r.length - 1; a < r.length; b = a++) {
-      const [xi, yi] = r[a];
-      const [xj, yj] = r[b];
-      if (yi > p[1] !== yj > p[1] && p[0] < ((xj - xi) * (p[1] - yi)) / (yj - yi) + xi) c = !c;
+  for (const ring of rings) {
+    let prev = ring[ring.length - 1];
+    for (let i = 0; i < ring.length; i++) {
+      const next = ring[i];
+      if ((next[1] > y) !== (prev[1] > y) &&
+          x < ((prev[0] - next[0]) * (y - next[1])) / (prev[1] - next[1]) + next[0]) c = !c;
+      prev = next;
     }
   }
   return c;
@@ -173,39 +177,34 @@ export interface RoadGeom {
   hitD: string;
 }
 
-/** `k`: current world->screen scale -- needed to convert the two world-space
- * fallback/mouth radii (`raWorld`/`rbWorld`, from `districtRadius`) into the
- * screen-px flare this ribbon's ends actually use. `widthPx` is the
- * ribbon's OWN constant on-screen width (already computed by the caller
- * from flow/maxFlow, see MapRenderer) -- everything in this function after
- * that is screen-space geometry; `k` never touches point positions
- * (`toScreen` does that), only the two radii. */
-export function buildRoadGeom(opts: {
-  a: Pt;
-  b: Pt;
-  ringsA: Pt[][];
-  ringsB: Pt[][];
+export interface RoadEnds {
+  p0: Pt;
+  p1: Pt;
   raWorld: number;
   rbWorld: number;
+}
+
+export function roadEnds(a: Pt, b: Pt, ringsA: Pt[][], ringsB: Pt[][], raWorld: number, rbWorld: number): RoadEnds {
+  return { p0: exitPt(a, b, ringsA, raWorld), p1: exitPt(b, a, ringsB, rbWorld), raWorld, rbWorld };
+}
+
+function controlPoint(p0: Pt, p1: Pt): Pt {
+  // Bend by 12% of the chord length, to the left of its direction.
+  const dx = p1[0] - p0[0];
+  const dy = p1[1] - p0[1];
+  return [(p0[0] + p1[0]) / 2 - dy * 0.12, (p0[1] + p1[1]) / 2 + dx * 0.12];
+}
+
+/** Only the ribbon width is specified in screen pixels. Its endpoints and
+ * bend are world positions, with the mouth radii scaled into screen pixels. */
+export function buildRoadGeom(opts: RoadEnds & {
   widthPx: number;
   bothDirections: boolean;
   k: number;
   toScreen: (p: Pt) => Pt;
 }): RoadGeom {
-  const { a, b, ringsA, ringsB, raWorld, rbWorld, widthPx, bothDirections, k, toScreen } = opts;
-  const p0 = exitPt(a, b, ringsA, raWorld);
-  const p1 = exitPt(b, a, ringsB, rbWorld);
-  // Quadratic bezier control point: the chord's midpoint, offset
-  // perpendicular by 0.12x the chord's own length (spec) -- computed in
-  // WORLD space. The world->screen transform here is an isotropic scale
-  // plus translate (no rotation, no shear), so a ratio computed in world
-  // space (this offset, and every tangent/normal direction below) survives
-  // unchanged into screen space; only ABSOLUTE lengths (the ribbon's width)
-  // need to be screen-space quantities, which is why `widthPx` is supplied
-  // directly rather than derived from a world-space stroke width.
-  const dx = p1[0] - p0[0];
-  const dy = p1[1] - p0[1];
-  const c: Pt = [(p0[0] + p1[0]) / 2 - dy * 0.12, (p0[1] + p1[1]) / 2 + dx * 0.12];
+  const { p0, p1, raWorld, rbWorld, widthPx, bothDirections, k, toScreen } = opts;
+  const c = controlPoint(p0, p1);
 
   const raPx = raWorld * k;
   const rbPx = rbWorld * k;
@@ -291,28 +290,32 @@ export function buildRoadGeom(opts: {
  * pairs and compute world-space radii ONCE per document -- see
  * MapRenderer.loadDocument's own comment for why per-document work never
  * repeats per paint(). */
-export interface RoadPlan {
-  a: number;
-  b: number;
-  ab: number;
-  ba: number;
-  total: number;
-  raWorld: number;
-  rbWorld: number;
+export interface RoadPlan extends DistrictFlow, RoadEnds {
+  bounds: Bounds;
 }
 
 /** Called once per document (loadDocument): picks which district pairs get
- * a road and precomputes their world-space mouth radii. */
+ * a road and precomputes their world-space ends and bounds. */
 export function buildRoadPlan(doc: MapDocument, flows = aggregateDistrictFlows(doc)): RoadPlan[] {
   return selectRoadPairs(flows).map((f) => planRoad(doc, f));
 }
 
-/** One pair's plan, also used for a debt-lens cycle pair that the selection
- * above left out (issue #348). */
+/** Also used for a debt-lens cycle pair outside the default plan (#348). */
 export function planRoad(doc: MapDocument, f: DistrictFlow): RoadPlan {
+  const a = doc.districts[f.a];
+  const b = doc.districts[f.b];
+  const ends = roadEnds(a.c, b.c, a.blob, b.blob,
+    districtRadius(districtWorldArea(a)), districtRadius(districtWorldArea(b)));
+  const { p0, p1 } = ends;
+  // A quadratic stays inside its control polygon. Include both bends since
+  // a lens cut can reverse the direction chosen by import counts.
+  const c0 = controlPoint(p0, p1);
+  const c1 = controlPoint(p1, p0);
   return {
-    ...f,
-    raWorld: districtRadius(districtWorldArea(doc.districts[String(f.a)] as District)),
-    rbWorld: districtRadius(districtWorldArea(doc.districts[String(f.b)] as District)),
+    ...f, ...ends,
+    bounds: [
+      Math.min(p0[0], p1[0], c0[0], c1[0]), Math.min(p0[1], p1[1], c0[1], c1[1]),
+      Math.max(p0[0], p1[0], c0[0], c1[0]), Math.max(p0[1], p1[1], c0[1], c1[1]),
+    ],
   };
 }
