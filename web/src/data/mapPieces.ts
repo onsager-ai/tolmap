@@ -146,7 +146,7 @@ export function usePersonalMap(
     retryDistrict: (district: number) => details[ids.indexOf(district)]?.refetch(),
     retrySelection: detail?.refetch ?? find.refetch,
     symbols: pieces?.symbols,
-    selectionPending: !whole.data && !!file && (find.isFetching || detail?.isFetching),
+    selectionPending: !whole.data && !!file && (find.isFetching || detail?.isFetching === true),
     selectionError: whole.data ? null : detail?.error ?? find.error,
     whole: !!whole.data,
   };
