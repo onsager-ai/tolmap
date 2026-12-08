@@ -1069,6 +1069,8 @@ fn read_piece(
                 if piece.district != district || !piece.fits(&overview) {
                     return Err(ApiError::not_found("saved map piece unavailable"));
                 }
+                let mut piece = piece;
+                piece.symbols = None;
                 MapPiece::District(Box::new(piece))
             }
         });
@@ -1094,7 +1096,11 @@ fn read_piece(
                 } else {
                     None
                 };
-            MapPiece::District(Box::new(map_pieces::district(&doc, district, symbols)))
+            MapPiece::District(Box::new(map_pieces::district(
+                &doc,
+                district,
+                symbols.as_ref(),
+            )))
         }
         MapPieceQuery::Search { .. } => unreachable!("handled before reading the legacy map"),
     })
