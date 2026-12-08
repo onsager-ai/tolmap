@@ -70,7 +70,7 @@ interface MapCanvasProps {
   insets: FrameInsets;
   chromeLayoutKey?: string;
   callbacks: MapRendererCallbacks;
-  onFirstPaint(): void;
+  onFirstPaint?: () => void;
   handleRef?: React.Ref<MapCanvasHandle>;
 }
 
@@ -189,7 +189,7 @@ export function MapCanvas({
       else if (next.selD != null) renderer.panToDistrict(next.selD, false);
       rendered.current = { state: next, chromeLayoutKey };
       for (const move of moves) move(renderer);
-      onFirstPaint();
+      onFirstPaint?.();
     };
     const frame = requestAnimationFrame(open);
     return () => {

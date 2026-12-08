@@ -386,7 +386,8 @@ try {
   streaming.schedule(() => streamed.push("superseded"));
   streaming.schedule(() => streamed.push("latest"));
   assert.equal(frames.size, 0, "the burst waits for its single timer");
-  const runTimer = pendingStreamTimer!;
+  const runTimer = pendingStreamTimer as (() => void) | undefined;
+  assert.ok(runTimer);
   pendingStreamTimer = undefined;
   timestamp = 80;
   runTimer();

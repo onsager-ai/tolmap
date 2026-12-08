@@ -4,7 +4,7 @@ import { cutRoads, isDebtLens } from "@/lens/debt";
 import { LensWalkthrough, walkthroughHop, walkthroughStep } from "@/lens/LensWalkthrough";
 import type { LensTarget } from "@bindings/LensTarget";
 import { ComparisonPanel, useComparison } from "@/comparison/ComparisonPanel";
-import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Component, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useNavigate, useParams, useRouter, useSearch } from "@tanstack/react-router";
 import { useCatalogue, useMapDocument, useDistrictSymbolsMap } from "@/data/queries";
 import { usePersonalMap, usePersonalOverview } from "@/data/mapPieces";

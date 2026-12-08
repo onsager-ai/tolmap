@@ -1270,6 +1270,7 @@ export class MapRenderer {
     if (releaseDetail) {
       this.gSymRefs = null;
       if (this.HOVER) this.clearHover();
+      if (this.gRoadsFade) this.gRoadsFade.style.opacity = "";
       this.clearOverviewDistrictHighlight();
       if (this.detailLayer) this.detailLayer.textContent = "";
       this.keyElements.clear();
@@ -2592,7 +2593,7 @@ export class MapRenderer {
     if (!previous || !this.redrawSymbolDetail || previous.districtSymbols === state.districtSymbols ||
         this.previewing || this.hoverKey?.startsWith("hs:") ||
         this.k !== this.drawnK || this.tx !== this.drawnTx || this.ty !== this.drawnTy) return false;
-    const keys = Object.keys(state) as (keyof MapRenderState)[];
+    const keys = [...Object.keys(previous), ...Object.keys(state)] as (keyof MapRenderState)[];
     if (keys.some(key => key !== "districtSymbols" && previous[key] !== state[key])) return false;
     return this.redrawSymbolDetail();
   }
