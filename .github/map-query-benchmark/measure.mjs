@@ -378,15 +378,17 @@ const geometryModes = [
 ];
 
 async function geometryAndSelection(page, phone, origin, info, mode, query, step) {
-  const wholePath = `/api/maps/snapshot/${info.snapshot}`;
-  step("navigate and await whole-map headers");
-  const [whole] = await Promise.all([
-    page.waitForResponse(response => new URL(response.url()).pathname === wholePath && response.ok()),
-    page.goto(`${origin}/snapshot/${info.snapshot}${query}`, { waitUntil: "commit" }),
-  ]);
-  step("await whole-map body");
-  const finished = await whole.finished();
-  assert.equal(finished, null, "the whole map response did not finish");
+  step("navigate to saved view");
+  await page.goto(`${origin}/snapshot/${info.snapshot}${query}`, { waitUntil: "commit" });
+  step("await decoded whole-map transfer");
+  // Check completed transfers in the viewer. The first response with OK
+  // headers can still be canceled, leaving Playwright's finished() pending.
+  const wholeUrl = `${origin}/api/maps/snapshot/${info.snapshot}`;
+  const transfer = await page.waitForFunction(url =>
+    performance.getEntriesByName(url, "resource")
+      .find(entry => entry.responseStatus === 200 && entry.decodedBodySize > 0)?.decodedBodySize,
+    wholeUrl);
+  const wholeMapBytes = await transfer.jsonValue();
   const geometry = page.locator(fileGeometry);
   step("await file geometry");
   await geometry.first().waitFor({ state: "attached" });
@@ -424,9 +426,9 @@ async function geometryAndSelection(page, phone, origin, info, mode, query, step
     await page.locator('[data-sheet-card="file"] [data-link-counts]').waitFor({ state: "visible" });
     const selected = new URL(page.url()).searchParams.get("file");
     assert(selected, "second footprint tap did not select a file");
-    return { signature, rows: rows.length, colorCount, selected: createHash("sha256").update(selected).digest("hex") };
+    return { signature, rows: rows.length, colorCount, wholeMapBytes, selected: createHash("sha256").update(selected).digest("hex") };
   }
-  return { signature, rows: rows.length, colorCount };
+  return { signature, rows: rows.length, colorCount, wholeMapBytes };
 }
 
 async function detailRecovery(page, phone, info, target, file, step) {
