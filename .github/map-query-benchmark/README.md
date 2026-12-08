@@ -100,3 +100,37 @@ Brotli, and gzip, verify equal decoded bytes and the response cache headers, and
 record CPU and body size by encoding. Identity includes file read, validation,
 and serialization. Top-level decoded field sizes indicate which district data
 accounts for the transfer independently of the encoder.
+
+## Viewer performance gate
+
+The `perf` phase runs one fresh Chromium profile per viewport against
+the candidate viewer on loopback. It selects T3 Code at
+`4b8199987cb63f82912b8f3dbe9de6a96cdb057b` (7,899 mapped files) for the
+zoom and memory regression. If the T3 Code case is absent, it uses the case
+with the most mapped files. Browser caches start cold. The server and OS
+caches may be warm from the earlier phases. Neither profile shapes network
+traffic.
+
+| Profile | Viewport | CPU | Usable overview | FPS per gesture |
+| --- | --- | --- | --- | --- |
+| Desktop | 1440 × 900 | 1× | < 3,000 ms | ≥ 50 |
+| Phone | 390 × 844 | 4× CDP throttle | < 5,000 ms | ≥ 30 |
+
+Overview timing ends at a hittable district with fonts loaded and no file
+geometry. Both profiles wheel-zoom around district 0, pan with mouse or
+touch input, and use Fit map to zoom out. Each gesture must have fewer than
+5% of animation-frame intervals over 50 ms. The longest observed main-thread
+task from navigation through the interaction phases must be at most 200 ms.
+The first file footprints must appear within 1,000 ms of the first settled
+frame. The phase reports frame histograms and completed same-origin transfer
+bytes and request counts for each stage.
+
+The phone's sampled JS heap and the renderer's peak RSS must each stay below
+300 MB. CDP samples heap at interaction boundaries. Linux `/proc` supplies
+the browser's renderer RSS and its high-water mark when available. After
+forced GC, the fitted overview must use less heap than the zoomed map after
+forced GC. The benchmark then opens the key-file detail of five distinct
+districts from the index and returns to the fitted overview after each.
+Post-GC samples may grow by at most 10 MB of heap and 50 DOM or SVG nodes
+over the pre-cycle sample. The gate also rejects increases after every
+closure across the five samples, ignoring heap steps of 256 KiB or less.

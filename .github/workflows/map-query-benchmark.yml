@@ -3,6 +3,12 @@ name: Measure the personal map query backend
 on:
   pull_request:
     branches: [main]
+    paths:
+      - 'web/src/**'
+      - 'src/map_pieces.rs'
+      - 'src/service/personal_web.rs'
+      - '.github/map-query-benchmark/**'
+      - '.github/workflows/map-query-benchmark.yml'
 
 concurrency:
   group: map-query-benchmark-${{ github.event.pull_request.number }}
@@ -15,8 +21,7 @@ jobs:
   measure:
     if: >-
       ${{ github.repository == 'onsager-ai/tolmap' && !github.event.repository.private
-          && github.event.pull_request.head.repo.full_name == github.repository
-          && github.head_ref == 't3/benchmark-geometry-timeout' }}
+          && github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     env:
@@ -143,10 +148,13 @@ jobs:
           export TOLMAP_CLK_TCK="$(getconf CLK_TCK)"
           latency_status=0
           parity_status=0
+          perf_status=0
           timeout --kill-after=2s 700s node .github/map-query-benchmark/measure.mjs http://127.0.0.1:8878 "$root" "$server" http://127.0.0.1:8879 latency || latency_status=$?
           timeout --kill-after=2s 300s node .github/map-query-benchmark/measure.mjs http://127.0.0.1:8878 "$root" "$server" http://127.0.0.1:8879 parity || parity_status=$?
-          printf '\nLatency exit status **%s**. Parity exit status **%s**.\n' "$latency_status" "$parity_status" | tee -a "$GITHUB_STEP_SUMMARY"
-          test "$latency_status" = 0 && test "$parity_status" = 0
+          timeout --kill-after=2s 600s node .github/map-query-benchmark/measure.mjs http://127.0.0.1:8878 "$root" "$server" http://127.0.0.1:8879 perf || perf_status=$?
+          printf '\nLatency exit status **%s**. Parity exit status **%s**. Perf exit status **%s**.\n' \
+            "$latency_status" "$parity_status" "$perf_status" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$latency_status" = 0 && test "$parity_status" = 0 && test "$perf_status" = 0
       - name: Delete runner-only source, maps, browser profiles and logs
         if: always()
         run: rm -rf -- "$RUNNER_TEMP/query-benchmark"

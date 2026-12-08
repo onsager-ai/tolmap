@@ -11,7 +11,7 @@ import { brotliDecompressSync, gunzipSync } from "node:zlib";
 
 const { chromium } = createRequire(new URL("../../web/package.json", import.meta.url))("playwright");
 const [base, root, serverPid, mainBase, mode] = process.argv.slice(2);
-assert(["latency", "parity"].includes(mode), "expected latency or parity mode");
+assert(["latency", "parity", "perf"].includes(mode), "expected latency, parity or perf mode");
 // GNU timeout sends TERM first. Exiting runs Playwright's synchronous
 // process-tree cleanup before timeout can send KILL.
 process.once("SIGTERM", () => process.exit(124));
@@ -126,6 +126,21 @@ function observe(cdp) {
   return {
     phase(next) { stage = next; last = performance.now(); },
     started(route) { return [...rows.values()].filter(row => row.route === route).length; },
+    totals() {
+      const phases = {};
+      for (const row of rows.values()) {
+        if (!row.local) continue;
+        const phase = phases[row.stage] ??= { requests: 0, completed: 0, wireBytes: 0, partialBodyBytes: 0 };
+        phase.requests++;
+        if (row.wire != null) {
+          phase.completed++;
+          phase.wireBytes += row.wire;
+        } else {
+          phase.partialBodyBytes += row.dataBytes;
+        }
+      }
+      return phases;
+    },
     async settle() {
       const deadline = performance.now() + 8000;
       while (performance.now() < deadline) {
@@ -211,7 +226,7 @@ function abortBrowserPhase(error, visit) {
   process.exit(1);
 }
 
-async function withBrowser(profile, disk, run, { origin = "candidate", progress, throttle = true } = {}) {
+async function withBrowser(profile, disk, run, { origin = "candidate", progress, throttle = true, perf = false } = {}) {
   const phone = profile.width === 390;
   let context;
   let stage;
@@ -224,13 +239,13 @@ async function withBrowser(profile, disk, run, { origin = "candidate", progress,
     context = await chromium.launchPersistentContext(disk, {
       timeout: 30_000,
       viewport: { width: profile.width, height: profile.height }, isMobile: phone, hasTouch: phone,
-      colorScheme: "light", reducedMotion: "reduce", serviceWorkers: "block",
+      colorScheme: "light", reducedMotion: perf ? "no-preference" : "reduce", serviceWorkers: "block",
       args: ["--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"],
     });
     step("configure Chromium");
     const page = context.pages()[0];
     page.setDefaultTimeout(35_000);
-    await page.addInitScript(() => {
+    await page.addInitScript(perf ? installPerfRecorder : () => {
       const startup = { firstMs: null, bootSeen: false, gapFrames: 0 };
       window.tolmapStartupMeasurement = startup;
       const frame = now => {
@@ -264,7 +279,7 @@ async function withBrowser(profile, disk, run, { origin = "candidate", progress,
     }
     const { product } = await cdp.send("Browser.getVersion");
     step("exercise viewer");
-    const result = await run(page, trace, phone, step);
+    const result = await run(page, trace, phone, step, cdp);
     assert.deepEqual(errors, [], "viewer raised a JavaScript error");
     return { ...result, chromium: product };
   };
@@ -700,6 +715,363 @@ async function measureLatency() {
   }
 }
 
+const perfProfiles = [
+  { name: "desktop", width: 1440, height: 900, cpu: 1, overviewMs: 3000, fps: 50 },
+  { name: "phone", width: 390, height: 844, cpu: 4, overviewMs: 5000, fps: 30 },
+];
+const footprints = "svg.map-svg [data-footprint-district]";
+const MB = 1_000_000;
+
+function installPerfRecorder() {
+  const tasks = [];
+  const record = entries => tasks.push(...entries.map(({ startTime, duration }) => ({ startTime, duration })));
+  const observer = new PerformanceObserver(list => record(list.getEntries()));
+  observer.observe({ type: "longtask", buffered: true });
+  const perf = window.tolmapPerf = {
+    gesture: null,
+    longTasks() {
+      record(observer.takeRecords());
+      return tasks;
+    },
+  };
+  function frame(now) {
+    const g = perf.gesture;
+    if (g) {
+      if (g.lastFrame != null && g.settledMs == null) g.intervals.push(now - g.lastFrame);
+      g.lastFrame = now;
+      if (document.querySelector("svg.map-svg.previewing")) {
+        g.previewSeen = true;
+        g.settledMs = null;
+        g.detailMs = null;
+      } else if (g.previewSeen) {
+        g.settledMs ??= performance.now();
+        if (g.watchDetail && g.detailMs == null) {
+          const footprint = document.querySelector("svg.map-svg [data-footprint-district]");
+          if (footprint) {
+            g.detailMs = performance.now();
+            g.detailDistrict = Number(footprint.getAttribute("data-footprint-district"));
+          }
+        }
+      }
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+
+async function startPerfGesture(page, watchDetail = false) {
+  return page.evaluate(watchDetail => {
+    window.tolmapPerf.gesture = { intervals: [], watchDetail };
+    return performance.now();
+  }, watchDetail);
+}
+
+async function endPerfGesture(page) {
+  const settled = await page.waitForFunction(() => window.tolmapPerf.gesture.settledMs);
+  await settled.dispose();
+  return page.evaluate(() => {
+    const { settledMs, intervals } = window.tolmapPerf.gesture;
+    return { settledMs, intervals };
+  });
+}
+
+async function procText(pid, file) {
+  try {
+    return await readFile(`/proc/${pid}/${file}`, "utf8");
+  } catch (error) {
+    if (!["ENOENT", "ESRCH", "EACCES", "EPERM"].includes(error.code)) throw error;
+    return "";
+  }
+}
+
+async function processChildren(pid) {
+  const children = (await procText(pid, `task/${pid}/children`)).trim().split(/\s+/).filter(Boolean);
+  return [...children, ...(await Promise.all(children.map(processChildren))).flat()];
+}
+
+async function rendererPids(disk) {
+  // Each disposable profile owns one browser and page. Follow Chromium's
+  // zygote children so RSS excludes the browser, GPU and service processes.
+  const children = await processChildren(process.pid);
+  const commands = await Promise.all(children.map(pid => procText(pid, "cmdline")));
+  const browser = children[commands.findIndex(cmd => cmd.split("\0").includes(`--user-data-dir=${disk}`))];
+  if (!browser) return [];
+  const descendants = await processChildren(browser);
+  const rendererCommands = await Promise.all(descendants.map(pid => procText(pid, "cmdline")));
+  return descendants.filter((_, i) => rendererCommands[i].split("\0").includes("--type=renderer"));
+}
+
+async function perfMemory(page, cdp, pids, collect = false) {
+  if (collect) await cdp.send("HeapProfiler.collectGarbage");
+  const { metrics } = await cdp.send("Performance.getMetrics");
+  const heapBytes = metrics.find(({ name }) => name === "JSHeapUsedSize")?.value;
+  assert(Number.isFinite(heapBytes) && heapBytes > 0, "CDP did not report JSHeapUsedSize");
+  const { nodes: domNodes } = await cdp.send("Memory.getDOMCounters");
+  const svgNodes = await page.locator("svg.map-svg *").count();
+  const statuses = await Promise.all(pids.map(pid => procText(pid, "status")));
+  const maxKiB = key => {
+    const values = statuses.flatMap(status => {
+      const match = new RegExp(`^${key}:\\s+(\\d+)`, "m").exec(status);
+      return match ? [Number(match[1])] : [];
+    });
+    return values.length ? Math.max(...values) : null;
+  };
+  return { heapBytes, domNodes, svgNodes, rendererRssKiB: maxKiB("VmRSS"), rendererHwmKiB: maxKiB("VmHWM") };
+}
+
+async function panPerf(page, cdp, phone, { x, y }, width) {
+  const distance = x < width / 2 ? 64 : -64;
+  const pointer = (type, x) => cdp.send("Input.dispatchTouchEvent", {
+    type, touchPoints: type === "touchEnd" ? [] : [{ x, y, id: 1 }],
+  });
+  if (phone) await pointer("touchStart", x);
+  else await page.mouse.down();
+  for (let i = 1; i <= 12; i++) {
+    const next = x + distance * i / 12;
+    if (phone) await pointer("touchMove", next);
+    else await page.mouse.move(next, y);
+    await delay(25);
+  }
+  if (phone) await pointer("touchEnd");
+  else await page.mouse.up();
+}
+
+async function perfOverview(page) {
+  await page.locator("svg.map-svg path.hit[data-k^='d:']").first().waitFor({ state: "visible" });
+  await page.locator(fileGeometry).first().waitFor({ state: "detached" });
+}
+
+async function perfVisit(page, trace, phone, step, cdp, info, profile, disk) {
+  page.setDefaultTimeout(12_000);
+  await cdp.send("Performance.enable");
+  await cdp.send("HeapProfiler.enable");
+  if (phone) await cdp.send("Emulation.setCPUThrottlingRate", { rate: profile.cpu });
+  const windows = [];
+  const gestures = {};
+  const memory = {};
+  const finishWindow = async (name, start) => {
+    await trace.settle();
+    windows.push([name, start, await page.evaluate(() => performance.now())]);
+  };
+
+  step("render a usable overview");
+  trace.phase("overview");
+  const start = performance.now();
+  await visit(page, info);
+  // Reuse the baseline district and verify its hit target with fonts loaded.
+  const anchor = (await hitTargets(page, { [target]: info.districts[target] }))[target];
+  await perfOverview(page);
+  const overviewMs = performance.now() - start;
+  await finishWindow("overview", 0);
+  const pids = await rendererPids(disk);
+  memory.overview = await perfMemory(page, cdp, pids);
+
+  step("zoom in and wait for settled footprints");
+  trace.phase("zoom-in");
+  await page.mouse.move(anchor.x, anchor.y);
+  const zoomStart = await startPerfGesture(page, true);
+  // Real wheel input on both viewports, as in check-view-stability.mjs.
+  // Keep the target under the pointer and get past the detail fetch gate.
+  for (let i = 0; i < 11; i++) {
+    await page.mouse.wheel(0, -160);
+    await delay(25);
+  }
+  gestures.zoomIn = await endPerfGesture(page);
+  const detail = await page.waitForFunction(() => {
+    const { detailMs, settledMs, detailDistrict } = window.tolmapPerf.gesture;
+    return detailMs != null && { delayMs: detailMs - settledMs, district: detailDistrict };
+  });
+  const detailRender = await detail.jsonValue();
+  await detail.dispose();
+  await finishWindow("zoom-in", zoomStart);
+  memory.zoomed = await perfMemory(page, cdp, pids);
+
+  step("pan the detailed map");
+  trace.phase("pan");
+  const panStart = await startPerfGesture(page);
+  await panPerf(page, cdp, phone, anchor, profile.width);
+  gestures.pan = await endPerfGesture(page);
+  await finishWindow("pan", panStart);
+  await page.locator(footprints).first().waitFor({ state: "attached" });
+  memory.panned = await perfMemory(page, cdp, pids);
+  memory.zoomedCollected = await perfMemory(page, cdp, pids, true);
+
+  step("zoom out to the fitted overview");
+  trace.phase("zoom-out");
+  const fit = page.getByRole("button", { name: "Fit map", exact: true });
+  const zoomOutStart = await startPerfGesture(page);
+  await button(fit, phone);
+  gestures.zoomOut = await endPerfGesture(page);
+  await perfOverview(page);
+  await finishWindow("zoom-out", zoomOutStart);
+  const longTasks = await page.evaluate(windows => {
+    const tasks = window.tolmapPerf.longTasks();
+    return Object.fromEntries(windows.map(([name, start, end]) => {
+      const durations = tasks.filter(task => task.startTime >= start && task.startTime <= end).map(task => task.duration);
+      return [name, { count: durations.length, maxMs: Math.max(0, ...durations) }];
+    }));
+  }, windows);
+  memory.returned = await perfMemory(page, cdp, pids);
+  memory.returnedCollected = await perfMemory(page, cdp, pids, true);
+
+  const cycles = [];
+  const card = page.locator('[data-sheet-card="district"]');
+  const rows = page.locator("[data-district-index-row]");
+  // The index lists large districts first and stays usable even when fewer
+  // than five district labels fit on the phone's map.
+  const districts = await rows.evaluateAll((rows, names) => rows
+    .map(row => row.getAttribute("data-district-index-row"))
+    .filter(id => Object.hasOwn(names, id)).slice(0, 5), info.districts);
+  assert.equal(new Set(districts).size, 5, "expected five distinct districts in the overview index");
+  for (const [index, district] of districts.entries()) {
+    step(`open and close district ${index + 1} of 5`);
+    trace.phase(`cycle-${index + 1}`);
+    if (phone) await button(page.locator("[data-sheet-grabber]"), phone);
+    const row = page.locator(`[data-district-index-row="${district}"]`);
+    await button(phone ? row.getByRole("button").first() : row, phone);
+    await page.waitForURL(url => url.searchParams.get("d") === district);
+    await card.waitFor({ state: "visible" });
+    if (phone) await button(card.getByRole("button", { name: "Details", exact: true }), phone);
+    const files = card.locator("[data-district-files-toggle]");
+    // Desktop remembers the expanded disclosure across district cards.
+    if (await files.getAttribute("aria-expanded") === "false") await button(files, phone);
+    await card.locator("[data-district-key-file]").first().waitFor({ state: "visible" });
+    const opened = await perfMemory(page, cdp, pids);
+    await button(phone ? card.getByRole("button", { name: "Clear selection", exact: true })
+      : page.getByRole("button", { name: "Back one card", exact: true }), phone);
+    await page.waitForURL(url => !url.searchParams.has("d"));
+    await card.waitFor({ state: "hidden" });
+    await startPerfGesture(page);
+    await button(fit, phone);
+    await endPerfGesture(page);
+    await page.evaluate(() => { window.tolmapPerf.gesture = null; });
+    await perfOverview(page);
+    await trace.settle();
+    cycles.push({ district: Number(district), opened, closed: await perfMemory(page, cdp, pids, true) });
+  }
+  return { overviewMs, detailRender, gestures, longTasks, memory, cycles, network: trace.totals() };
+}
+
+function frameSummary(intervals) {
+  const total = intervals.reduce((sum, ms) => sum + ms, 0);
+  const histogram = { le16_7: 0, le33_4: 0, le50: 0, le100: 0, gt100: 0 };
+  for (const ms of intervals) {
+    if (ms <= 16.7) histogram.le16_7++;
+    else if (ms <= 33.4) histogram.le33_4++;
+    else if (ms <= 50) histogram.le50++;
+    else if (ms <= 100) histogram.le100++;
+    else histogram.gt100++;
+  }
+  return { frames: intervals.length, fps: total ? intervals.length * 1000 / total : 0,
+    over50Share: total ? (histogram.le100 + histogram.gt100) / intervals.length : null, histogram };
+}
+
+function maxSample(samples, key) {
+  const values = samples.map(sample => sample[key]).filter(value => value != null);
+  return values.length ? Math.max(...values) : null;
+}
+
+async function measurePerf() {
+  // T3 Code is the incident pin even though Magpie has slightly more mapped files.
+  const info = cases.find(({ name }) => name === "t3code") ?? [...cases].sort((a, b) => b.mappedFiles - a.mappedFiles)[0];
+  assert(info, "no prepared map case for the perf gate");
+  const inputs = JSON.parse(await readFile(join(root, "inputs.json"), "utf8"));
+  const commit = inputs.find(({ name }) => name === info.name)?.commit;
+  assert(commit, "perf fixture has no recorded source pin");
+  const rows = [];
+  for (const profile of perfProfiles) {
+    const id = { map: info.name, commit, files: info.mappedFiles, profile: profile.name,
+      viewport: { width: profile.width, height: profile.height }, cpuThrottle: profile.cpu };
+    const failures = [];
+    try {
+      const { gestures, cycles, memory, longTasks, ...metrics } = await disposable(disk =>
+        withBrowser(profile, disk, (page, trace, phone, step, cdp) => perfVisit(page, trace, phone, step, cdp, info, profile, disk),
+          { throttle: false, perf: true }));
+      const frames = Object.fromEntries(Object.entries(gestures).map(([name, { intervals }]) => [name, frameSummary(intervals)]));
+      const peakLongTaskMs = Math.max(...Object.values(longTasks).map(({ maxMs }) => maxMs));
+      const samples = [...Object.values(memory), ...cycles.flatMap(({ opened, closed }) => [opened, closed])];
+      const peakHeapBytes = maxSample(samples, "heapBytes");
+      const peakRendererRssKiB = maxSample(samples, "rendererRssKiB");
+      const peakRendererHwmKiB = maxSample(samples, "rendererHwmKiB");
+      const check = (pass, label, actual, budget) => {
+        if (!pass) failures.push(`${label} was ${actual}; expected ${budget}`);
+      };
+      check(metrics.overviewMs < profile.overviewMs, "cold usable overview (ms)", round(metrics.overviewMs), `< ${profile.overviewMs}`);
+      for (const [name, { fps, over50Share }] of Object.entries(frames)) {
+        check(fps >= profile.fps, `${name} (fps)`, round(fps), `>= ${profile.fps}`);
+        check(over50Share != null && over50Share < 0.05, `${name} frames >50 ms (%)`,
+          over50Share == null ? "no frames" : round(over50Share * 100), "< 5");
+      }
+      check(peakLongTaskMs <= 200, "longest main-thread task (ms)", peakLongTaskMs, "<= 200");
+      check(metrics.detailRender.delayMs <= 1000, "settle to file footprints (ms)", round(metrics.detailRender.delayMs), "<= 1000");
+      if (profile.name === "phone") {
+        check(peakHeapBytes < 300 * MB, "peak sampled JS heap (MB)", round(peakHeapBytes / MB), "< 300");
+        const rssPeak = peakRendererHwmKiB ?? peakRendererRssKiB;
+        if (rssPeak != null) check(rssPeak * 1024 < 300 * MB, "peak renderer RSS (MB)", round(rssPeak * 1024 / MB), "< 300");
+      }
+      check(memory.returnedCollected.heapBytes < memory.zoomedCollected.heapBytes, "post-GC overview heap (bytes)",
+        memory.returnedCollected.heapBytes, `< post-GC zoomed heap (${memory.zoomedCollected.heapBytes})`);
+
+      const closed = cycles.map(({ closed }) => closed);
+      const growth = {};
+      for (const [key, limit, noise] of [["heapBytes", 10 * MB, 256 * 1024], ["domNodes", 50, 0], ["svgNodes", 50, 0]]) {
+        const samples = closed.map(sample => sample[key]);
+        const delta = Math.max(...samples) - memory.returnedCollected[key];
+        const monotonic = samples.slice(1).every((value, i) => value - samples[i] > noise);
+        growth[key] = { delta, monotonic };
+        check(delta <= limit, `closed district ${key} growth`, delta, `<= ${limit}`);
+        if (monotonic) failures.push(`closed district ${key} grew at every cycle: ${samples.join(", ")}`);
+      }
+      rows.push({ ...id, ...metrics, frames, cycles, memory, longTasks, peakLongTaskMs, peakHeapBytes, peakRendererRssKiB,
+        peakRendererHwmKiB, growth, failures });
+    } catch (error) {
+      const failure = failureDetails(error);
+      failures.push(`${failure.stage ?? "run benchmark"}: ${failure.reason}`);
+      rows.push({ ...id, failures });
+    }
+    report("perf", rows.at(-1));
+  }
+  return rows;
+}
+
+async function summarizePerf(rows) {
+  const format = value => value == null ? "unavailable" : round(value);
+  const frameValues = (row, fn) => Object.values(row.frames).map(frame => format(fn(frame))).join(" / ");
+  const rendererPeak = row => {
+    const rssKiB = row.peakRendererHwmKiB ?? row.peakRendererRssKiB;
+    return format(rssKiB == null ? null : rssKiB * 1024 / MB);
+  };
+  const networkTotal = (row, key) => Object.values(row.network).reduce((sum, phase) => sum + phase[key], 0);
+  const metrics = [
+    ["Cold usable overview (ms)", row => round(row.overviewMs)],
+    ["FPS (in / pan / out)", row => frameValues(row, frame => frame.fps)],
+    ["Frames >50 ms (%)", row => frameValues(row, frame => frame.over50Share == null ? null : frame.over50Share * 100)],
+    ["Longest main-thread task (ms)", row => row.peakLongTaskMs],
+    ["Settle to file footprints (ms)", row => round(row.detailRender.delayMs)],
+    ["Peak sampled JS heap (MB)", row => round(row.peakHeapBytes / MB)],
+    ["Peak renderer RSS (MB)", rendererPeak],
+    ["Post-GC heap, zoomed → overview (MB)", row =>
+      `${round(row.memory.zoomedCollected.heapBytes / MB)} → ${round(row.memory.returnedCollected.heapBytes / MB)}`],
+    ["Closed growth (heap MB / DOM / SVG)", row =>
+      `${round(row.growth.heapBytes.delta / MB)} / ${row.growth.domNodes.delta} / ${row.growth.svgNodes.delta}`],
+    ["Same-origin requests", row => networkTotal(row, "requests")],
+    ["Same-origin completed wire bytes", row => networkTotal(row, "wireBytes")],
+  ];
+  const lines = [
+    `### Exact-pin viewer performance · ${rows[0].map} @ \`${rows[0].commit}\``,
+    "",
+    "| Metric | Desktop | Phone |",
+    "|---|---:|---:|",
+    ...metrics.map(([label, value]) => `| ${label} | ${rows.map(row => row.frames ? value(row) : "—").join(" | ")} |`),
+  ];
+  const violations = rows.flatMap(row => row.failures.map(failure => `${row.profile}: ${failure}`));
+  if (violations.length) lines.push("", ...violations.map(violation => `- ${violation}`));
+  const summary = lines.join("\n") + "\n";
+  console.log(summary);
+  if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, "\n" + summary);
+  assert.equal(violations.length, 0, `viewer perf gate failed\n${violations.join("\n")}`);
+}
+
 if (mode === "parity") {
   report("parity-protocol", { viewports: profiles.map(({ name, width, height }) => ({ name, width, height })),
     throttled: false, visitDeadlineMs: 75_000 });
@@ -708,6 +1080,8 @@ if (mode === "parity") {
   console.log(summary);
   if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, "\n" + summary);
   assert.equal(failures.length, 0, "saved-view and response verification failed");
+} else if (mode === "perf") {
+  await summarizePerf(await measurePerf());
 } else {
   await measureLatency();
   await summarizeLatency();
