@@ -2,11 +2,14 @@
 // Run the same routes and fixtures against the exact base and head checkouts.
 import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { chromium } from "playwright";
 import { settleCamera } from "./camera-settle.mjs";
 
 const [base, revision, sha] = process.argv.slice(2);
+const sheetChecker = process.env.TOLMAP_BOTTOM_SHEET_CHECK;
+if (revision === "head") assert.ok(sheetChecker, "TOLMAP_BOTTOM_SHEET_CHECK is required for UI-28");
 const safeTop = 47;
 const out = "shots/app-chrome";
 const now = "2026-12-05T12:00:00Z";
@@ -178,6 +181,67 @@ async function assertEmbeddedChrome(page) {
   assert.equal(await page.locator("[data-ui-shell], [data-app-shell]").count(), 0);
   await page.locator("[data-test-host-header]").waitFor();
   assert.equal(await page.getByRole("main").count(), 1, "the host owns the main landmark");
+}
+
+async function checkRepositorySheet(page, host, header, reducedMotion) {
+  const { assertModalBottomSheet } = await import(pathToFileURL(sheetChecker).href);
+  const personal = host === "personal";
+  const sheet = personal ? "dialog[data-personal-add]" : "dialog[data-add-repository]";
+  const panel = page.locator(sheet);
+  const trigger = header.getByRole("button", { name: "Add repository", exact: true });
+  const openSheet = async () => {
+    await trigger.click();
+    await panel.waitFor();
+  };
+  const close = () => panel.getByRole("button", { name: "Close add repository" }).click();
+  const offered = Array.from({ length: 15 }, (_, index) => ({
+    provider_id: `ui28-${index}`,
+    full_name: personal ? `/fixture/checkouts/repo-${index}` : `acme/offered-${index}`,
+    visibility: "private",
+    connected_repository_id: null,
+  }));
+  const fixturePath = url => url.pathname === profiles[host].onboarding.offered_repositories_path;
+  const fixture = route => route.fulfill({ json: offered });
+  await page.route(fixturePath, fixture);
+  await page.emulateMedia({ reducedMotion });
+  try {
+    for (const dismiss of [
+      close,
+      () => page.keyboard.press("Escape"),
+      async () => {
+        const box = await panel.boundingBox();
+        assert.ok(box && box.y > 4, "the sheet must leave a tappable backdrop");
+        await page.touchscreen.tap(box.x + box.width / 2, box.y / 2);
+      },
+    ]) {
+      await openSheet();
+      await dismiss();
+      await panel.waitFor({ state: "detached" });
+    }
+
+    await assertModalBottomSheet(page, {
+      name: `${host} add repository (${reducedMotion})`,
+      sheet,
+      scrollBody: ".offered-repositories",
+      backgroundScrollTarget: "[data-ui-shell] > main",
+      ensureScrollableBackground: false,
+      close,
+      open: async () => {
+        await openSheet();
+        if (personal) {
+          await panel.getByRole("textbox").fill("/fixture/checkouts");
+          await panel.getByRole("button", { name: "Scan folder" }).click();
+        }
+        await panel.getByText(offered.at(-1).full_name, { exact: true }).waitFor();
+        assert.ok(await panel.locator(".offered-repositories").evaluate(
+          body => body.scrollHeight - body.clientHeight > 24,
+        ), "the UI-28 fixture must exercise internal scrolling");
+      },
+    });
+  } finally {
+    await page.unroute(fixturePath, fixture);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+  }
 }
 
 async function checkEmbeddedMap(page, viewport) {
@@ -383,6 +447,9 @@ try {
           await page.goto(base + "/");
           const rows = page.locator("[data-catalogue-row]");
           await rows.nth(26).waitFor();
+          if (viewport === "phone" && (host === "hosted" || host === "personal")) {
+            await checkRepositorySheet(page, host, header, colorScheme === "light" ? "no-preference" : "reduce");
+          }
           const main = page.locator("[data-ui-shell] > main");
           await main.evaluate(element => element.scrollTo(0, element.scrollHeight));
           await page.waitForFunction(() => document.querySelector("[data-ui-shell] > main").scrollTop > 0);

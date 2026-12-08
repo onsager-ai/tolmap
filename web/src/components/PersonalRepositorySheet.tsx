@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
+import { ModalBottomSheetDialog } from "@/components/ModalBottomSheetDialog";
 import type { OfferedRepository } from "@bindings/OfferedRepository";
 import type { BatchIndexResponse } from "@bindings/BatchIndexResponse";
 
@@ -11,14 +12,12 @@ async function personalRequest<T>(path: string, body?: unknown): Promise<T> {
 
 /** The shared add dialog, adapted to sources available on this machine. */
 export function PersonalRepositorySheet({ onClose }: { onClose: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const navigate = useNavigate();
   const [source, setSource] = useState("");
   const [roots, setRoots] = useState<OfferedRepository[]>();
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
-  useEffect(() => { dialog.current?.showModal(); }, []);
   async function scan() {
     setPending(true); setError(undefined);
     try {
@@ -39,13 +38,13 @@ export function PersonalRepositorySheet({ onClose }: { onClose: () => void }) {
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Repositories could not be added."); }
     finally { setPending(false); }
   }
-  return <dialog ref={dialog} data-personal-add className="add-repository-dialog" aria-labelledby="personal-add-title" onCancel={event => { if (pending) event.preventDefault(); else onClose(); }}>
-    <div className="flex items-center justify-between gap-3"><h2 id="personal-add-title" className="text-section-title">Add repository</h2><button type="button" aria-label="Close add repository" className="repo-control repo-control-icon" disabled={pending} onClick={onClose}>×</button></div>
+  return <ModalBottomSheetDialog data-personal-add aria-labelledby="personal-add-title" pending={pending} onClose={onClose}>
+    <div data-ui-sheet-header className="flex items-center justify-between gap-3"><h2 id="personal-add-title" className="text-section-title">Add repository</h2><button type="button" aria-label="Close add repository" className="repo-control repo-control-icon" disabled={pending} onClick={onClose}>×</button></div>
     <label className="text-small">Local checkout, parent folder, or GitHub repository<input autoFocus className="offered-search mt-2 w-full" value={source} disabled={pending} placeholder="/path/to/checkout or owner/repository" onChange={event => { setSource(event.target.value); setRoots(undefined); }} /></label>
     <p className="text-meta text-[var(--dim)]">Only committed source is indexed. Original checkouts stay on disk when removed from tolmap. GitHub is tried anonymously first, then with your existing git credential helper or gh login. Configure private access outside tolmap.</p>
     <button type="button" className="repo-control self-start" disabled={pending || !source.trim()} onClick={() => void scan()}>Scan folder</button>
     {roots && <div className="offered-repositories">{roots.length === 0 && <p>No checkouts found in this folder.</p>}{roots.map(repo => <label key={repo.provider_id} className="offered-repository"><input type="checkbox" checked={selected.has(repo.provider_id)} disabled={pending || !!repo.connected_repository_id} onChange={event => setSelected(previous => { const next = new Set(previous); if (event.target.checked) next.add(repo.provider_id); else next.delete(repo.provider_id); return next; })} /><span className="min-w-0 flex-1 break-all font-mono text-small">{repo.full_name}</span>{repo.connected_repository_id && <span className="offered-badge">Mapped</span>}</label>)}</div>}
     {error && <p role="alert" className="text-small text-[var(--link-out)]">{error}</p>}
     <div className="flex justify-end gap-2"><button type="button" className="repo-control" disabled={pending} onClick={onClose}>Cancel</button><button type="button" className="repo-control repo-control-primary" disabled={pending || !source.trim() || (roots !== undefined && selected.size === 0)} onClick={() => void submit()}>{pending ? "Starting…" : roots ? `Map ${selected.size} ${selected.size === 1 ? "repository" : "repositories"}` : "Add and map"}</button></div>
-  </dialog>;
+  </ModalBottomSheetDialog>;
 }
