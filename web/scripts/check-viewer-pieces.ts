@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import type { MapDistrictDetail } from "../../bindings/MapDistrictDetail";
 import type { MapFileDetail } from "../../bindings/MapFileDetail";
+import type { LensTarget } from "../../bindings/LensTarget";
 import type { DistrictSymbols, MapDocument, NodeRow } from "../src/types";
 import { buildPiecePackageLayout } from "../src/map/packageLayout";
 import { rankViewportDistricts, retainDistricts, viewportRequests, type Bounds, type DistrictViewport } from "../src/map/districtViewport";
@@ -273,8 +274,13 @@ const caches = renderer as unknown as {
   symLocalByGlobal: Map<number, { decoded: DecodedDistrictSymbols }>;
   symFullAsked: Set<number>;
   symFilesAsked: Set<number>;
+  symbolCardOrder: number[];
+  k: number;
+  tx: number;
   loadedFilesByDistrict: Map<number, Set<number>>;
   outAdj: Map<number, number[]>;
+  lensStepGeometry(target: LensTarget): { point: [number, number]; sides: number[]; pending: boolean };
+  pendingLensStep: { target: LensTarget; hop: readonly LensTarget[]; camera: [number, number, number] } | null;
 };
 // Run render and cache synchronization without the SVG paint.
 const painted: MapRenderState[] = [];
@@ -284,6 +290,10 @@ caches.draw = () => {
 };
 const withA = state([pieceA]);
 renderer.render(withA);
+caches.state.pieces!.loaded.delete(0);
+caches.reportDistrictViewport([0, 0, 8, 8], new Set([0]), new Set(), 1.3, true, true);
+assert.deepEqual(reportedViewports.at(-1)?.candidates, [], "cards below the piece gate do not force a center piece request");
+caches.state.pieces!.loaded.add(0);
 caches.reportDistrictViewport([0, 0, 8, 8], new Set([0]), new Set(), 2, true, true);
 assert.equal(reportedViewports.at(-1)?.centerDistrict, 0);
 caches.reportDistrictViewport([6, 6, 24, 24], new Set([0, 1]), new Set(), 2, true, true);
@@ -307,6 +317,24 @@ assert.equal(caches.footprintIndexes.get(0), oldIndex);
 assert.equal(caches.symDecodedByDistrict.get(0), decoded);
 assert.equal(caches.symFullAsked.has(2), true);
 assert.deepEqual(caches.outAdj.get(1), [0]);
+
+caches.symFullAsked.add(1);
+caches.symFilesAsked.add(1);
+caches.symbolCardOrder = [0, 1];
+caches.reportDistrictViewport([0, 0, 8, 8], new Set([0]), new Set(), 2.1, true, true);
+assert.equal(caches.symFullAsked.has(1), false, "full symbol requests clear when their district leaves view");
+assert.equal(caches.symFilesAsked.has(1), false, "off-viewport file card requests clear when a district leaves view");
+assert.deepEqual(caches.symbolCardOrder, [0], "off-viewport districts leave the symbol-card priority order");
+
+const lensTarget = { file: 0, path: "src/a.ts", district: 0, symbol: { name: "Root", kind: 0, start: 0, end: 1 } };
+const partialMissingFile: DistrictSymbols = { ...firstCard, files: [1] };
+const partialLensState = { ...caches.state, districtSymbols: new Map([[0, partialMissingFile]]) };
+caches.state = partialLensState;
+const pendingStep = { target: lensTarget, hop: [], camera: [caches.k, caches.tx, caches.ty] as [number, number, number] };
+caches.pendingLensStep = pendingStep;
+assert.equal(caches.lensStepGeometry(lensTarget).pending, true, "partial district symbols keep missing lens files pending");
+renderer.render(partialLensState);
+assert.equal(caches.pendingLensStep, pendingStep, "pending lens steps wait for the target file card");
 
 const both = caches.state;
 const neighborCard: DistrictSymbols = { ...nextCard, district: 1, files: [1], symbols: [raw.symbols[2]], symbol_indices: [20] };

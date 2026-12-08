@@ -215,6 +215,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       districts: demand.symbolCards,
       centerDistrict,
       centerLoading: !!pieces && centerDistrict != null &&
+        (demand.symbolCards.has(centerDistrict) || personal.detailId === centerDistrict) &&
         !pieces.loaded.has(centerDistrict) && !personal.unavailable.has(centerDistrict),
       compact: narrow || demand.compactViewport,
     },
@@ -480,7 +481,8 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   // has no symbols sibling at all) degrades silently: every reader below
   // just sees `null` and renders what it would have before this feature.
   const selFileDistrict = doc && sel != null ? D_(doc, sel) : null;
-  const selSymbolsDoc = selFileDistrict != null ? districtSymbolsMap.get(selFileDistrict) : undefined;
+  const rawSelSymbolsDoc = selFileDistrict != null ? districtSymbolsMap.get(selFileDistrict) : undefined;
+  const selSymbolsDoc = sel != null && rawSelSymbolsDoc?.files.includes(sel) ? rawSelSymbolsDoc : undefined;
 
   const selSymbolsLoading = selFileDistrict != null && !selSymbolsDoc && (
     (pieces && !pieces.loaded.has(selFileDistrict) && !personal.unavailable.has(selFileDistrict)) ||

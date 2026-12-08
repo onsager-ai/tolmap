@@ -1097,7 +1097,7 @@ export class MapRenderer {
     this.cancelPendingGestureWork();
     this.draw();
     const pending = this.pendingLensStep;
-    if (pending && state.districtSymbols.has(pending.target.district)) {
+    if (pending && state.districtSymbols.get(pending.target.district)?.files.includes(pending.target.file)) {
       this.pendingLensStep = null;
       const [k, tx, ty] = pending.camera;
       // Refine the step only while its own camera move stands.
@@ -1617,7 +1617,7 @@ export class MapRenderer {
     const file = this.anchor(target.file);
     if (!target.symbol) return { point: file, sides: [], pending: false };
     const raw = this.state!.districtSymbols.get(target.district);
-    if (!raw) return { point: file, sides: [], pending: true };
+    if (!raw || !raw.files.includes(target.file)) return { point: file, sides: [], pending: true };
     const decoded = decodeDistrictSymbols(raw);
     const local = raw.symbols.findIndex(row => row[0] === target.file && (row[1] === target.symbol!.name || target.symbol!.name.endsWith(`.${row[1]}`)) && row[3] === target.symbol!.start);
     const rings = local >= 0 ? decoded.cardContours(local) : null;
@@ -2532,11 +2532,21 @@ export class MapRenderer {
       if ((centerDistrict == null || d < centerDistrict) && this.districtContains(d, cx, cy)) centerDistrict = d;
     }
     this.centerDistrict = centerDistrict;
-    if (overview) this.symFullAsked.clear();
+    for (const d of this.symFullAsked) if (overview || (!visible.has(d) && !pinned.has(d))) this.symFullAsked.delete(d);
+    if (overview) {
+      this.symFilesAsked.clear();
+      this.symbolCardOrder = [];
+    } else {
+      for (const d of this.districtFiles.keys()) {
+        if (visible.has(d) || pinned.has(d)) continue;
+        for (const file of this.districtFiles.get(d)!) this.symFilesAsked.delete(file);
+      }
+      this.symbolCardOrder = this.symbolCardOrder.filter(d => visible.has(d) || pinned.has(d));
+    }
     // A dense center can be below the normal piece gate while a neighboring
     // parcel is already large enough for cards. Give the center a piece
     // request so it can settle and release the queued neighbors.
-    const prioritizeCenter = hasCards && centerDistrict != null && state.pieces && !state.pieces.loaded.has(centerDistrict);
+    const prioritizeCenter = hasCards && centerDistrict != null && !!state.pieces && zf > 1.4 && !state.pieces.loaded.has(centerDistrict);
     const candidates = (moved || prioritizeCenter) && state.pieces && zf > 1.4
       ? rankViewportDistricts([...visible].flatMap(id => {
           const bounds = this.districtWorldBounds.get(id);
