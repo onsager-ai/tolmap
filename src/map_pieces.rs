@@ -441,7 +441,7 @@ impl SearchIndex {
 pub(crate) fn district(
     doc: &MapDocument,
     district: usize,
-    symbols: Option<DistrictSymbols>,
+    symbols: Option<&DistrictSymbols>,
 ) -> MapDistrictDetail {
     let mut files: BTreeSet<_> = doc
         .nodes
@@ -500,7 +500,7 @@ pub(crate) fn district(
         edges,
         uses,
         neighbourhoods,
-        symbols,
+        symbols: None,
     }
 }
 
@@ -575,7 +575,7 @@ pub(crate) fn write_pieces(snapshot: &Path) -> Result<()> {
         };
         write(
             &root.join(format!("{id}.json")),
-            &district(&doc, id, symbols),
+            &district(&doc, id, symbols.as_ref()),
         )?;
     }
     Ok(())

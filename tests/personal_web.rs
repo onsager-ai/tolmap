@@ -991,6 +991,16 @@ fn real_local_repository_add_poll_done() {
     .unwrap();
     assert_eq!(status, 200, "{detail}");
     assert!(sidecars.join(format!("{district}.json")).is_file());
+    assert_eq!(detail["data"]["symbols"], serde_json::Value::Null);
+    let (status, symbols) = http(
+        address,
+        "GET",
+        &format!("/api/maps/{slug}/symbols?district={district}"),
+        "",
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{symbols}");
+    assert!(symbols.get("symbols").is_some());
     assert_eq!(
         detail["data"]["files"][hit["file"].as_u64().unwrap().to_string()]["path"],
         "pkg/f0.py"
