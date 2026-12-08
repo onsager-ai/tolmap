@@ -103,7 +103,6 @@ declare global {
 }
 
 const NS = "http://www.w3.org/2000/svg";
-const EMPTY_DISTRICTS: ReadonlySet<number> = new Set();
 type HubRingCandidate = { hub: HubSet["hubs"][number]; cx: number; cy: number; r: number };
 // docs/UX.md §8.1: the smallest size the map's Archivo labels (district and
 // neighbourhood names and their subtitles) are drawn at.
@@ -287,7 +286,7 @@ export class MapRenderer {
   // (fileRank, districtArea) plus a multiply by k² per file; see dotFactor.
   private districtOrder = new Map<number, number[]>();
   private districtArea = new Map<number, number>();
-  private districtWorldBounds = new Map<number, [number, number, number, number]>();
+  private districtWorldBounds = new Map<number, Bounds>();
   private fileRank = new Map<number, number>();
   // Look up district membership without resolving classes per file.
   private unconnectedDistricts = new Set<number>();
@@ -688,16 +687,10 @@ export class MapRenderer {
     for (const key in doc.districts) {
       const district = doc.districts[key];
       this.districtArea.set(+key, districtWorldArea(district));
-      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-      for (const poly of district.blob) for (const point of poly) {
-        x0 = Math.min(x0, point[0]); y0 = Math.min(y0, point[1]);
-        x1 = Math.max(x1, point[0]); y1 = Math.max(y1, point[1]);
-      }
-      // World bounding box of the district's polygons: the frame
-      // desktopDistrictLabelSpot lays its candidate rows and columns over.
-      if (Number.isFinite(x0) && Number.isFinite(y0) && Number.isFinite(x1) && Number.isFinite(y1)) {
-        this.districtWorldBounds.set(+key, [x0, y0, x1, y1]);
-      }
+      // The bounds cover every polygon, including disjoint parts used for
+      // viewport culling and desktop district label placement.
+      const bounds = blobBox(district.blob);
+      if (bounds.every(Number.isFinite)) this.districtWorldBounds.set(+key, bounds);
     }
   }
 
@@ -765,7 +758,7 @@ export class MapRenderer {
         const area = polygonArea(poly);
         areas.push(area);
         this.fileFootprintArea.set(i, area);
-        const box = blobBox([poly]);
+        const box = ringBounds(poly);
         this.fileFootprintBounds.set(i, box);
         bounds = bounds ? [
           Math.min(bounds[0], box[0]), Math.min(bounds[1], box[1]),
@@ -781,6 +774,7 @@ export class MapRenderer {
     for (const [basename, count] of basenameCounts) if (count >= 3) this.repeatedBasenames.add(basenamePrefix + basename);
     for (const [id, shade] of assignNeighbourhoodShades(doc, neighbourhoods)) this.neighbourhoodShade.set(id, shade);
     for (const [id, point] of neighbourhoodCentroids(doc, files)) this.neighbourhoodCentroid.set(id, point);
+    // A single large landmark should not prevent batching many small files.
     areas.sort((a, b) => a - b);
     if (areas.length) this.districtMedianArea.set(d, areas[areas.length >> 1]);
 
@@ -1125,11 +1119,11 @@ export class MapRenderer {
     const ny = fitCentreY(this.VW, this.VH, (b[3] - b[1]) * s, safe) - ((b[1] + b[3]) / 2) * s;
     if (anim) this.glide(s, nx, ny);
     else {
-      this.cancelPendingGestureWork();
+      this.cancelCameraMotion();
       this.k = s;
       this.tx = nx;
       this.ty = ny;
-      this.draw();
+      if (!this.gestures.active && !this.releaseRenders()) this.draw();
     }
   }
   private glide(nk: number, ntx: number, nty: number, ms = 520) {
@@ -1139,14 +1133,12 @@ export class MapRenderer {
     const t0 = performance.now();
     const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
     const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (this.animId != null) cancelAnimationFrame(this.animId);
-    this.animId = null;
-    this.cancelPendingGestureWork();
+    this.cancelCameraMotion();
     if (reduce) {
       this.k = nk;
       this.tx = ntx;
       this.ty = nty;
-      if (!this.gestures.active && !this.wheelActive && !this.releaseRenders()) this.draw();
+      if (!this.gestures.active && !this.releaseRenders()) this.draw();
       return;
     }
     if (this.quietTimer != null) clearTimeout(this.quietTimer);
@@ -1198,10 +1190,10 @@ export class MapRenderer {
     const ny = cy - wy * this.k;
     if (anim) this.glide(this.k, nx, ny);
     else {
-      this.cancelPendingGestureWork();
+      this.cancelCameraMotion();
       this.tx = nx;
       this.ty = ny;
-      this.draw();
+      if (!this.gestures.active && !this.releaseRenders()) this.draw();
     }
   }
   /** Pan-only selection of a file (or, since the map stops at the file, a
@@ -1515,15 +1507,13 @@ export class MapRenderer {
     const [cx, cy] = fitsHop ? [(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2] : geometry.point;
     const nx = (left + right) / 2 - cx * nk;
     const ny = (top + bottom) / 2 - cy * nk;
+    if (geometry.pending) this.pendingLensStep = { target, hop, camera: [nk, nx, ny] };
     if (anim) this.glide(nk, nx, ny);
     else {
-      this.cancelPendingGestureWork();
-      if (this.animId != null) cancelAnimationFrame(this.animId);
-      this.animId = null;
+      this.cancelCameraMotion();
       this.k = nk; this.tx = nx; this.ty = ny;
-      this.draw();
+      if (!this.gestures.active && !this.releaseRenders()) this.draw();
     }
-    if (geometry.pending) this.pendingLensStep = { target, hop, camera: [nk, nx, ny] };
   }
 
   /** World point and containing class-card short sides of a lens target. */
@@ -1821,8 +1811,11 @@ export class MapRenderer {
     if (dim && (!folderFiles || folderOnlyIslands))
       for (const i of dim) islandExceptionDistricts.add(D_(doc, i));
 
+    const detailView = this.worldViewport(32);
     if (geo !== "t") {
       for (const d of this.drawableDistrictIds) {
+        const bounds = this.districtWorldBounds.get(+d);
+        if (bounds && !viewportOverlap(bounds, detailView)) continue;
         const on = selD === +d;
         // Islands are real places but not the map's subject (issue #34): a
         // thinner, fainter outline is the de-emphasis mechanism here,
@@ -1923,7 +1916,6 @@ export class MapRenderer {
     if (sel != null) alwaysDrawn.add(sel);
     if (dim) for (const i of dim) alwaysDrawn.add(i);
     const view = this.worldViewport();
-    const detailView = this.worldViewport(32);
     const visibleDistricts = new Set<number>();
     const detailDistricts = new Set<number>();
     for (const d of this.drawableDistrictIds.map(Number)) {
@@ -2178,7 +2170,7 @@ export class MapRenderer {
         reserveMarkers,
       );
     } else {
-      this.refreshDecodedSymbols(state.districtSymbols, EMPTY_DISTRICTS);
+      this.refreshDecodedSymbols(state.districtSymbols, []);
       this.cardLabelBoxes = [];
       this.symVisible = new Set();
       this.symScreenAnchor = new Map();
@@ -3692,7 +3684,7 @@ export class MapRenderer {
    * symLocalByGlobal for the WHOLE loaded set, not just districts touched by
    * `filesNeedingCards` this frame -- a selHSym or a reference-line far
    * endpoint can point at a symbol whose OWN file isn't currently gated. */
-  private refreshDecodedSymbols(districtSymbols: ReadonlyMap<number, DistrictSymbols>, neededDistricts: ReadonlySet<number>): void {
+  private refreshDecodedSymbols(districtSymbols: ReadonlyMap<number, DistrictSymbols>, filesNeedingCards: readonly number[]): void {
     if (districtSymbols !== this.symbolSource) {
       for (const d of this.symbolSource?.keys() ?? []) {
         if (!districtSymbols.has(d)) this.symAsked.delete(d);
@@ -3706,8 +3698,11 @@ export class MapRenderer {
         for (const [global, local] of decoded.globalToLocal) this.symLocalByGlobal.set(global, { decoded, local });
       }
     }
+    const cardFiles = new Set(filesNeedingCards);
+    for (const decoded of this.symDecodedByDistrict.values()) decoded.retainContourFiles(cardFiles);
     if (this.gestures.active || this.wheelActive || this.animId != null) return;
-    for (const d of neededDistricts) {
+    for (const file of cardFiles) {
+      const d = D_(this.state!.doc, file);
       if (districtSymbols.has(d) || this.symAsked.has(d)) continue;
       this.symAsked.add(d);
       this.callbacks.onNeedSymbols(d);
@@ -3730,8 +3725,7 @@ export class MapRenderer {
    * marker or past the map's edge is dropped (docs/UX.md §5, #195/#201/#203). */
   private drawSymbolCardsPass(g: SVGGElement, filesNeedingCards: readonly number[], selHSym: number | null, reservedChrome: ReadonlyArray<[number, number, number, number]> | null, reservedMarkers: ReadonlyArray<[number, number, number, number]>, reserveMarkers: boolean) {
     const { doc } = this.state!;
-    const needed = new Set(filesNeedingCards.map((i) => D_(doc, i)));
-    this.refreshDecodedSymbols(this.state!.districtSymbols, needed);
+    this.refreshDecodedSymbols(this.state!.districtSymbols, filesNeedingCards);
     this.symVisible = new Set();
     this.symScreenAnchor = new Map();
     this.cardedFileBBox = new Map();
@@ -4699,6 +4693,15 @@ export class MapRenderer {
       cancelAnimationFrame(this.previewRaf);
       this.previewRaf = null;
     }
+  }
+
+  /** A programmatic move replaces both an in-flight glide and the wheel
+   * burst whose settle timer would otherwise clear the render hold. */
+  private cancelCameraMotion() {
+    if (this.animId != null) cancelAnimationFrame(this.animId);
+    this.animId = null;
+    this.wheelActive = false;
+    this.cancelPendingGestureWork();
   }
 
   // ---------- desktop hover (readable-overview PR, scope item 4) ----------

@@ -14,42 +14,10 @@
 //      DOM-free, like every other map/*.ts geometry module, so it's testable
 //      without a browser.
 import type { MapDocument } from "@/types";
-import { D_, polygonArea } from "./geometry";
 import { viewportOverlap, type Bounds } from "./districtViewport";
 import { inRings } from "./roads";
 
 type Pt = [number, number];
-
-/** Each district's MEDIAN file footprint area (world units^2) -- the input
- * to MapRenderer's own "is this district's footprints large enough on
- * screen to draw individually" decision (perf follow-up, issue #82): the
- * caller multiplies by k^2 and compares the square root against a px
- * threshold every paint, but the per-file areas themselves are static
- * geometry, computed once per document like every other loadDocument()
- * cache. Median, not mean: a district with one huge landmark file and many
- * tiny ones should still batch the tiny ones, which a mean would resist. */
-export function districtMedianFootprintArea(doc: MapDocument): Map<number, number> {
-  const byDistrict = new Map<number, number[]>();
-  if (doc.P) {
-    for (let i = 0; i < doc.F.length; i++) {
-      const poly = doc.P[String(i)];
-      if (!poly || poly.length < 3) continue;
-      const d = D_(doc, i);
-      let list = byDistrict.get(d);
-      if (!list) {
-        list = [];
-        byDistrict.set(d, list);
-      }
-      list.push(polygonArea(poly));
-    }
-  }
-  const out = new Map<number, number>();
-  for (const [d, areas] of byDistrict) {
-    areas.sort((a, b) => a - b);
-    out.set(d, areas[areas.length >> 1] || 0);
-  }
-  return out;
-}
 
 export const MAX_CELLS_PER_POLY = 64;
 

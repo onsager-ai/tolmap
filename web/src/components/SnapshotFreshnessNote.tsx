@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { getSnapshotFreshness } from "@/api/client";
+import { ApiRequestError, getSnapshotFreshness } from "@/api/client";
 import type { SnapshotFreshness } from "@bindings/SnapshotFreshness";
 import { DESKTOP_PANEL_LEFT_PX, DESKTOP_PANEL_TOP_PX, DESKTOP_PANEL_WIDTH_PX } from "@/map/layoutProfile";
 
@@ -27,7 +27,10 @@ export function SnapshotFreshnessNote({ owner, repo, commit, immutable = false, 
     enabled: !!commit && !immutable,
     retry: false,
     staleTime: pinned ? Infinity : 0,
-    refetchInterval: pinned || immutable ? false : 5000,
+    refetchInterval: ({ state: { data, error } }) => {
+      if (error instanceof ApiRequestError && error.status === 404) return false;
+      return data?.state === "queued" || data?.state === "indexing" ? 5000 : false;
+    },
   });
   if (!data) return null;
   const desktopLeft = DESKTOP_PANEL_LEFT_PX + DESKTOP_PANEL_WIDTH_PX + 12;

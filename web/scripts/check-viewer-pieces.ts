@@ -6,6 +6,7 @@ import { rankViewportDistricts, retainDistricts, viewportRequests, type Bounds, 
 import { buildFootprintIndex, hitTestFootprint, MAX_CELLS_PER_POLY, type FootprintIndex } from "../src/map/footprints";
 import { buildAdj } from "../src/map/graph";
 import { MapRenderer, type MapRenderState } from "../src/map/MapRenderer";
+import type { RenderGate } from "../src/map/renderGate";
 import { decodeDistrictSymbols, externalReferences, type DecodedDistrictSymbols } from "../src/map/symbolCards";
 
 function rectangle([left, top, right, bottom]: Bounds): Array<[number, number]> {
@@ -64,6 +65,11 @@ assert.equal(viewportRequests({ ...view, candidates: null }, sameCamera, new Set
 assert.deepEqual([...retainDistricts(new Set([0, 1, 2, 3, 4, 5, 6, 7]), view)], [1, 7, 2, 3, 4, 5]);
 assert.deepEqual([...retainDistricts(new Set([1, 2, 3]), { ...view, protected: new Set(), overview: true })], []);
 
+const rootRings = [[1e11, 2e11, 1e11, -1e11, -2e11, 0], [1e11, 1e11, 1e10, 0]];
+const remoteRings = [[7e11, 8e11, -1e11, 0]];
+const headerRings = { 10: [[2e11, 3e11, 0, 1e11]] };
+const moduleRings = { 0: [[3e11, 4e11, 1e11, 1e11]] };
+let ringReads = 0;
 const raw: DistrictSymbols = {
   district: 0, files: [0], symbol_indices: [10, 11, 20, 30, 40],
   symbols: [
@@ -75,6 +81,9 @@ const raw: DistrictSymbols = {
   ],
   edges: [[11, 30, 2, 0], [10, 20, 2, 0], [11, 20, 1, 0], [10, 30, 1, 0], [10, 11, 9, 0], [11, 40, 7, 1], [40, 10, 1, 0], [10, 99, 1, 0]],
   kinds: ["call", "possible_implementation"], module_code_lines: {},
+  get symbol_rings() { ringReads++; return [rootRings, null, remoteRings, null, null]; },
+  get header_rings() { ringReads++; return headerRings; },
+  get module_rings() { ringReads++; return moduleRings; },
 };
 const decoded = decodeDistrictSymbols(raw);
 assert.equal(decodeDistrictSymbols(raw), decoded, "different readers reuse the decoded symbol document");
@@ -84,6 +93,19 @@ assert.deepEqual(refs.map(group => [group.from.global, group.targets]), [[10, [
   { key: "s:20", count: 3, label: "a.ts › a" },
   { key: "f:99", count: 1, label: "file 99" },
 ]]], "the previous edge scan's counts, exact-reference filter and tie order are preserved");
+assert.equal(ringReads, 0, "symbol metadata and references need no geometry");
+const rootContours = decoded.cardContours(0);
+const remoteContours = decoded.cardContours(2);
+assert.deepEqual(rootContours, [[[1, 2], [2, 1], [0, 1]], [[1, 1], [1.1, 1]]]);
+assert.deepEqual(remoteContours, [[[7, 8], [6, 8]]]);
+assert.deepEqual(decoded.headerContours(0), [[[2, 3], [2, 4]]]);
+assert.deepEqual(decoded.moduleContours(0), [[[3, 4], [4, 5]]]);
+assert.equal(decoded.cardContours(1), null);
+decoded.retainContourFiles(new Set([0]));
+assert.equal(decoded.cardContours(0), rootContours, "the next paint reuses geometry for retained files");
+const reloadedContours = decoded.cardContours(2);
+assert.notEqual(reloadedContours, remoteContours, "leaving the viewport drops decoded contours for that file");
+assert.deepEqual(reloadedContours, remoteContours);
 
 function file(district: number, x: number, path: string): MapFileDetail {
   const node: NodeRow = [district, x, 2, 12, 1, 1, 0, x, 0, 1, 1];
@@ -115,15 +137,29 @@ function state(parts: MapDistrictDetail[]): MapRenderState {
 }
 
 const noop = () => {};
-Object.defineProperty(globalThis, "matchMedia", { value: () => ({ matches: false }), configurable: true });
-const renderer = new MapRenderer({ addEventListener: noop, removeEventListener: noop } as unknown as SVGSVGElement, {
+let reducedMotion = false;
+let nextFrame = 0;
+const frames = new Map<number, FrameRequestCallback>();
+Object.defineProperties(globalThis, {
+  matchMedia: { value: () => ({ matches: reducedMotion }), configurable: true },
+  requestAnimationFrame: { value: (fn: FrameRequestCallback) => { frames.set(++nextFrame, fn); return nextFrame; }, configurable: true },
+  cancelAnimationFrame: { value: (id: number) => frames.delete(id), configurable: true },
+});
+const renderer = new MapRenderer({
+  addEventListener: noop, removeEventListener: noop,
+  getBoundingClientRect: () => ({ left: 0, top: 0, width: 600, height: 400 }),
+} as unknown as SVGSVGElement, {
   onSelectDistrict: noop, onSelectFile: noop, onSelectSymbol: noop, onSelectHierSymbol: noop,
   onClearSelection: noop, onSelectDirectory: noop, onPreviewDirectory: noop, onNeedSymbols: noop,
 });
 const caches = renderer as unknown as {
   state: MapRenderState;
   draw(): void;
-  refreshDecodedSymbols(symbols: ReadonlyMap<number, DistrictSymbols>, needed: ReadonlySet<number>): void;
+  refreshDecodedSymbols(symbols: ReadonlyMap<number, DistrictSymbols>, filesNeedingCards: readonly number[]): void;
+  wheel(event: WheelEvent): void;
+  glide(k: number, tx: number, ty: number): void;
+  wheelActive: boolean;
+  renderGate: RenderGate<MapRenderState>;
   districtWorldBounds: Map<number, Bounds>;
   districtFiles: Map<number, number[]>;
   footprintIndexes: Map<number, FootprintIndex>;
@@ -132,7 +168,11 @@ const caches = renderer as unknown as {
   outAdj: Map<number, number[]>;
 };
 // Run render and cache synchronization without the SVG paint.
-caches.draw = () => caches.refreshDecodedSymbols(caches.state.districtSymbols, new Set());
+const painted: MapRenderState[] = [];
+caches.draw = () => {
+  painted.push(caches.state);
+  caches.refreshDecodedSymbols(caches.state.districtSymbols, []);
+};
 const withA = state([pieceA]);
 renderer.render(withA);
 const fullLoad = renderer.loadDocument.bind(renderer);
@@ -164,7 +204,54 @@ nextSnapshot.pieces = { ...nextSnapshot.pieces!, base: { ...base } };
 renderer.render(nextSnapshot);
 assert.equal(loads, 1, "a different overview reloads snapshot caches");
 assert.equal(caches.symAsked.has(2), false);
-renderer.destroy();
-delete (globalThis as { matchMedia?: typeof matchMedia }).matchMedia;
 
-console.log("viewer piece caches, bounded footprint hits, viewport requests, eviction and external references passed");
+const wheelEvent = { preventDefault: noop, clientX: 150, clientY: 120, deltaY: -100 } as WheelEvent;
+function queueRenderAfterWheel() {
+  caches.wheel(wheelEvent);
+  assert.equal(caches.wheelActive, true);
+  assert.equal(caches.renderGate.held, true);
+  const held = { ...caches.state, selD: 1 };
+  renderer.render(held);
+  assert.equal(caches.renderGate.latest, held);
+  return held;
+}
+
+function assertResumed(expected: MapRenderState) {
+  assert.equal(caches.wheelActive, false);
+  assert.equal(caches.renderGate.held, false);
+  assert.equal(frames.size, 0, "the interrupted wheel preview and any superseded glide were cancelled");
+  assert.equal(painted.at(-1), expected);
+  const next = { ...expected, selD: null };
+  renderer.render(next);
+  assert.equal(painted.at(-1), next, "the next ordinary render paints immediately");
+}
+
+const heldForGlide = queueRenderAfterWheel();
+caches.glide(2, 10, 10);
+assert.equal(caches.wheelActive, false);
+assert.equal(caches.renderGate.held, true, "the animated glide owns the hold until its final frame");
+assert.equal(frames.size, 1);
+const [frameId, finishGlide] = [...frames][0];
+frames.delete(frameId);
+finishGlide(performance.now() + 1000);
+assertResumed(heldForGlide);
+
+reducedMotion = true;
+const heldForReducedGlide = queueRenderAfterWheel();
+caches.glide(2, 10, 10);
+assertResumed(heldForReducedGlide);
+reducedMotion = false;
+
+const heldForFit = queueRenderAfterWheel();
+renderer.fit(false);
+assertResumed(heldForFit);
+
+queueRenderAfterWheel();
+caches.glide(2, 10, 10);
+const replacement = { ...caches.state, selD: 0 };
+renderer.fit(false, replacement);
+assertResumed(replacement);
+
+renderer.destroy();
+
+console.log("viewer piece caches, bounded footprint hits, viewport requests, eviction, external references and wheel interruptions passed");

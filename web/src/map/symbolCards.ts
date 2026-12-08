@@ -75,11 +75,6 @@ export function decodeRing(flat: readonly number[]): WorldRing {
   return points;
 }
 
-export function decodeContours(rings: readonly (readonly number[])[] | null | undefined): WorldContours | null {
-  if (!rings || rings.length === 0) return null;
-  return rings.map(decodeRing);
-}
-
 export function ringBounds(ring: WorldRing): [number, number, number, number] {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const [x, y] of ring) {
@@ -138,6 +133,7 @@ export interface DecodedDistrictSymbols {
   cardContours(local: number): WorldContours | null;
   headerContours(local: number): WorldContours | null;
   moduleContours(file: number): WorldContours | null;
+  retainContourFiles(files: ReadonlySet<number>): void;
   /** Exact edges indexed by the local endpoint, in original edge order. */
   incoming: number[][];
   outgoing: number[][];
@@ -178,14 +174,21 @@ export function decodeDistrictSymbols(raw: DistrictSymbols): DecodedDistrictSymb
   for (const bucket of topByFile.values()) bucket.sort((a, b) => rowStart(raw.symbols[a]) - rowStart(raw.symbols[b]));
   for (const bucket of children) bucket.sort((a, b) => rowStart(raw.symbols[a]) - rowStart(raw.symbols[b]));
 
-  // A district contains geometry for remote endpoints too. Decode only
-  // rings reached by the current view and share them with later paints.
-  const cardRings = new Map<number, WorldContours | null>();
-  const headerRings = new Map<number, WorldContours | null>();
-  const moduleRings = new Map<number, WorldContours | null>();
-  const contours = (cache: Map<number, WorldContours | null>, id: number, rings: number[][] | null | undefined) => {
-    if (!cache.has(id)) cache.set(id, decodeContours(rings));
-    return cache.get(id) ?? null;
+  // Keep the packed geometry for the district. Cache decoded contours only
+  // for files reached by the current view, which prunes this cache each paint.
+  const contoursByFile = new Map<number, Map<number[][], WorldContours>>();
+  const contours = (file: number | undefined, rings: number[][] | null | undefined) => {
+    if (file == null || !rings?.length) return null;
+    let cache = contoursByFile.get(file);
+    if (!cache) {
+      cache = new Map();
+      contoursByFile.set(file, cache);
+    }
+    const cached = cache.get(rings);
+    if (cached) return cached;
+    const decoded = rings.map(decodeRing);
+    cache.set(rings, decoded);
+    return decoded;
   };
   const incoming: number[][] = Array.from({ length: n }, () => []);
   const outgoing: number[][] = Array.from({ length: n }, () => []);
@@ -199,9 +202,14 @@ export function decodeDistrictSymbols(raw: DistrictSymbols): DecodedDistrictSymb
   });
   const decoded: DecodedDistrictSymbols = {
     raw, globalToLocal, children, localParent, topByFile, incoming, outgoing,
-    cardContours: local => contours(cardRings, local, raw.symbol_rings?.[local]),
-    headerContours: local => contours(headerRings, local, raw.header_rings?.[raw.symbol_indices[local]]),
-    moduleContours: file => contours(moduleRings, file, raw.module_rings?.[file]),
+    cardContours: local => contours(raw.symbols[local]?.[ROW_FILE], raw.symbol_rings?.[local]),
+    headerContours: local => contours(raw.symbols[local]?.[ROW_FILE], raw.header_rings?.[raw.symbol_indices[local]]),
+    moduleContours: file => contours(file, raw.module_rings?.[file]),
+    retainContourFiles: files => {
+      for (const file of contoursByFile.keys()) {
+        if (!files.has(file)) contoursByFile.delete(file);
+      }
+    },
   };
   decodedDistricts.set(raw, decoded);
   return decoded;

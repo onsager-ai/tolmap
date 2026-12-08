@@ -295,15 +295,14 @@ export function ramp(t: number): string {
 // assignDistrictHues) -- still a pure function of the document (never
 // randomised, never a hash of the district's NAME, which can change on
 // rename), just one that needs the whole document rather than one id to
-// compute, since a district's hue depends on its neighbours'. Cached by doc
-// reference (the same one-instance-per-document assumption MapRenderer's own
-// per-document caches make) so repainting every file's dot doesn't re-run
-// the adjacency scan per call.
-let hueCache: { doc: MapDocument; mixed: Map<number, string>; assigned: Map<number, number> } | null = null;
+// compute, since a district's hue depends on its neighbours'. Piece arrivals
+// rebuild the document wrapper but share the snapshot's district outlines.
+// Key the cache by those outlines so arrivals do not rerun adjacency.
+let hueCache: { districts: MapDocument["districts"]; mixed: Map<number, string>; assigned: Map<number, number> } | null = null;
 const HUE_VARS = ["--H0", "--H1", "--H2", "--H3", "--H4", "--H5"];
 
 function districtHueCache(doc: MapDocument): { mixed: Map<number, string>; assigned: Map<number, number> } {
-  if (hueCache?.doc === doc) return hueCache;
+  if (hueCache?.districts === doc.districts) return hueCache;
   if (!cssCache) cssCache = getComputedStyle(document.documentElement);
   const hues = HUE_VARS.map((v) => hx(cssCache!.getPropertyValue(v).trim()));
   const surface = hx(cssCache.getPropertyValue("--canvas").trim());
@@ -313,7 +312,7 @@ function districtHueCache(doc: MapDocument): { mixed: Map<number, string>; assig
     const rgb = mix(surface, hues[h] ?? hues[0], LAYER_SURFACE_MIX);
     mixed.set(d, `rgb(${rgb.join(",")})`);
   }
-  hueCache = { doc, mixed, assigned };
+  hueCache = { districts: doc.districts, mixed, assigned };
   return hueCache;
 }
 

@@ -4,7 +4,7 @@ import { cutRoads, isDebtLens } from "@/lens/debt";
 import { LensWalkthrough, walkthroughHop, walkthroughStep } from "@/lens/LensWalkthrough";
 import type { LensTarget } from "@bindings/LensTarget";
 import { ComparisonPanel, useComparison } from "@/comparison/ComparisonPanel";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState, type CSSProperties } from "react";
+import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useNavigate, useParams, useRouter, useSearch } from "@tanstack/react-router";
 import { useCatalogue, useMapDocument, useDistrictSymbolsMap } from "@/data/queries";
 import { usePersonalMap, usePersonalOverview } from "@/data/mapPieces";
@@ -48,9 +48,34 @@ import { PhoneChrome } from "@/components/phone/PhoneChrome";
 import { type PathPick, type StructureCardState } from "@/components/phone/SheetCards";
 import { desktopPanelCrumbs, desktopPanelReducer, DESKTOP_PANEL_OVERVIEW, type DesktopPanelView } from "@/map/desktopPanel";
 import { rowName } from "@/map/symbolCards";
+import "@/reader/reader.css";
 
 const SourceReader = lazy(() => import("@/reader/SourceReader").then(module => ({ default: module.SourceReader })));
 const EMPTY_DEMAND = { districts: new Set<number>(), symbols: new Set<number>() };
+
+class SourceReaderBoundary extends Component<{ children: ReactNode; modal: boolean; onClose: () => void }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children;
+    const { modal, onClose } = this.props;
+    return <section className="source-reader" data-source-reader role={modal ? "dialog" : "region"}
+      aria-modal={modal || undefined} aria-label="Source reader" onKeyDown={event => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          onClose();
+        } else if (modal && event.key === "Tab") event.preventDefault();
+      }}>
+      <header><button autoFocus onClick={onClose}>Return to map</button></header>
+      <p className="m-3" role="alert">The source reader could not load.</p>
+    </section>;
+  }
+}
 
 function sameOrder(a: ReadonlySet<number>, b: ReadonlySet<number>) {
   const order = [...b];
@@ -1130,7 +1155,13 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   const sourceRepository = otherSnapshot && snapshot ? repositoryId : undefined;
   const sourceOwner = sourceRepository ? "personal" : readOwner;
   const sourceRepo = sourceRepository ?? readRepo;
-  const sourceReader = search.read && search.file ? <Suspense fallback={null}><SourceReader key={JSON.stringify([sourceOwner, sourceRepo, sourceCommit, search.file, search.line, search.end])} modal={narrow} owner={sourceOwner} repo={sourceRepo} repositoryLabel={repositoryLabel} path={search.file} commit={sourceCommit} start={search.line} end={search.end} onClose={closeSource} /></Suspense> : null;
+  const sourceReader = search.read && search.file ? (
+    <SourceReaderBoundary key={JSON.stringify([sourceOwner, sourceRepo, sourceCommit, search.file, search.line, search.end])} modal={narrow} onClose={closeSource}>
+      <Suspense fallback={null}>
+        <SourceReader modal={narrow} owner={sourceOwner} repo={sourceRepo} repositoryLabel={repositoryLabel} path={search.file} commit={sourceCommit} start={search.line} end={search.end} onClose={closeSource} />
+      </Suspense>
+    </SourceReaderBoundary>
+  ) : null;
   const sourceAction = !search.read && sel != null && (!search.compare || search.lens_compare) ? <button ref={sourceActionRef} className={`source-action${narrow ? " source-action-sheet" : ""}`} onClick={openSource}>Read selected source</button> : null;
 
   const mapInsets = search.compare

@@ -8,7 +8,6 @@ import { search, searchKeymap, openSearchPanel, closeSearchPanel, highlightSelec
 import { useEffectiveTheme } from "@/lib/theme";
 import { API_BASE } from "@/api/client";
 import { useVisualViewportBox } from "@/hooks/useVisualViewportBox";
-import "./reader.css";
 
 // Keep grammar tags while using a palette designed for both the editor surface
 // and the deeper selection tint. The browser CI checks every rendered token
