@@ -328,6 +328,7 @@ assert.equal(caches.symFilesAsked.has(1), false, "off-viewport file card request
 assert.deepEqual(caches.symbolCardOrder, [0], "off-viewport districts leave the symbol-card priority order");
 
 const lensTarget = { file: 0, path: "src/a.ts", district: 0, symbol: { name: "Root", kind: 0, start: 0, end: 1 } };
+const both = caches.state;
 const partialMissingFile: DistrictSymbols = { ...firstCard, files: [1] };
 const partialLensState = { ...caches.state, districtSymbols: new Map([[0, partialMissingFile]]) };
 caches.state = partialLensState;
@@ -337,8 +338,7 @@ assert.equal(caches.lensStepGeometry(lensTarget).pending, true, "partial distric
 renderer.render(partialLensState);
 assert.equal(caches.pendingLensStep, pendingStep, "pending lens steps wait for the target file card");
 caches.pendingLensStep = null;
-
-const both = caches.state;
+caches.state = both;
 const neighborCard: DistrictSymbols = { ...nextCard, district: 1, files: [1], symbols: [raw.symbols[2]], symbol_indices: [20] };
 renderer.render({ ...both, districtSymbols: new Map([[0, firstCard], [1, neighborCard]]) });
 assert.equal(caches.symDecodedByDistrict.get(0)?.raw, firstCard);
