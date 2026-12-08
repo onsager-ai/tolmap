@@ -1,3 +1,4 @@
+import type { DistrictSummary } from "@bindings/DistrictSummary";
 import { useMemo, useState } from "react";
 import type { MapDocument } from "@/types";
 import { buildDistrictIndex, type DistrictIndexRow } from "@/map/districtIndex";
@@ -68,15 +69,17 @@ function CollapsibleSection({
 export function DistrictIndexList({
   doc,
   packageLayout,
+  summaries,
   onPickKeyFile,
   onSelectDistrict,
 }: {
   doc: MapDocument;
   packageLayout: PackageLayout;
+  summaries?: Record<number, DistrictSummary>;
   onPickKeyFile(fileIndex: number): void;
   onSelectDistrict(d: number): void;
 }) {
-  const index = useMemo(() => buildDistrictIndex(doc, packageLayout), [doc, packageLayout]);
+  const index = useMemo(() => buildDistrictIndex(doc, packageLayout, summaries), [doc, packageLayout, summaries]);
   return (
     <div data-district-index>
       {index.mainland.map((row) => (

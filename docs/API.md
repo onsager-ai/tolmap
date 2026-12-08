@@ -108,6 +108,30 @@ access includes private source and credential-backed management.
 | `GET /api/maps/snapshot/{snapshot_id}` | Exact saved map bytes, `x-tolmap-commit`, and `x-tolmap-repository-id` for looking up the registered name in the catalogue. Browser URL is `/snapshot/{snapshot_id}`. |
 | `GET /api/maps/personal/{repository_id}` | Latest complete map, optionally selecting a retained `commit`. History always links exact snapshot IDs. |
 
+The personal viewer uses `GET /api/maps/{owner}/{id}/query` for three operations.
+The response has a `kind` and a matching `data` value defined by the Rust
+`MapPiece` schema. Each response includes `x-tolmap-snapshot`,
+`x-tolmap-repository-id`, and `x-tolmap-commit` and uses `Cache-Control: private, no-store`. Eligible responses negotiate Brotli,
+gzip, or identity and vary by `Accept-Encoding`.
+
+- `kind=overview` returns district outlines, names, aggregate roads, landmark
+  summaries, precomputed folder and bridge facts, coverage, and the original
+  map digest. It omits the full file
+  and symbol tables. The personal repository route may resolve the latest
+  snapshot or accept a `commit` selector.
+- `kind=search&q=...` returns up to 14 file or symbol matches. An exact path
+  ranks first. The server reuses the latest queried snapshot index and keeps
+  at most 14 ranked candidates per query. Empty queries open no artifacts.
+- `kind=district&district=N` returns the district's file geometry, touching
+  imports, and available symbol detail. File and symbol indices are stable
+  within the snapshot.
+
+Search and district reads use the exact `snapshot/{snapshot_id}` route from
+the overview response. New snapshots write their pieces before publication.
+Older snapshots derive the same pieces from retained artifacts on demand and
+reuse the in-process search index.
+Whole-map reads remain available for features that use the full graph.
+
 Both map paths support `/symbols?district=N`, `/provenance`, `/source?commit=SHA&path=...`,
 `/freshness`, `/debt`, `/lenses` and `/lenses/{name}` using retained artifacts/source.
 A snapshot URL never substitutes a different snapshot at the same commit. Source

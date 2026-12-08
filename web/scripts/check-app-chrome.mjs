@@ -58,6 +58,15 @@ const commit = "1".repeat(40);
 const snapshot = { id: "snapshot", commit, indexed_at: indexedAt, files: 42, districts: 5, core_revision: null };
 const open = { method: "GET", path: "/acme/platform?commit=" + commit };
 const mapFixture = JSON.parse(gunzipSync(await readFile(new URL("../check-fixtures/django__django.json.gz", import.meta.url))));
+const personalHeaders = {
+  "x-tolmap-snapshot": "snapshot", "x-tolmap-commit": commit,
+  "x-tolmap-repository-id": "chrome-repo",
+};
+const fileDetails = Object.fromEntries(mapFixture.F.map((path, i) => [i, {
+  path, node: mapFixture.N[i], code_lines: mapFixture.C?.[i], is_test: false,
+  parcel: mapFixture.P?.[i], symbols: mapFixture.S?.[i] ?? [],
+  centroid: mapFixture.footprint_centroids?.[i], neighbourhood: mapFixture.file_neighbourhoods?.[i],
+}]));
 const mapView = "svg.map-svg path.hit[data-k^='d:']";
 const mapPath = host => host === "personal" ? "/snapshot/snapshot" : "/acme/platform";
 
@@ -97,7 +106,30 @@ async function installFixtures(context, host, mapResponse) {
   };
   if (batchApi) responses[batchApi] = { batch_id: "chrome-batch", jobs: [job, failed] };
   await context.route("**/*", async route => {
-    const path = new URL(route.request().url()).pathname;
+    const { pathname: path, searchParams } = new URL(route.request().url());
+    if (host === "personal" && path === "/api/maps/snapshot/snapshot/query") {
+      const kind = searchParams.get("kind");
+      if (kind === "overview") {
+        await mapResponse.pending;
+        const { q, lang, names, districts, roads, coverage } = mapFixture;
+        const landmarks = mapFixture.L;
+        const files = Object.fromEntries(landmarks.map(([file]) => [file, { ...fileDetails[file], parcel: null, symbols: [] }]));
+        const data = {
+          repo, q, lang, names, districts, roads, coverage, landmarks, files,
+          file_count: mapFixture.F.length, has_parcels: !!mapFixture.P,
+          map_sha256: "app-chrome-fixture", flows: [], summaries: {},
+        };
+        return route.fulfill({ json: { kind, data }, headers: personalHeaders });
+      }
+      if (kind === "district") {
+        const data = {
+          district: Number(searchParams.get("district")), files: fileDetails,
+          edges: mapFixture.E, uses: mapFixture.U, neighbourhoods: mapFixture.neighbourhoods ?? {},
+          symbols: null,
+        };
+        return route.fulfill({ json: { kind, data }, headers: personalHeaders });
+      }
+    }
     if (path === "/api/maps" + mapPath(host)) {
       await mapResponse.pending;
       return route.fulfill({

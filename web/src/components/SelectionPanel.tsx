@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import type { MapDocument, SymbolRow } from "@/types";
 import { D_, FI, LOC, districtColor } from "@/map/geometry";
 import { KCOL } from "@/map/constants";
@@ -230,6 +230,8 @@ export function DistrictBody({
   doc,
   d,
   paths,
+  detailStatus,
+  folderCount,
   onSelectFile,
   onSelectDistrict,
   onSelectDirectory,
@@ -241,6 +243,8 @@ export function DistrictBody({
   doc: MapDocument;
   d: number;
   paths: readonly DistrictPathRow[];
+  detailStatus?: ReactNode;
+  folderCount?: number;
   onSelectFile: Props["onSelectFile"];
   onSelectDistrict: Props["onSelectDistrict"];
   onSelectDirectory: Props["onSelectDirectory"];
@@ -249,10 +253,10 @@ export function DistrictBody({
   onToggleFolders(): void;
   onToggleFiles(): void;
 }) {
-  const files = [...doc.N.keys()].filter((i) => D_(doc, i) === d);
+  const folders = detailStatus ? folderCount : paths.filter((path) => !path.other).length;
   const landmarks = doc.L.filter(([i]) => D_(doc, i) === d);
-  const top = files
-    .slice()
+  const top = detailStatus ? [] : doc.N
+    .flatMap((row, i) => row[0] === d ? [i] : [])
     .sort((a, b) => FI(doc, b) + LOC(doc, b) / 60 - (FI(doc, a) + LOC(doc, a) / 60))
     .slice(0, 6);
   // which districts it actually borders, by edge weight — a fact about the
@@ -286,7 +290,7 @@ export function DistrictBody({
           ))}
         </p>
       )}
-      {paths.length > 0 && (
+      {(detailStatus || paths.length > 0) && (
         <div data-district-path-breakdown>
           <button
             type="button"
@@ -296,9 +300,10 @@ export function DistrictBody({
             className="flex w-full items-center gap-1.5 rounded-[8px] px-1 py-1 text-left text-[var(--on)] hover:bg-[var(--chrome-hover)] touch:min-h-[44px] touch:text-small"
           >
             <ChevronIcon className={`shrink-0 text-[var(--dim)] transition-transform ${foldersExpanded ? "rotate-90" : ""}`} />
-            folders ({paths.filter((path) => !path.other).length})
+            folders{folders != null && ` (${folders})`}
           </button>
-          {foldersExpanded && paths.map((path, index) =>
+          {foldersExpanded && detailStatus}
+          {foldersExpanded && !detailStatus && paths.map((path, index) =>
             path.other ? (
               <div
                 key="other"
@@ -334,8 +339,9 @@ export function DistrictBody({
           className="flex w-full items-center gap-1.5 rounded-[8px] px-1 py-1 text-left text-[var(--on)] hover:bg-[var(--chrome-hover)] touch:min-h-[44px] touch:text-small"
         >
           <ChevronIcon className={`shrink-0 text-[var(--dim)] transition-transform ${filesExpanded ? "rotate-90" : ""}`} />
-          key files ({top.length})
+          key files ({detailStatus ? Math.min(6, doc.districts[String(d)]?.size ?? 0) : top.length})
         </button>
+        {filesExpanded && !foldersExpanded && detailStatus}
         {filesExpanded && top.map((i) => (
           <button
             key={i}

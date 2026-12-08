@@ -14,6 +14,7 @@ export interface SearchHit {
 export function searchHits(doc: MapDocument, v: string): SearchHit[] {
   const out: SearchHit[] = [];
   for (let i = 0; i < doc.N.length; i++) {
+    if (!doc.N[i]) continue;
     if (doc.F[i].toLowerCase().includes(v)) {
       const base = doc.F[i].split("/").pop()!.toLowerCase();
       const stem = base.replace(/\.[a-z]+$/, "");

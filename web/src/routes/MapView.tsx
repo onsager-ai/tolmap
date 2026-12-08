@@ -5,9 +5,11 @@ import { LensWalkthrough, walkthroughHop, walkthroughStep } from "@/lens/LensWal
 import type { LensTarget } from "@bindings/LensTarget";
 import { ComparisonPanel, useComparison } from "@/comparison/ComparisonPanel";
 import { SourceReader } from "@/reader/SourceReader";
-import { useEffect, useMemo, useReducer, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type CSSProperties } from "react";
 import { useNavigate, useParams, useRouter, useSearch } from "@tanstack/react-router";
 import { useCatalogue, useMapDocument, useDistrictSymbolsMap } from "@/data/queries";
+import { usePersonalMap, usePersonalOverview } from "@/data/mapPieces";
+import { personalWeb } from "@/host";
 import { MapCanvas, type MapCanvasHandle } from "@/map/MapCanvas";
 import type { FrameInsets, MapRendererCallbacks } from "@/map/MapRenderer";
 import { buildAdj, findRoute, type Route } from "@/map/graph";
@@ -57,9 +59,12 @@ import { rowName } from "@/map/symbolCards";
  * ever receive it as props and report gestures back through callbacks. */
 export function MapView() {
   const { owner, repo } = useParams({ strict: false }) as { owner: string; repo: string };
+  return <RepositoryMap key={`${owner}/${repo}`} owner={owner} repo={repo} />;
+}
+
+function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   const search = useSearch({ strict: false }) as MapSearch;
   const navigate = useNavigate();
-  const comparison = useComparison(owner, repo, { ...search, compare: search.compare && !search.lens_compare });
   const sourceActionRef = useRef<HTMLButtonElement>(null);
   const sourceWasOpen = useRef(!!search.read);
   useEffect(() => {
@@ -72,21 +77,57 @@ export function MapView() {
   // (`?job=`) is pinned to that job's commit, and asks for symbols only once
   // the job is done.
   const early = useEarlyMapJob(search.job);
-  const { data: doc, isLoading, isError, error, source, indexedCommit, mapSha256, repositoryId } = useMapDocument(owner, repo, {
-    commit: search.base ?? search.commit ?? early.commit,
-    wait: early.waiting,
+  const [requested, setRequested] = useState<{ pin?: string; ids: Set<number> }>({ ids: new Set() });
+  const [hint, setHint] = useState<{ pin?: string; path: string; district: number }>();
+  const [quality, setQuality] = useState(false);
+  const [indexTab, setIndexTab] = useState<"districts" | "folders">("districts");
+  const [pathPick, setPathPick] = useState<PathPick | null>(null);
+  const pin = { commit: search.base ?? search.commit ?? early.commit, wait: early.waiting };
+  const overview = usePersonalOverview(owner, repo, pin);
+  const snapshot = overview.data?.snapshot ?? undefined;
+  const mapKey = personalWeb ? snapshot : pin.commit;
+  const wantedDistricts = useMemo(() => requested.pin === mapKey ? requested.ids : new Set<number>(), [requested, mapKey]);
+  const setWantedDistricts = useCallback((update: (ids: Set<number>) => Set<number>) => {
+    setRequested(current => {
+      const ids = update(current.pin === mapKey ? current.ids : new Set<number>());
+      return ids === current.ids ? current : { pin: mapKey, ids };
+    });
+  }, [mapKey]);
+  const requestDistrictDetail = useCallback((district: number) => {
+    setWantedDistricts(ids => ids.has(district) ? ids : new Set(ids).add(district));
+  }, [setWantedDistricts]);
+  const full = search.layer !== "d" || !!(quality || indexTab === "folders" || pathPick || search.dir || search.lens || search.compare);
+  const personal = usePersonalMap(overview, pin.wait, wantedDistricts, search.file, full, hint?.pin === mapKey ? hint : undefined);
+  const legacy = useMapDocument(owner, repo, pin);
+  const { data: doc, isLoading, isError, error, source, indexedCommit, mapSha256, repositoryId } = personalWeb ? personal : legacy;
+  const readOwner = snapshot ? "snapshot" : owner;
+  const readRepo = snapshot ?? repo;
+  const resolvedCommit = indexedCommit ?? pin.commit;
+  const comparison = useComparison(readOwner, readRepo, {
+    ...search,
+    compare: search.compare && !search.lens_compare && (!personalWeb || !!snapshot),
   });
+  const flows = personal.whole ? undefined : personal.overview?.flows;
+  const summaries = !personal.whole ? personal.overview?.summaries : undefined;
+  const pieces = useMemo(() => flows ? {
+    flows, requested: wantedDistricts, loaded: personal.whole ? undefined : personal.loaded, summaries,
+  } : undefined, [flows, personal.whole, personal.loaded, wantedDistricts, summaries]);
+  const layer = personalWeb && full && !personal.whole ? "d" : search.layer;
 
   // Use the registration for display and keep the route's exact snapshot for reads.
   const routeSlug = `${owner}/${repo}`;
+  const mapContext = (personalWeb ? snapshot : mapSha256 ?? resolvedCommit) ?? routeSlug;
   const repoSlug = repositoryId && owner === "snapshot" ? `personal/${repositoryId}` : routeSlug;
   const repositoryLabel = owner === "personal" || owner === "snapshot"
     ? catalogue.find((entry) => entry.repository_id && entry.slug === repoSlug)?.label
     : undefined;
   const repoLabel = repositoryLabel ?? routeSlug;
 
-  const lenses = useLenses(owner, repo, indexedCommit ?? search.base ?? search.commit ?? early.commit, search.lens, !!doc && !early.waiting);
-  const lensComparison = useLensComparison(owner, repo, search, indexedCommit, mapSha256);
+  const completeMap = !!doc && !early.waiting && (!personalWeb || personal.whole);
+  // The picker can list saved names on an overview. An active lens needs the
+  // whole file and edge tables, even if its report is already in the cache.
+  const lenses = useLenses(readOwner, readRepo, resolvedCommit, search.lens, search.lens ? completeMap : !!doc && !early.waiting);
+  const lensComparison = useLensComparison(readOwner, readRepo, search, completeMap ? indexedCommit : undefined, mapSha256);
   // Issue #348: the debt lens draws only the finding chosen in the panel or
   // walkthrough (`path`); its suggested cuts recolour the roads instead.
   // Saved lenses keep every path.
@@ -100,11 +141,10 @@ export function MapView() {
   const walkRef = useRef<((name: string, step: number, anim?: boolean) => void) | null>(null);
   const walkRestored = useRef(false);
   useEffect(() => {
-    if (walkRestored.current || !lenses.data) return;
+    if (walkRestored.current || !completeMap || !lenses.data || !search.path || !search.step || search.lens_compare) return;
     walkRestored.current = true;
-    if (search.path && search.step && !search.lens_compare) walkRef.current?.(search.path, search.step, false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lenses.data]);
+    walkRef.current?.(search.path, search.step, false);
+  }, [completeMap, lenses.data, search.path, search.step, search.lens_compare]);
 
   // Issue #82 C2 scope item 1: districts whose symbols the map/sidebar
   // currently want. Two sources add to this set and it only ever grows for
@@ -115,7 +155,6 @@ export function MapView() {
   // district unconditionally and immediately (spec: "or when a file in it is
   // selected" -- that's a deliberate, synchronous action, not something to
   // wait 200ms on).
-  const [wantedDistricts, setWantedDistricts] = useState<Set<number>>(new Set());
   const pendingDistrictsRef = useRef<Set<number>>(new Set());
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onNeedSymbols = (d: number) => {
@@ -142,15 +181,21 @@ export function MapView() {
   useEffect(() => {
     return () => {
       if (flushTimerRef.current != null) clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+      pendingDistrictsRef.current.clear();
     };
-  }, []);
-  const { map: districtSymbolsMap, loading: symbolsLoadingDistricts } = useDistrictSymbolsMap(
-    owner,
-    repo,
-    source,
-    [...wantedDistricts],
-    { commit: indexedCommit ?? search.base ?? search.commit ?? early.commit, ready: !early.waiting && !early.detailPending },
+  }, [mapKey]);
+  const legacySymbols = useDistrictSymbolsMap(
+    readOwner,
+    readRepo,
+    personalWeb && !personal.whole ? undefined : source,
+    [...wantedDistricts].filter(d => !personal.symbols?.has(d)),
+    { commit: resolvedCommit, ready: !early.waiting && !early.detailPending },
   );
+  const districtSymbolsMap = useMemo(() => personal.symbols
+    ? new Map([...personal.symbols, ...legacySymbols.map])
+    : legacySymbols.map, [personal.symbols, legacySymbols.map]);
+  const symbolsLoadingDistricts = legacySymbols.loading;
   // The job ended: the map's URL is the plain one again (a shared link
   // should not watch a finished job), while the commit stays pinned.
   useEffect(() => {
@@ -173,7 +218,7 @@ export function MapView() {
   const [sideOpen, setSideOpen] = useState(true);
   // §5/§9: the floating panel starts open above 900 px, hidden below.
   const [desktopPanelOpen, setDesktopPanelOpen] = useState(() => typeof window === "undefined" || window.innerWidth >= 900);
-  const [desktopViews, dispatchDesktopView] = useReducer(desktopPanelReducer, DESKTOP_PANEL_OVERVIEW);
+  const [desktopTrail, dispatchDesktopView] = useReducer(desktopPanelReducer, DESKTOP_PANEL_OVERVIEW);
   const [desktopSearchOpen, setDesktopSearchOpen] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const desktopIndexFocusRef = useRef<HTMLElement | null>(null);
@@ -199,10 +244,7 @@ export function MapView() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [layersOpen, setLayersOpen] = useState(false);
   const [reposOpen, setReposOpen] = useState(false);
-  const [quality, setQuality] = useState(false);
-  const [indexTab, setIndexTab] = useState<"districts" | "folders">("districts");
   const [structure, setStructure] = useState<StructureCardState | null>(null);
-  const [pathPick, setPathPick] = useState<PathPick | null>(null);
   const [pathEnds, setPathEnds] = useState<[number, number] | null>(null);
   // Issue #82 A1 scope item 5 (fullscreen), desktop and tablet only (§3: no
   // fullscreen on phones). Declared here because the frame below depends on
@@ -246,7 +288,7 @@ export function MapView() {
   const effectiveTheme = useEffectiveTheme();
   // effectiveTheme is a deliberate cache-busting key, not a value buildPackageLayout reads directly.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const packageLayout = useMemo(() => (doc ? buildPackageLayout(doc) : null), [doc, effectiveTheme]);
+  const packageLayout = useMemo(() => (doc ? buildPackageLayout(doc, pieces?.loaded) : null), [doc, pieces?.loaded, effectiveTheme]);
 
   // Fullscreen targets the whole desktop shell so its floating command bar,
   // actions, panel and controls stay present in both the API and CSS paths.
@@ -299,8 +341,8 @@ export function MapView() {
   const { maxCh, maxCx } = useMemo(() => {
     if (!doc) return { maxCh: 1, maxCx: 1 };
     return {
-      maxCh: Math.max(1, ...doc.N.map((r) => r[5])),
-      maxCx: Math.max(1, ...doc.N.map((r) => r[4])),
+      maxCh: doc.N.reduce((max, row) => Math.max(max, row[5]), 1),
+      maxCx: doc.N.reduce((max, row) => Math.max(max, row[4]), 1),
     };
   }, [doc]);
 
@@ -338,6 +380,14 @@ export function MapView() {
     && (row[1] === walkStop!.symbol!.name || walkStop!.symbol!.name.endsWith(`.${row[1]}`))
     && row[3] === walkStop!.symbol!.start) ?? -1;
   const renderHSym = selHSym ?? (walkSymbols && walkLocal >= 0 ? walkSymbols.symbol_indices[walkLocal] : null);
+  const selectedHierarchy = sel != null && selHSym != null && doc ? districtSymbolsMap.get(D_(doc, sel)) : undefined;
+  const selectedHierRow = selHSym == null ? undefined : selectedHierarchy?.symbols[selectedHierarchy.symbol_indices.indexOf(selHSym)];
+  const selectedSymbolLabel = selHSym == null ? flatSymbol?.[0] : selectedHierRow && rowName(selectedHierRow);
+  // A symbol name can arrive after its selection. Update the crumb without replacing the trail.
+  const desktopViews = useMemo(() => selectedSymbolLabel ? desktopTrail.map(view =>
+    view.type === "symbol" && view.file === sel && view.hierarchicalSymbol === (selHSym ?? undefined) &&
+      (selHSym != null || view.symbol === (selSym ?? undefined)) ? { ...view, label: selectedSymbolLabel } : view,
+  ) : desktopTrail, [desktopTrail, sel, selHSym, selSym, selectedSymbolLabel]);
   const desktopReaderEntry = useRef(false);
   function sourceRange(file: number, symbol?: number | null, hierarchical?: number | null) {
     const h = doc && hierarchical != null ? districtSymbolsMap.get(D_(doc, file)) : undefined;
@@ -367,6 +417,14 @@ export function MapView() {
     if (sel != null && districtClass(doc.districts[String(doc.N[sel][0])]) !== "unconnected") canvasRef.current?.panTo(sel);
     else if (selD != null) canvasRef.current?.panToDistrict(selD);
   }, [desktopPanelOpen, narrow, doc, sel, selD]);
+  const lastLoadedFile = useRef<number | null>(null);
+  useEffect(() => {
+    if (!personalWeb || !doc) return;
+    if (sel != null && sel !== lastLoadedFile.current && districtClass(doc.districts[String(D_(doc, sel))]) !== "unconnected") {
+      canvasRef.current?.panTo(sel);
+    }
+    lastLoadedFile.current = sel;
+  }, [doc, sel]);
   // At Full the phone sheet covers the map up to the pill, leaving no rect
   // to frame into; a camera move made then (Zoom to district from the card)
   // frames as at Half, so it lands where the map shows again once the sheet
@@ -396,7 +454,7 @@ export function MapView() {
   const selSymbolsLoading =
     selFileDistrict != null &&
     !selSymbolsDoc &&
-    (!wantedDistricts.has(selFileDistrict) || symbolsLoadingDistricts.has(selFileDistrict));
+    (personalWeb && !personal.whole ? !personal.loaded?.has(selFileDistrict) && !personal.unavailable.has(selFileDistrict) : !wantedDistricts.has(selFileDistrict) || symbolsLoadingDistricts.has(selFileDistrict));
 
   // Spec item 1's other trigger ("or when a file in it is selected"): add
   // the selected file's district to `wantedDistricts` immediately, not on
@@ -406,7 +464,8 @@ export function MapView() {
   useEffect(() => {
     if (selFileDistrict == null) return;
     setWantedDistricts((prev) => (prev.has(selFileDistrict) ? prev : new Set(prev).add(selFileDistrict)));
-  }, [selFileDistrict]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selFileDistrict, mapKey]);
 
   // Resolves a card tap's GLOBAL symbol index back to its file, across every
   // district currently loaded -- the renderer only ever reports a symbol it
@@ -461,7 +520,8 @@ export function MapView() {
   // target into view (at the CURRENT zoom) for the others -- one function,
   // no flag to thread through every caller.
   function selectFile(i: number, opts: { symbol?: number } = {}) {
-    if (!doc) return;
+    if (!doc?.N[i]) return;
+    if (personalWeb) setHint({ pin: mapKey, path: doc.F[i], district: D_(doc, i) });
     if (!narrow) {
       const district = D_(doc, i);
       if (opts.symbol != null) {
@@ -521,6 +581,9 @@ export function MapView() {
       selectDistrict(pick.d);
       framePeekNow();
       canvasRef.current?.panToDistrict(pick.d);
+    } else if (pick.path && pick.district != null && !doc?.N[pick.i]) {
+      setHint({ pin: mapKey, path: pick.path, district: pick.district });
+      updateSearch({ file: pick.path, sym: pick.kind === "symbol" ? pick.s : undefined, hsym: undefined, d: undefined, dir: undefined });
     } else {
       selectFile(pick.i, pick.kind === "symbol" ? { symbol: pick.s } : {});
     }
@@ -687,7 +750,7 @@ export function MapView() {
       clearPath();
     }
   };
-  const phoneHasSelection = sel != null || selD != null || !!search.dir || !!structure || !!pathPick;
+  const phoneHasSelection = sel != null || selD != null || (!!search.file && (personal.selectionPending || !!personal.selectionError)) || !!search.dir || !!structure || !!pathPick;
   // Source can finish loading before the map. Establish deep-link history
   // from its URL immediately, including files absent from the map document.
   const phoneHistorySelection = phoneHasSelection || (!!search.file && (!doc || !!search.read));
@@ -768,24 +831,21 @@ export function MapView() {
   // Landscape also opens its collapsed side sheet (§9). Desktop selections
   // restart the panel trail below.
   const selKey = `${sel}|${selSym}|${selHSym}|${selD}|${search.dir ?? ""}`;
-  const prevSelKeyRef = useRef<string | null>(null);
+  const previousSelection = useRef<{ key: string; map: string } | null>(null);
   useEffect(() => {
     if (!doc) return;
-    if (narrow && prevSelKeyRef.current == null) {
-      prevSelKeyRef.current = selKey;
-      return;
-    }
-    const changed = prevSelKeyRef.current !== selKey;
-    prevSelKeyRef.current = selKey;
+    const previous = previousSelection.current;
+    const changed = previous?.key !== selKey;
+    previousSelection.current = { key: selKey, map: mapContext };
     if (!narrow) {
+      // Pieces and the whole map share a selection. Keep the view pushed above it.
+      if (!changed && previous?.map === mapContext) return;
       if (sel != null && selHSym != null) {
         const d = D_(doc, sel);
-        const raw = districtSymbolsMap.get(d);
-        const local = raw?.symbol_indices.indexOf(selHSym) ?? -1;
-        dispatchDesktopView({ type: "map-symbol", district: d, file: sel, label: raw && local >= 0 ? rowName(raw.symbols[local]) : "Symbol", hierarchicalSymbol: selHSym });
+        dispatchDesktopView({ type: "map-symbol", district: d, file: sel, label: selectedSymbolLabel ?? "Symbol", hierarchicalSymbol: selHSym });
       } else if (sel != null && selSym != null) {
         const d = D_(doc, sel);
-        dispatchDesktopView({ type: "map-symbol", district: d, file: sel, label: doc.S?.[String(sel)]?.[selSym]?.[0] ?? "Symbol", symbol: selSym });
+        dispatchDesktopView({ type: "map-symbol", district: d, file: sel, label: selectedSymbolLabel ?? "Symbol", symbol: selSym });
       } else if (sel != null) {
         dispatchDesktopView({ type: "map-file", district: D_(doc, sel), file: sel });
       } else if (selD != null) {
@@ -793,15 +853,11 @@ export function MapView() {
       } else {
         dispatchDesktopView({ type: "overview" });
       }
-      if (changed) {
-        setQuality(false);
-        setPathPick(null);
-        setPathEnds(null);
-        setRoute(null);
-      }
+      setQuality(false);
+      clearPath();
       return;
     }
-    if (!changed) return;
+    if (!previous || !changed) return;
     setQuality(false);
     setStructure(null);
     if (restoreComparisonRef.current) {
@@ -812,7 +868,7 @@ export function MapView() {
     }
     if (sel != null || selD != null) setSideOpen(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selKey, doc]);
+  }, [selKey, mapContext, doc]);
   // Map quality is a Full-sheet view on a phone; the sheet leaving
   // Half/Full ends it. The desktop view stack owns its own card history.
   useEffect(() => {
@@ -857,7 +913,7 @@ export function MapView() {
 
   /** §4.7: the second file of a path. */
   function completePath(i: number) {
-    if (!doc || !pathPick || i === pathPick.anchor) return;
+    if (!doc || !pathPick || i === pathPick.anchor || (personalWeb && !personal.whole)) return;
     const ends: [number, number] = pathPick.dir === "from" ? [pathPick.anchor, i] : [i, pathPick.anchor];
     setPathEnds(ends);
     setRoute(findRoute(doc, adj, ends[0], ends[1]));
@@ -966,6 +1022,10 @@ export function MapView() {
       if (!narrow || !doc) return false;
       const detail = structureDetail(doc, key) ?? (key.startsWith("lh:") || key.startsWith("ln:") ? { kind: "lens" as const, pairs: [], pairTotal: 0, files: [], district: null } : null);
       if (!detail) return false;
+      const flow = flows?.find(({ a, b }) => key === `r:${a}:${b}`);
+      if (flow && !personal.whole && !personal.loaded?.has(flow.a) && !personal.loaded?.has(flow.b)) {
+        setWantedDistricts(previous => new Set(previous).add(flow.a));
+      }
       setStructure({ key, lines, detail });
       changeDetent("peek");
       return true;
@@ -973,12 +1033,13 @@ export function MapView() {
     onSelectDirectory: (path) => selectDirectory(path),
     onPreviewDirectory: (path) => setPreviewDirectory(path && doc ? { repo: doc.repo, path } : null),
     onNeedSymbols: (d) => onNeedSymbols(d),
+    onNeedDistrict: (d) => onNeedSymbols(d),
   };
 
   const comparisonChrome = search.lens_compare ? <LensComparisonPanel search={search} result={lensComparison} list={lenses.list.data} update={updateSearch} pick={pickLensStop} embedded={narrow} expanded={!narrow || landscape || detent !== "peek"} onExpand={() => changeDetent("half")} /> : search.compare ? <ComparisonPanel search={search} data={comparison.data} pending={comparison.isPending} refreshing={comparison.isFetching && !!comparison.data} error={comparison.error} retry={() => { void comparison.refetch(); }} update={updateSearch} read={(file, commit) => { if (narrow) { pushOverlay("reader"); updateSearch({file, source_commit: commit, read: true, line: 1, end: 1}); } else { desktopReaderEntry.current = true; navigate({to: ".", search: (prev: Record<string, unknown>) => ({...prev, file, source_commit: commit, read: true, line: 1, end: 1}), state: true}); } }} pick={(file, d) => { updateSearch({file, d, read: undefined, source_commit: undefined}); if (d != null) canvasRef.current?.panToDistrict(d); else if (file) { const i = doc?.F.indexOf(file) ?? -1; if (i >= 0) canvasRef.current?.panTo(i); } }} /> : <button className="impact-launch" onClick={() => updateSearch({compare: true})}>Compare commits</button>;
   if (isLoading) {
     return (
-      <div className="flex h-full items-center justify-center bg-[var(--chrome)] text-small text-[var(--dim)]">
+      <div role="status" data-map-progress className="flex h-full items-center justify-center bg-[var(--chrome)] text-small text-[var(--dim)]">
         <LoadProgressIndicator progressKey={`map:${owner}/${repo}`} label={`${owner}/${repo}`} />
       </div>
     );
@@ -1035,7 +1096,8 @@ export function MapView() {
    * replaced, so Back never walks back through steps (docs/UX.md §3.4). */
   function goStep(name: string, step: number, anim = true) {
     const current = walkthroughStep(lenses.data?.report, name, step);
-    if (!doc || !current) return;
+    if (!completeMap || !doc || !current) return;
+    walkRestored.current = true;
     const { path, index, stop } = current;
     if (stop.target) {
       pickLensStop(stop.target);
@@ -1061,7 +1123,12 @@ export function MapView() {
   const lensPanel = <LensPanel compare={compareLens} lenses={lenses} name={search.lens} select={chooseLens} pick={pickLensStop} walk={narrow || search.lens_compare ? undefined : (path) => goStep(path, 1)} focus={search.path} show={showPath} mode={narrow ? "picker" : "full"} />;
   const activeLens = search.lens ? <LensPanel compare={compareLens} lenses={lenses} name={search.lens} select={chooseLens} pick={pickLensStop} walk={search.lens_compare ? undefined : (path) => goStep(path, 1)} focus={search.path} show={showPath} mode="sheet" details={detent === "peek" ? () => changeDetent("half") : undefined} /> : undefined;
 
-  const sourceReader = search.read && search.file ? <SourceReader key={JSON.stringify([owner, repo, search.source_commit ?? indexedCommit ?? search.base ?? search.commit ?? early.commit, search.file, search.line, search.end])} modal={narrow} owner={owner} repo={repo} repositoryLabel={repositoryLabel} path={search.file} commit={search.source_commit ?? indexedCommit ?? search.base ?? search.commit ?? early.commit} start={search.line} end={search.end} onClose={closeSource} /> : null;
+  const sourceCommit = search.source_commit ?? resolvedCommit;
+  const otherSnapshot = !!search.source_commit && search.source_commit !== resolvedCommit;
+  const sourceRepository = otherSnapshot && snapshot ? repositoryId : undefined;
+  const sourceOwner = sourceRepository ? "personal" : readOwner;
+  const sourceRepo = sourceRepository ?? readRepo;
+  const sourceReader = search.read && search.file ? <SourceReader key={JSON.stringify([sourceOwner, sourceRepo, sourceCommit, search.file, search.line, search.end])} modal={narrow} owner={sourceOwner} repo={sourceRepo} repositoryLabel={repositoryLabel} path={search.file} commit={sourceCommit} start={search.line} end={search.end} onClose={closeSource} /> : null;
   const sourceAction = !search.read && sel != null && (!search.compare || search.lens_compare) ? <button ref={sourceActionRef} className={`source-action${narrow ? " source-action-sheet" : ""}`} onClick={openSource}>Read selected source</button> : null;
 
   const mapInsets = search.compare
@@ -1078,14 +1145,42 @@ export function MapView() {
       }
     : frameInsets;
 
+  const road = flows?.find(({ a, b }) => structure?.key === `r:${a}:${b}`);
+  let visibleStructure = structure;
+  if (structure && road && !personal.whole) {
+    const detail = structureDetail(doc, structure.key) ?? structure.detail;
+    const ready = personal.loaded?.has(road.a) || personal.loaded?.has(road.b);
+    const status = !ready && (
+      <DetailStatusNote inline narrow={narrow} pending={!personal.unavailable.has(road.a)}
+        failed="imports" pendingText="Loading imports…" failedText="Saved imports unavailable."
+        retry={() => void personal.retryDistrict(road.a)} />
+    );
+    visibleStructure = { ...structure, detail: { ...detail, pairTotal: road.total }, status };
+  }
+  const wholeNote = (personal.wholeError || personal.wholePending) && (
+    <DetailStatusNote inline narrow={narrow} pending={personal.wholePending} failed="map"
+      pendingText="Loading map data…" failedText="Map data unavailable."
+      retry={() => void personal.retryWhole()} />
+  );
+  const detailStatus = (personal.selectionError || personal.selectionPending) ? (
+    <DetailStatusNote inline narrow={narrow} pending={personal.selectionPending} failed="file"
+      pendingText="Loading file detail…" failedText="Saved file detail unavailable."
+      retry={() => void personal.retrySelection()} />
+  ) : undefined;
+  const districtDetailStatus = summaries && selD != null && !personal.loaded?.has(selD) ? (
+    <DetailStatusNote inline narrow={narrow} pending={!personal.unavailable.has(selD)} failed="district"
+      pendingText="Loading district detail…" failedText="Saved district detail unavailable."
+      retry={() => void personal.retryDistrict(selD)} />
+  ) : undefined;
   const mapCanvas = (
     <MapCanvas
-      key={`${owner}/${repo}:${search.base ?? search.commit ?? early.commit ?? ""}`}
+      key={mapKey ?? `${owner}/${repo}`}
       doc={doc}
+      pieces={pieces}
       impactFiles={!comparison.isFetching && !comparison.error ? comparison.data?.report.files.map(f => f.base_path ?? f.path) : undefined}
       impactDistricts={!comparison.isFetching && !comparison.error ? comparison.data?.report.districts.map(d => d.id) : undefined}
       geo={search.geo}
-      layer={search.layer}
+      layer={layer}
       sel={sel}
       selSym={selSym}
       selD={selD}
@@ -1121,7 +1216,8 @@ export function MapView() {
           style={{ left: `calc(${mapLeft} + 12px)`, right: "calc(68px + env(safe-area-inset-right, 0px))",
             top: `calc(${early.detailPending || early.detailFailed ? 72 : 122}px + var(--map-safe-top))` }}>
           <DetailStatusNote pending={early.detailPending} failed={early.detailFailed} narrow mapLeft={mapLeft} inline />
-          <SnapshotFreshnessNote owner={owner} repo={repo} commit={indexedCommit} narrow mapLeft={mapLeft} inline />
+          {wholeNote}
+          <SnapshotFreshnessNote owner={readOwner} repo={readRepo} commit={indexedCommit} narrow mapLeft={mapLeft} inline />
         </div>
         {!search.lens_compare && comparisonChrome}
         <PhoneChrome
@@ -1131,6 +1227,12 @@ export function MapView() {
           activeLens={activeLens}
           sourceAction={sourceAction}
           doc={doc}
+          mapPath={personal.mapPath}
+          summaries={summaries}
+          detailStatus={detailStatus}
+          pendingFile={search.file}
+          districtDetailStatus={districtDetailStatus}
+          onRequestDistrictDetail={summaries ? requestDistrictDetail : undefined}
           packageLayout={packageLayout}
           packageGrouping={packageGrouping}
           landscape={landscape}
@@ -1140,7 +1242,7 @@ export function MapView() {
           repoSlug={repoSlug}
           repoLabel={repoLabel}
           registeredRepository={repositoryLabel != null}
-          layer={search.layer}
+          layer={layer}
           depthAuto={search.depth == null}
           maxCh={maxCh}
           maxCx={maxCx}
@@ -1180,12 +1282,12 @@ export function MapView() {
             setQuality(open);
             changeDetent(open ? "full" : "peek");
           }}
-          indexTab={activeDirectory ? "folders" : indexTab}
+          indexTab={personalWeb && !personal.whole ? "districts" : activeDirectory ? "folders" : indexTab}
           onIndexTab={(t) => {
             setIndexTab(t);
             if (detent === "peek") changeDetent("half");
           }}
-          structure={structure}
+          structure={visibleStructure}
           onCloseStructure={() => setStructure(null)}
           pathPick={pathPick}
           pathEnds={pathEnds}
@@ -1230,6 +1332,11 @@ export function MapView() {
   // ---------- desktop and tablet (docs/UX.md §5, §9) ----------
   const cardProps = {
     doc,
+    detailStatus,
+    pendingFile: search.file,
+    districtDetailStatus,
+    districtSummary: selD == null ? undefined : summaries?.[selD],
+    onRequestDistrictDetail: summaries ? requestDistrictDetail : undefined,
     packageLayout,
     sel,
     selSym,
@@ -1244,7 +1351,7 @@ export function MapView() {
     compactRows: profile === "desktop",
     quality,
     onCloseQuality: () => setQuality(false),
-    structure,
+    structure: visibleStructure,
     onCloseStructure: () => setStructure(null),
     pathPick,
     pathEnds,
@@ -1298,16 +1405,18 @@ export function MapView() {
         }}
       >
         <DetailStatusNote pending={early.detailPending} failed={early.detailFailed} narrow={false} inline />
-        <SnapshotFreshnessNote owner={owner} repo={repo} commit={indexedCommit} narrow={false} inline />
+        {wholeNote}
+          <SnapshotFreshnessNote owner={readOwner} repo={readRepo} commit={indexedCommit} narrow={false} inline />
       </div>
       {comparisonChrome}
       {!narrow && sourceAction}
       <DesktopChrome
         catalogue={catalogue}
         doc={doc}
+        mapPath={personal.mapPath}
         repoSlug={repoSlug}
         repoLabel={repoLabel}
-        layer={search.layer}
+        layer={layer}
         onLayer={(layer) => updateSearch({ layer })}
         touch={touch}
         panelTabLabel={panelTabLabel}
@@ -1332,6 +1441,8 @@ export function MapView() {
         walkthrough={walkthrough}
         lenses={lensPanel}
         doc={doc}
+        mapContext={mapContext}
+        summaries={summaries}
         repoLabel={repoLabel}
         registeredRepository={repositoryLabel != null}
         packageLayout={packageLayout}
@@ -1340,8 +1451,8 @@ export function MapView() {
         panelOpen={desktopPanelOpen}
         panelTabLabel={panelTabLabel}
         views={desktopViews}
-        layer={search.layer}
-        indexTab={activeDirectory ? "folders" : indexTab}
+        layer={layer}
+        indexTab={personalWeb && !personal.whole ? "districts" : activeDirectory ? "folders" : indexTab}
         activeDirectory={activeDirectory}
         onIndexTab={setIndexTab}
         onPanelOpen={setDesktopPanelOpen}

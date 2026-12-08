@@ -404,6 +404,8 @@ pub struct MapDocument {
     // graph edges: they describe compilation reachability, not name use.
     #[serde(rename = "D", default, skip_serializing_if = "Option::is_none")]
     pub debt: Option<DebtSidecar>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_files: Option<BTreeSet<usize>>,
 }
 
 /// Optional debt evidence, indexed against `MapDocument::files`.
