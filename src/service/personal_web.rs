@@ -31,7 +31,7 @@ use std::{
     sync::{Arc, Mutex},
     time::SystemTime,
 };
-use tower_http::compression::{CompressionLayer, CompressionLevel};
+use tower_http::compression::CompressionLayer;
 use uuid::Uuid;
 
 pub struct WebState {
@@ -142,9 +142,8 @@ pub fn router(static_dir: Option<&PathBuf>, state: Arc<WebState>) -> Router {
         // Response layers run from the inner router outwards: inject into
         // plaintext HTML before compression encodes the response body.
         .layer(middleware::map_response(mark_personal))
-        // Brotli defaults to quality 11. This compression runs for every
-        // request to a saved map, so explicitly use a fast encoder setting.
-        .layer(CompressionLayer::new().quality(CompressionLevel::Precise(3)))
+        // tower-http uses Brotli quality 4 for on-the-fly compression.
+        .layer(CompressionLayer::new())
         .layer(middleware::from_fn(move |request, next| {
             browser_requests(loopback, request, next)
         }))
