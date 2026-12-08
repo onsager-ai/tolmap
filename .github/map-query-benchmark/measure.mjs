@@ -406,27 +406,73 @@ async function geometryAndSelection(page, phone, origin, info, mode, query, step
       // Probe the unobscured viewport at a fixed cost regardless of file count.
       const divisions = 12;
       for (let row = 0; row < divisions; row++) {
-        const y = 100 + (innerHeight - 340) * (row + 0.5) / divisions;
+        const y = Math.round(100 + (innerHeight - 340) * (row + 0.5) / divisions);
         for (let col = 0; col < divisions; col++) {
-          const x = 20 + (innerWidth - 40) * (col + 0.5) / divisions;
+          const x = Math.round(20 + (innerWidth - 40) * (col + 0.5) / divisions);
           const hit = document.elementFromPoint(x, y)?.closest("[data-k]");
-          if (hit?.matches('svg.map-svg [data-footprint-cell][data-k^="f:"]')) return { x, y };
+          if (hit?.matches('svg.map-svg [data-footprint-cell][data-k^="f:"]')) {
+            const { left, top, width, height } = hit.getBoundingClientRect();
+            return { x, y, key: hit.getAttribute("data-k"), district: hit.getAttribute("data-footprint-district"),
+              path: hit.querySelector("title")?.textContent.split("\n")[0], bounds: [left, top, width, height] };
+          }
         }
       }
       return null;
     });
-    assert(point, "no rendered file footprint could be tapped");
-    const tap = () => phone ? page.touchscreen.tap(point.x, point.y) : page.mouse.click(point.x, point.y);
+    assert(point?.path && point.district != null, "no identifiable rendered file footprint could be tapped");
+    const tap = ({ x, y }) => phone ? page.touchscreen.tap(x, y) : page.mouse.click(x, y);
     step("tap footprint and await district card");
-    await tap();
+    await tap(point);
+    const firstTapFinished = performance.now();
     await page.locator('[data-sheet-card="district"]').waitFor({ state: "visible" });
-    assert(new URL(page.url()).searchParams.has("d"), "first footprint tap did not select a district");
-    step("tap footprint again and await file card");
-    await tap();
-    await page.locator('[data-sheet-card="file"] [data-link-counts]').waitFor({ state: "visible" });
-    const selected = new URL(page.url()).searchParams.get("file");
-    assert(selected, "second footprint tap did not select a file");
-    return { signature, rows: rows.length, colorCount, wholeMapBytes, selected: createHash("sha256").update(selected).digest("hex") };
+    const district = new URL(page.url()).searchParams;
+    assert(district.get("d") === point.district && !district.has("file"),
+      "first footprint tap did not select the footprint's district");
+
+    step("recheck the same footprint after district selection");
+    // gestures.ts treats nearby touch taps within 300 ms as zoom. The
+    // district card can appear within that window, so give the first tap
+    // time to expire before testing the next single tap.
+    if (phone) await delay(350);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const { second, originalHit, bounds } = await page.evaluate(({ x, y, key }) => {
+      const cell = document.querySelector(`svg.map-svg [data-footprint-cell][data-k="${key}"]`);
+      const isCell = (el) => cell != null && el?.closest("[data-k]") === cell;
+      const original = document.elementFromPoint(x, y);
+      const originalHit = isCell(original) ? "same footprint"
+        : original?.closest("[data-phone-sheet]") ? "phone sheet"
+        : original?.closest("svg.map-svg") ? "other map geometry" : "outside map";
+      if (!cell) return { second: null, originalHit, bounds: null };
+      const { left, top, right, bottom, width, height } = cell.getBoundingClientRect();
+      const bounds = [left, top, width, height];
+      if (isCell(original)) return { second: { x, y }, originalHit, bounds };
+      // Selecting the district can move the camera or paint labels over the
+      // first point. Look only within the original file's visible bounds.
+      const fractions = [0.5, 0.25, 0.75, 0.1, 0.9];
+      const x0 = Math.max(0, left);
+      const y0 = Math.max(0, top);
+      const w = Math.min(innerWidth, right) - x0;
+      const h = Math.min(innerHeight, bottom) - y0;
+      if (w > 0 && h > 0) {
+        for (const dy of fractions) for (const dx of fractions) {
+          const x = Math.round(x0 + dx * w);
+          const y = Math.round(y0 + dy * h);
+          if (isCell(document.elementFromPoint(x, y))) return { second: { x, y }, originalHit, bounds };
+        }
+      }
+      return { second: null, originalHit, bounds };
+    }, point);
+    step(`verified footprint hit after ${round(performance.now() - firstTapFinished)} ms; original hit: ${originalHit}; bounds changed: ${point.bounds.some((value, i) => value !== bounds?.[i])}; second point found: ${!!second}`);
+    assert(second, "the same file footprint had no verified tap point after district selection");
+
+    step("tap footprint again and await exact file selection");
+    await tap(second);
+    await page.waitForURL(url => url.searchParams.get("file") === point.path);
+    step("await the selected file card and link counts");
+    const card = page.locator('[data-sheet-card="file"]');
+    await card.locator("[data-link-counts]").waitFor({ state: "visible" });
+    await card.getByText(point.path, { exact: true }).first().waitFor({ state: "visible" });
+    return { signature, rows: rows.length, colorCount, wholeMapBytes, selected: createHash("sha256").update(point.path).digest("hex") };
   }
   return { signature, rows: rows.length, colorCount, wholeMapBytes };
 }
