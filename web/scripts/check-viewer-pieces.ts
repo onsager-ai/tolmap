@@ -56,6 +56,10 @@ const view: DistrictViewport = {
   visible: new Set([3, 2, 4, 5, 8]), protected: new Set([1]), candidates: ordered, overview: false, limit: 2,
 };
 assert.deepEqual([...viewportRequests(view, new Set(), new Set())], [3, 2]);
+assert.deepEqual([...viewportRequests({ ...view, protected: new Set([3]) }, new Set(), new Set())], [3, 2],
+  "an unrequested protected district still gets a detail request when it is a candidate");
+assert.deepEqual([...viewportRequests({ ...view, protected: new Set([3]) }, new Set([3]), new Set())], [3, 2, 4],
+  "an already-requested protected district does not use a priority slot");
 assert.deepEqual([...viewportRequests(view, new Set([9, 1, 2]), new Set())], [1, 2, 3],
   "new centre starts immediately, obsolete in-flight work is dropped and explicit requests stay");
 assert.deepEqual([...viewportRequests({ ...view, limit: 3 }, new Set([3]), new Set([3]))], [3, 2, 4, 5]);
@@ -65,6 +69,8 @@ assert.equal(viewportRequests({ ...view, candidates: null }, sameCamera, new Set
 const selectedOverview = { ...view, protected: new Set([1]), candidates: null };
 assert.deepEqual([...viewportRequests(selectedOverview, new Set(), new Set())], [],
   "a selected overview district does not start a detail request");
+assert.deepEqual([...viewportRequests({ ...selectedOverview, candidates: [] }, new Set(), new Set())], [],
+  "a selected overview district with no candidates does not start a detail request");
 assert.deepEqual([...retainDistricts(new Set([1]), selectedOverview)], [1],
   "a selected overview district already requested stays pinned");
 assert.deepEqual([...retainDistricts(new Set([0, 1, 2, 3, 4, 5, 6, 7]), view)], [1, 7, 2, 3, 4, 5]);
