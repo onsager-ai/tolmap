@@ -40,6 +40,7 @@
 import { chromium } from "playwright";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 import { runJobPageChecks } from "./check-view-jobs.mjs";
 import { cameraBoxes, settleCamera, zoomInSettled } from "./camera-settle.mjs";
 
@@ -6259,6 +6260,12 @@ async function checkPhonePathMode(browser, base, profile) {
 // check-legacy-terrain.mjs and checkDistrictRefinement already use.
 // ---------------------------------------------------------------------------
 
+async function reportHomeInformation(page, label, bindings) {
+  const { checkBlockInformation } = await import(pathToFileURL(process.env.TOLMAP_BLOCK_CHECK).href);
+  const information = await checkBlockInformation(page, bindings);
+  report(information.findings.length === 0, label, JSON.stringify(information));
+}
+
 async function checkHomeLoaded(browser, base) {
   const label = "Home: loaded catalogue (mock API + bundled maps)";
   console.log(`\n${label}`);
@@ -6283,6 +6290,13 @@ async function checkHomeLoaded(browser, base) {
     `${label}: the row shows files, districts (singular for a count of 1) and language, straight from the API`,
     rowText,
   );
+  await reportHomeInformation(page, `${label}: repository counts appear once`, {
+    metrics: [{
+      key: "files-and-districts/mockorg-already-indexed/current-map",
+      selector: '[data-catalogue-row]:has-text("mockorg/already-indexed")',
+      required: true,
+    }],
+  });
 
   await context.close();
 }
@@ -6307,6 +6321,10 @@ async function checkHomeEmptyCatalogue(browser, base) {
   report(/no repositories mapped/i.test(await page.locator("[data-catalogue-empty]").innerText()), `${label}: plain empty-state copy, not a raw "0 results"`);
   report((await page.locator("[data-catalogue-error]").count()) === 0, `${label}: not shown as an error -- an empty list is not a failure`);
   report(!(await page.locator('[data-repo-field]').isDisabled()), `${label}: the service is reachable -- the submit field stays enabled`);
+  await reportHomeInformation(page, `${label}: empty catalogue stays compact`, {
+    states: [{ id: "empty-catalogue", selector: "[data-catalogue-empty]", state: "empty",
+      maxHeight: 44, fullCard: '[data-catalogue-empty]:has(h1, h2)', required: true }],
+  });
   await context.close();
 
   // A Docker image can omit the generated index altogether. A missing static

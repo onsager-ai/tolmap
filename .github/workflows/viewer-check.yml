@@ -200,8 +200,18 @@ jobs:
       - name: Vite log on comparison failure
         if: failure()
         run: tail -n 120 vite.log || true
+      - name: Fetch the pinned shared browser check
+        run: |
+          pin=60f4ba75c4787ed4a606447c145d103dc8d5527b
+          checker="$RUNNER_TEMP/block-information.mjs"
+          curl --fail --silent --show-error --location \
+            "https://raw.githubusercontent.com/onsager-ai/onsager/$pin/checks/ui/block-information.mjs" --output "$checker"
+          printf '%s  %s\n' 0c23172fb0b4ef56d79ab551a421d2e3ee3a568f58eeb06c898836db16921136 "$checker" | sha256sum --check
+          echo "TOLMAP_BLOCK_CHECK=$checker" >> "$GITHUB_ENV"
       - name: check:view (${{ matrix.profile }})
-        run: node scripts/check-view-stability.mjs --base http://127.0.0.1:5176 --profile ${{ matrix.profile }}
+        run: |
+          node scripts/ui27-checker-fixtures.mjs "$TOLMAP_BLOCK_CHECK" playwright
+          node scripts/check-view-stability.mjs --base http://127.0.0.1:5176 --profile ${{ matrix.profile }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
