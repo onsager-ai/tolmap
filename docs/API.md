@@ -135,9 +135,13 @@ Whole-map reads remain available for features that use the full graph.
 
 Both map paths support `/symbols?district=N`, `/provenance`, `/source?commit=SHA&path=...`,
 `/freshness`, `/debt`, `/lenses` and `/lenses/{name}` using retained artifacts/source.
-A symbols request may add `files=F[,F...]` with 1–256 non-negative file IDs to
-retain only their symbols. Add `view=cards` to omit relationship edges; it may be used with
-or without `files`.
+On `GET /api/maps/{owner}/{id}/symbols`, add `files=F[,F...]` with 1–256
+non-negative file IDs to restrict the response to those files. Add `view=cards`
+to omit relationship edges. Add `depth=top` to keep only top-level symbols and
+their geometry, omit class header rings, and retain file-level geometry. Any
+remaining edges connect retained symbols. These parameters work independently
+and can be combined. Omit `depth` for the full symbol hierarchy. Unsupported
+`depth` values return HTTP 400.
 A snapshot URL never substitutes a different snapshot at the same commit. Source
 requires the snapshot's immutable commit and uses the existing bounded Git-blob
 reader. Missing source remains explicit. Individual snapshot deletion and the

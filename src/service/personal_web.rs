@@ -24,9 +24,9 @@ use rustix::fs::{open, openat, Mode, OFlags};
 use serde::Deserialize;
 use sha2::Digest;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, VecDeque},
     fs::File,
-    io,
+    io::{self, Read},
     os::unix::fs::MetadataExt,
     path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex},
@@ -40,6 +40,7 @@ pub struct WebState {
     controls: Mutex<HashMap<String, Arc<PersonalControl>>>,
     slots: Arc<tokio::sync::Semaphore>,
     search: Mutex<Option<CachedSearch>>,
+    symbols: Mutex<VecDeque<CachedDistrictSymbols>>,
 }
 impl WebState {
     pub fn new(library: Library) -> Arc<Self> {
@@ -50,6 +51,7 @@ impl WebState {
             library,
             controls: Mutex::new(HashMap::new()),
             search: Mutex::new(None),
+            symbols: Mutex::new(VecDeque::new()),
         })
     }
     fn repository(&self, id: &str) -> Result<Repository, ApiError> {
@@ -762,6 +764,7 @@ struct MapQuery {
     district: Option<usize>,
     files: Option<String>,
     view: Option<String>,
+    depth: Option<String>,
 }
 fn resolve_snapshot(
     state: &WebState,
@@ -1004,6 +1007,58 @@ struct CachedSearch {
     index: Arc<SearchIndex>,
 }
 
+const SYMBOLS_CACHE_CAPACITY: usize = 4;
+
+#[derive(Eq, PartialEq)]
+struct SymbolsCacheKey {
+    snapshot: String,
+    district: usize,
+    stamp: FileStamp,
+}
+
+struct CachedDistrictSymbols {
+    key: SymbolsCacheKey,
+    document: Arc<DistrictSymbols>,
+}
+
+fn load_district_symbols(
+    cache: &Mutex<VecDeque<CachedDistrictSymbols>>,
+    snapshot: String,
+    district: usize,
+    mut file: File,
+) -> Result<Arc<DistrictSymbols>, ApiError> {
+    let unavailable = || ApiError::not_found("saved symbols unavailable");
+    let key = SymbolsCacheKey {
+        snapshot,
+        district,
+        // Use the opened file's identity so an atomic replacement changes the key.
+        stamp: FileStamp::of(&file).map_err(|_| unavailable())?,
+    };
+    {
+        let mut cache = cache.lock().unwrap();
+        if let Some(index) = cache.iter().position(|entry| entry.key == key) {
+            let entry = cache.remove(index).unwrap();
+            let document = Arc::clone(&entry.document);
+            cache.push_front(entry);
+            return Ok(document);
+        }
+    }
+
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|_| unavailable())?;
+    let document = Arc::new(serde_json::from_slice(&bytes).map_err(|_| unavailable())?);
+    let mut cache = cache.lock().unwrap();
+    cache.retain(|entry| entry.key != key);
+    if cache.len() == SYMBOLS_CACHE_CAPACITY {
+        cache.pop_back();
+    }
+    cache.push_front(CachedDistrictSymbols {
+        key,
+        document: Arc::clone(&document),
+    });
+    Ok(document)
+}
+
 fn stored_overview(pieces: &File, map: File) -> Result<MapOverview, ApiError> {
     let value: StoredOverview =
         map_pieces::read(stored_file(pieces, "overview.json").map_err(piece_error)?)
@@ -1200,7 +1255,6 @@ async fn map(
 }
 async fn artifact(file: File, commit: Option<&str>) -> Result<Response, ApiError> {
     let bytes = tokio::task::spawn_blocking(move || {
-        use std::io::Read;
         let mut bytes = Vec::new();
         std::io::BufReader::new(file).read_to_end(&mut bytes)?;
         Ok::<_, io::Error>(bytes)
@@ -1252,48 +1306,47 @@ async fn map_detail(
                 return Err(ApiError::invalid_request("unsupported symbols view"));
             }
             let cards_only = query.view.as_deref() == Some("cards");
+            let top_only = match query.depth.as_deref() {
+                None => false,
+                Some("top") => true,
+                Some(_) => return Err(ApiError::invalid_request("unsupported symbols depth")),
+            };
             let dir = snapshot_dir(&state.library.config.data, &snapshot).map_err(piece_error)?;
             let symbols = optional_dir(&dir, "symbols")
                 .map_err(piece_error)?
                 .ok_or_else(|| ApiError::not_found("saved symbols unavailable"))?;
             let file =
                 stored_file(&symbols, &format!("{district}.json")).map_err(piece_error)?;
-            let Some(files) = files.or_else(|| cards_only.then(BTreeSet::new)) else {
-                let mut response = artifact(file, None).await?;
-                if owner == "snapshot" {
-                    response.headers_mut().insert(
-                        header::CACHE_CONTROL,
-                        "private, max-age=3600, immutable".parse().unwrap(),
-                    );
-                }
-                return Ok(response);
-            };
-            let all_files = query.files.is_none() && cards_only;
-            let filtered = tokio::task::spawn_blocking(move || {
-                let document: DistrictSymbols = serde_json::from_reader(file)
-                    .map_err(|_| ApiError::not_found("saved symbols unavailable"))?;
-                let requested = if all_files {
-                    document.files.iter().copied().collect()
-                } else {
-                    files
-                };
-                document
-                    .filter_files(&requested, cards_only)
-                    .ok_or_else(|| ApiError::not_found("saved symbols unavailable"))
-            })
-            .await
-            .map_err(|_| ApiError::internal("saved symbols query stopped"))??;
-            let mut response = Json(filtered).into_response();
-            if owner == "snapshot" {
-                response.headers_mut().insert(
-                    header::CACHE_CONTROL,
-                    "private, max-age=3600, immutable".parse().unwrap(),
-                );
+            let mut response = if files.is_some() || cards_only || top_only {
+                let filtered = tokio::task::spawn_blocking(move || {
+                    let document =
+                        load_district_symbols(&state.symbols, snapshot.id, district, file)?;
+                    // Unscoped cards use district files, excluding remote edge endpoints.
+                    let district_files = (files.is_none() && cards_only)
+                        .then(|| document.files.iter().copied().collect());
+                    document
+                        .filter_symbols(
+                            files.as_ref().or(district_files.as_ref()),
+                            cards_only,
+                            top_only,
+                        )
+                        .ok_or_else(|| ApiError::not_found("saved symbols unavailable"))
+                })
+                .await
+                .map_err(|_| ApiError::internal("saved symbols query stopped"))??;
+                Json(filtered).into_response()
             } else {
-                response
-                    .headers_mut()
-                    .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-            }
+                artifact(file, None).await?
+            };
+            let cache_control = if owner == "snapshot" {
+                "private, max-age=3600, immutable"
+            } else {
+                "private, no-store"
+            };
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static(cache_control),
+            );
             Ok(response)
         },
         "provenance" => Ok(Json(serde_json::json!({"version":crate::source::VERSION,"repository":repository,"commit":snapshot.commit})).into_response()),
@@ -1361,6 +1414,42 @@ pub async fn serve(
 mod tests {
     use super::super::{application_config::ApplicationConfig, config::ServeConfig, store::Store};
     use super::*;
+
+    #[test]
+    fn district_symbols_cache_reuses_documents_and_evicts_the_least_recently_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Mutex::new(VecDeque::new());
+        let load = |district| {
+            let file = File::open(dir.path().join(format!("{district}.json"))).unwrap();
+            load_district_symbols(&cache, "snapshot".into(), district, file).unwrap()
+        };
+        for district in 0..=SYMBOLS_CACHE_CAPACITY {
+            let contents = serde_json::json!({
+                "district": district,
+                "files": [],
+                "symbol_indices": [],
+                "symbols": [],
+                "edges": [],
+                "module_code_lines": {}
+            });
+            std::fs::write(
+                dir.path().join(format!("{district}.json")),
+                contents.to_string(),
+            )
+            .unwrap();
+        }
+        let first = load(0);
+        let second = load(1);
+        for district in 2..SYMBOLS_CACHE_CAPACITY {
+            load(district);
+        }
+        assert!(Arc::ptr_eq(&first, &load(0)));
+        load(SYMBOLS_CACHE_CAPACITY);
+        assert_eq!(cache.lock().unwrap().len(), SYMBOLS_CACHE_CAPACITY);
+        assert!(Arc::ptr_eq(&first, &load(0)));
+        assert!(!Arc::ptr_eq(&second, &load(1)));
+    }
+
     #[tokio::test]
     async fn queued_cancel_publishes_no_snapshot_and_duplicate_start_is_conflict() {
         let dir = tempfile::tempdir().unwrap();

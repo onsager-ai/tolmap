@@ -21,10 +21,11 @@ use crate::schema::{
 };
 
 impl DistrictSymbols {
-    pub(crate) fn filter_files(
+    pub(crate) fn filter_symbols(
         &self,
-        requested_files: &BTreeSet<usize>,
+        requested_files: Option<&BTreeSet<usize>>,
         cards_only: bool,
+        top_only: bool,
     ) -> Option<DistrictSymbols> {
         if self.symbol_indices.len() != self.symbols.len()
             || self
@@ -34,11 +35,14 @@ impl DistrictSymbols {
         {
             return None;
         }
+        let keep_file = |file: &usize| requested_files.is_none_or(|files| files.contains(file));
         let kept: Vec<usize> = self
             .symbols
             .iter()
             .enumerate()
-            .filter_map(|(local, row)| requested_files.contains(&row.0 .0).then_some(local))
+            .filter_map(|(local, row)| {
+                (keep_file(&row.0 .0) && (!top_only || row.0 .5 < 0)).then_some(local)
+            })
             .collect();
         let kept_globals: BTreeSet<usize> =
             kept.iter().map(|&old| self.symbol_indices[old]).collect();
@@ -65,12 +69,7 @@ impl DistrictSymbols {
         };
         Some(DistrictSymbols {
             district: self.district,
-            files: self
-                .files
-                .iter()
-                .copied()
-                .filter(|file| requested_files.contains(file))
-                .collect(),
+            files: self.files.iter().copied().filter(keep_file).collect(),
             symbol_indices,
             symbols,
             edges,
@@ -78,7 +77,7 @@ impl DistrictSymbols {
             module_code_lines: self
                 .module_code_lines
                 .iter()
-                .filter(|(file, _)| requested_files.contains(file))
+                .filter(|(file, _)| keep_file(file))
                 .map(|(&file, &lines)| (file, lines))
                 .collect(),
             symbol_rings: self
@@ -88,17 +87,21 @@ impl DistrictSymbols {
             module_rings: self.module_rings.as_ref().map(|rings| {
                 rings
                     .iter()
-                    .filter(|(file, _)| requested_files.contains(file))
+                    .filter(|(file, _)| keep_file(file))
                     .map(|(&file, rings)| (file, rings.clone()))
                     .collect()
             }),
-            header_rings: self.header_rings.as_ref().map(|rings| {
-                rings
-                    .iter()
-                    .filter(|(sym_idx, _)| kept_globals.contains(sym_idx))
-                    .map(|(&sym_idx, rings)| (sym_idx, rings.clone()))
-                    .collect()
-            }),
+            header_rings: if top_only {
+                Some(BTreeMap::new())
+            } else {
+                self.header_rings.as_ref().map(|rings| {
+                    rings
+                        .iter()
+                        .filter(|(sym_idx, _)| kept_globals.contains(sym_idx))
+                        .map(|(&sym_idx, rings)| (sym_idx, rings.clone()))
+                        .collect()
+                })
+            },
         })
     }
 }
@@ -2519,7 +2522,9 @@ mod tests {
     #[test]
     fn file_filter_keeps_parallel_data_and_global_symbol_ids() {
         let requested = [4].into_iter().collect();
-        let filtered = filter_fixture().filter_files(&requested, false).unwrap();
+        let filtered = filter_fixture()
+            .filter_symbols(Some(&requested), false, false)
+            .unwrap();
         assert_eq!(filtered.district, 3);
         assert_eq!(filtered.files, vec![4]);
         assert_eq!(filtered.symbol_indices, vec![21, 22]);
@@ -2556,7 +2561,9 @@ mod tests {
         );
         assert_eq!(filtered.edges, vec![[21, 22, 2, 3]]);
 
-        let cards = filter_fixture().filter_files(&requested, true).unwrap();
+        let cards = filter_fixture()
+            .filter_symbols(Some(&requested), true, false)
+            .unwrap();
         assert!(cards.edges.is_empty());
         assert_eq!(cards.symbols.len(), cards.symbol_indices.len());
         assert_eq!(
@@ -2566,9 +2573,37 @@ mod tests {
     }
 
     #[test]
+    fn top_filter_keeps_root_ids_rings_and_edges() {
+        let mut fixture = filter_fixture();
+        fixture.symbols[1].0 .5 = -1;
+        fixture.symbol_rings.as_mut().unwrap()[2] = Some(vec![vec![2]]);
+        let filtered = fixture.filter_symbols(None, false, true).unwrap();
+        assert_eq!(filtered.symbol_indices, vec![20, 21]);
+        assert_eq!(filtered.symbols, fixture.symbols[..2]);
+        assert_eq!(filtered.symbol_rings, Some(vec![None, Some(vec![vec![1]])]));
+        assert_eq!(filtered.edges, vec![[20, 21, 1, 1]]);
+        assert_eq!(filtered.header_rings, Some(BTreeMap::new()));
+        assert_eq!(filtered.files, fixture.files);
+        assert_eq!(filtered.kinds, fixture.kinds);
+        assert_eq!(filtered.module_code_lines, fixture.module_code_lines);
+        assert_eq!(filtered.module_rings, fixture.module_rings);
+
+        let requested = [4].into_iter().collect();
+        let cards = fixture
+            .filter_symbols(Some(&requested), true, true)
+            .unwrap();
+        assert_eq!(cards.symbol_indices, vec![21]);
+        assert_eq!(cards.symbol_rings, Some(vec![Some(vec![vec![1]])]));
+        assert!(cards.edges.is_empty());
+        assert_eq!(cards.header_rings, Some(BTreeMap::new()));
+        assert_eq!(cards.module_code_lines, [(4, 2)].into_iter().collect());
+        assert_eq!(cards.module_rings, Some([(4, vec![vec![4]])].into()));
+    }
+
+    #[test]
     fn file_filter_returns_empty_parallel_arrays_when_nothing_matches() {
         let filtered = filter_fixture()
-            .filter_files(&BTreeSet::new(), false)
+            .filter_symbols(Some(&BTreeSet::new()), false, false)
             .unwrap();
         assert!(filtered.files.is_empty());
         assert!(filtered.symbols.is_empty());
@@ -2585,11 +2620,15 @@ mod tests {
         let requested = BTreeSet::new();
         let mut symbols = filter_fixture();
         symbols.symbol_indices.pop();
-        assert!(symbols.filter_files(&requested, false).is_none());
+        assert!(symbols
+            .filter_symbols(Some(&requested), false, false)
+            .is_none());
 
         let mut symbols = filter_fixture();
         symbols.symbol_rings.as_mut().unwrap().pop();
-        assert!(symbols.filter_files(&requested, false).is_none());
+        assert!(symbols
+            .filter_symbols(Some(&requested), false, true)
+            .is_none());
     }
 
     // CI-only fixture exporter: reuse the pinned acceptance map verbatim and
