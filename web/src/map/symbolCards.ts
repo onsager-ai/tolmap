@@ -13,22 +13,6 @@
 // splits an expanded class into a `header_rings` band plus its members'
 // own cards, which the prototype never had to draw separately.
 import type { DistrictSymbols, HierSymbolRow, MapDocument } from "@/types";
-import { polygonArea } from "./geometry";
-
-/** Per-file world-space footprint area, computed once per document
- * (MapRenderer.loadDocument, the same "per-document work never repeats per
- * paint" rule footprints.ts's own caches follow) -- the input to the 40px
- * symbol gate below, recomputed against the CURRENT `k` every paint. */
-export function computeFileFootprintAreas(doc: MapDocument): Map<number, number> {
-  const out = new Map<number, number>();
-  if (!doc.P) return out;
-  for (let i = 0; i < doc.F.length; i++) {
-    const poly = doc.P[String(i)];
-    if (poly && poly.length >= 3) out.set(i, polygonArea(poly));
-  }
-  return out;
-}
-
 // docs/API.md: "Kinds are 0 class, 1 function, 2 method, 3 nested function,
 // 4 interface, 5 type, 6 constant."
 export const KIND_CLASS = 0;
@@ -91,11 +75,6 @@ export function decodeRing(flat: readonly number[]): WorldRing {
   return points;
 }
 
-export function decodeContours(rings: readonly (readonly number[])[] | null | undefined): WorldContours | null {
-  if (!rings || rings.length === 0) return null;
-  return rings.map(decodeRing);
-}
-
 export function ringBounds(ring: WorldRing): [number, number, number, number] {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const [x, y] of ring) {
@@ -137,8 +116,7 @@ export function ringCentroid(ring: WorldRing): [number, number] {
  * document's GLOBAL symbol indices (docs/API.md: "`parent` and every edge
  * endpoint are global symbol indices"), children built once per fetched
  * district rather than re-scanned per paint. Built lazily and cached by
- * MapRenderer, keyed by the `DistrictSymbols` object identity (one per
- * successful fetch, never mutated after decode). */
+ * the renderer and cards, keyed by the immutable fetched object. */
 export interface DecodedDistrictSymbols {
   raw: DistrictSymbols;
   /** global symbol index -> local array index */
@@ -151,18 +129,21 @@ export interface DecodedDistrictSymbols {
   /** file (global file index) -> local indices of its top-level symbols,
    * in source order. */
   topByFile: Map<number, number[]>;
-  /** local index -> decoded card contours (world coords), or null if this
-   * symbol has no ring (its file has no footprint, or it fell outside the
-   * geometry pass -- see src/symbol_cards.rs's own "eligible" gate). */
-  cardRings: (WorldContours | null)[];
-  /** local index -> decoded header-band contours, for a class/interface with
-   * members. Only present for symbols `header_rings` actually covers. */
-  headerRings: Map<number, WorldContours>;
-  /** file (global file index) -> decoded module-level-code region. */
-  moduleRings: Map<number, WorldContours>;
+  /** Decode world-space contours when a file or symbol is actually drawn. */
+  cardContours(local: number): WorldContours | null;
+  headerContours(local: number): WorldContours | null;
+  moduleContours(file: number): WorldContours | null;
+  retainContourFiles(files: ReadonlySet<number>): void;
+  /** Exact edges indexed by the local endpoint, in original edge order. */
+  incoming: number[][];
+  outgoing: number[][];
 }
 
+const decodedDistricts = new WeakMap<DistrictSymbols, DecodedDistrictSymbols>();
+
 export function decodeDistrictSymbols(raw: DistrictSymbols): DecodedDistrictSymbols {
+  const cached = decodedDistricts.get(raw);
+  if (cached) return cached;
   const n = raw.symbols.length;
   const globalToLocal = new Map<number, number>();
   for (let i = 0; i < n; i++) globalToLocal.set(raw.symbol_indices[i], i);
@@ -193,25 +174,45 @@ export function decodeDistrictSymbols(raw: DistrictSymbols): DecodedDistrictSymb
   for (const bucket of topByFile.values()) bucket.sort((a, b) => rowStart(raw.symbols[a]) - rowStart(raw.symbols[b]));
   for (const bucket of children) bucket.sort((a, b) => rowStart(raw.symbols[a]) - rowStart(raw.symbols[b]));
 
-  const cardRings = raw.symbol_rings
-    ? raw.symbol_rings.map((r) => decodeContours(r))
-    : new Array<WorldContours | null>(n).fill(null);
-  const headerRings = new Map<number, WorldContours>();
-  if (raw.header_rings) {
-    for (const [globalIdxStr, rings] of Object.entries(raw.header_rings)) {
-      const local = globalToLocal.get(Number(globalIdxStr));
-      const decoded = decodeContours(rings);
-      if (local != null && decoded) headerRings.set(local, decoded);
+  // Keep the packed geometry for the district. Cache decoded contours only
+  // for files reached by the current view, which prunes this cache each paint.
+  const contoursByFile = new Map<number, Map<number[][], WorldContours>>();
+  const contours = (file: number | undefined, rings: number[][] | null | undefined) => {
+    if (file == null || !rings?.length) return null;
+    let cache = contoursByFile.get(file);
+    if (!cache) {
+      cache = new Map();
+      contoursByFile.set(file, cache);
     }
-  }
-  const moduleRings = new Map<number, WorldContours>();
-  if (raw.module_rings) {
-    for (const [fileIdxStr, rings] of Object.entries(raw.module_rings)) {
-      const decoded = decodeContours(rings);
-      if (decoded) moduleRings.set(Number(fileIdxStr), decoded);
-    }
-  }
-  return { raw, globalToLocal, children, localParent, topByFile, cardRings, headerRings, moduleRings };
+    const cached = cache.get(rings);
+    if (cached) return cached;
+    const decoded = rings.map(decodeRing);
+    cache.set(rings, decoded);
+    return decoded;
+  };
+  const incoming: number[][] = Array.from({ length: n }, () => []);
+  const outgoing: number[][] = Array.from({ length: n }, () => []);
+  const skip = raw.kinds?.indexOf("possible_implementation") ?? -1;
+  raw.edges.forEach(([source, target, , kind], edge) => {
+    if (skip >= 0 && kind === skip) return;
+    const from = globalToLocal.get(source);
+    const to = globalToLocal.get(target);
+    if (from != null) outgoing[from].push(edge);
+    if (to != null) incoming[to].push(edge);
+  });
+  const decoded: DecodedDistrictSymbols = {
+    raw, globalToLocal, children, localParent, topByFile, incoming, outgoing,
+    cardContours: local => contours(raw.symbols[local]?.[ROW_FILE], raw.symbol_rings?.[local]),
+    headerContours: local => contours(raw.symbols[local]?.[ROW_FILE], raw.header_rings?.[raw.symbol_indices[local]]),
+    moduleContours: file => contours(file, raw.module_rings?.[file]),
+    retainContourFiles: files => {
+      for (const file of contoursByFile.keys()) {
+        if (!files.has(file)) contoursByFile.delete(file);
+      }
+    },
+  };
+  decodedDistricts.set(raw, decoded);
+  return decoded;
 }
 
 /** The immediate parent's GLOBAL symbol index, or null for a top-level
@@ -558,30 +559,17 @@ export function exactEdges(raw: { edges: ReadonlyArray<ReadonlyArray<number>>; k
 }
 
 export function fileOutline(decoded: DecodedDistrictSymbols, fileIdx: number): OutlineRow[] {
-  const inCounts = new Map<number, number>();
-  for (const [, target, occurrences] of exactEdges(decoded.raw)) {
-    inCounts.set(target, (inCounts.get(target) ?? 0) + occurrences);
-  }
-  // A second, independent pass (left out of the inCounts loop above so that
-  // count keeps meaning exactly what it always has -- every non-possible-
-  // implementation reference, inheritance kinds included, per finding 30's
-  // existing under-count note) -- extends targets only, for the outline's
-  // own dim base display.
-  const basesOf = new Map<number, string[]>();
-  for (const [source, target, , kindIdx] of decoded.raw.edges) {
-    if (classifyEdgeKind(decoded.raw, kindIdx) !== "extends") continue;
-    const targetLocal = decoded.globalToLocal.get(target);
-    if (targetLocal == null) continue;
-    const list = basesOf.get(source) ?? [];
-    list.push(rowName(decoded.raw.symbols[targetLocal]));
-    basesOf.set(source, list);
-  }
+  const { raw } = decoded;
   const build = (local: number): OutlineRow => ({
     local,
-    global: decoded.raw.symbol_indices[local],
-    row: decoded.raw.symbols[local],
-    refsIn: inCounts.get(decoded.raw.symbol_indices[local]) ?? 0,
-    bases: basesOf.get(decoded.raw.symbol_indices[local]) ?? [],
+    global: raw.symbol_indices[local],
+    row: raw.symbols[local],
+    refsIn: decoded.incoming[local].reduce((count, edge) => count + raw.edges[edge][2], 0),
+    bases: decoded.outgoing[local].flatMap(edge => {
+      const [, target, , kind] = raw.edges[edge];
+      const targetLocal = decoded.globalToLocal.get(target);
+      return targetLocal != null && classifyEdgeKind(raw, kind) === "extends" ? [rowName(raw.symbols[targetLocal])] : [];
+    }),
     children: decoded.children[local].map(build),
   });
   return (decoded.topByFile.get(fileIdx) ?? []).map(build);
@@ -688,14 +676,14 @@ export function externalReferences(
   const groups: ExternalRefGroup[] = [];
   for (const topLocal of topLocals) {
     const subtree = subtreeOf(decoded, topLocal);
-    const subtreeGlobals = new Set([...subtree].map((i) => decoded.raw.symbol_indices[i]));
-    const targets = new Map<string, { count: number; label: string }>();
-    for (const [source, target, occurrences] of exactEdges(decoded.raw)) {
-      if (!subtreeGlobals.has(source) || subtreeGlobals.has(target)) continue;
+    const targets = new Map<string, { count: number; label: string; firstEdge: number }>();
+    for (const local of subtree) for (const edge of decoded.outgoing[local]) {
+      const [, target, occurrences] = decoded.raw.edges[edge];
       const targetLocal = decoded.globalToLocal.get(target);
       let key: string;
       let label: string;
       if (targetLocal != null) {
+        if (subtree.has(targetLocal)) continue;
         let top = targetLocal;
         for (const a of ancestorsOf(decoded, targetLocal)) top = a;
         key = `s:${decoded.raw.symbol_indices[top]}`;
@@ -705,8 +693,10 @@ export function externalReferences(
         label = map.F[target] ?? `file ${target}`;
       }
       const existing = targets.get(key);
-      if (existing) existing.count += occurrences;
-      else targets.set(key, { count: occurrences, label });
+      if (existing) {
+        existing.count += occurrences;
+        existing.firstEdge = Math.min(existing.firstEdge, edge);
+      } else targets.set(key, { count: occurrences, label, firstEdge: edge });
     }
     if (targets.size === 0) continue;
     groups.push({
@@ -719,7 +709,7 @@ export function externalReferences(
         children: [],
       },
       targets: [...targets.entries()]
-        .sort((a, b) => b[1].count - a[1].count)
+        .sort((a, b) => b[1].count - a[1].count || a[1].firstEdge - b[1].firstEdge)
         .map(([key, { count, label }]) => ({ key, count, label })),
     });
   }

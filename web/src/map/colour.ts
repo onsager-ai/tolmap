@@ -36,28 +36,30 @@ type Blob = Point[][];
 export const ADJACENCY_SPAN_FRACTION = 0.035;
 
 function blobBounds(districts: Record<string, District>, ids: string[]): [number, number, number, number] {
-  let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const id of ids) {
-    for (const poly of districts[id].blob) {
-      for (const [x, y] of poly) {
-        if (x < x0) x0 = x;
-        if (y < y0) y0 = y;
-        if (x > x1) x1 = x;
-        if (y > y1) y1 = y;
-      }
-    }
+    const [left, top, right, bottom] = blobBox(districts[id].blob);
+    x0 = Math.min(x0, left);
+    y0 = Math.min(y0, top);
+    x1 = Math.max(x1, right);
+    y1 = Math.max(y1, bottom);
   }
   if (x1 < x0) return [0, 0, 1, 1];
   return [x0, y0, x1, y1];
 }
+
+// Fetched outlines are immutable and keep their identity across piece updates.
+const blobBoxes = new WeakMap<Blob, readonly [number, number, number, number]>();
 
 /** Bounding box of any blob (a district's or a neighbourhood's -- both are
  * `Point[][]`, possibly several disjoint rings). Exported so
  * neighbourhoods.ts's own adjacency check reuses the exact box/grid/near
  * machinery below instead of a second copy at the smaller (neighbourhood)
  * scale. */
-export function blobBox(blob: Blob): [number, number, number, number] {
-  let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+export function blobBox(blob: Blob): readonly [number, number, number, number] {
+  const cached = blobBoxes.get(blob);
+  if (cached) return cached;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const poly of blob) {
     for (const [x, y] of poly) {
       if (x < x0) x0 = x;
@@ -66,7 +68,9 @@ export function blobBox(blob: Blob): [number, number, number, number] {
       if (y > y1) y1 = y;
     }
   }
-  return [x0, y0, x1, y1];
+  const box = [x0, y0, x1, y1] as const;
+  blobBoxes.set(blob, box);
+  return box;
 }
 /** A uniform grid over `pts` (cell size = `threshold`), so `near()` below
  * never does an O(points_a * points_b) double loop -- dify alone has a

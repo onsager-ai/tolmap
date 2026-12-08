@@ -73,7 +73,14 @@ export function SearchBox({
   const [cursor, setCursor] = useState(-1);
   const [open, setOpen] = useState(false);
   const query = value.trim().toLowerCase();
-  const remote = useMapPieceSearch(mapPath, value);
+  const [debouncedValue, setDebouncedValue] = useState("");
+  useEffect(() => {
+    if (!mapPath || !value.trim()) return;
+    const timer = setTimeout(() => setDebouncedValue(value), 140);
+    return () => clearTimeout(timer);
+  }, [mapPath, value]);
+  const waitingForInput = !!mapPath && query !== "" && value !== debouncedValue;
+  const remote = useMapPieceSearch(mapPath, waitingForInput || !query ? "" : debouncedValue);
   const hits = mapPath ? remote.data?.data ?? [] : undefined;
   const results = useMemo(
     () => variant === "palette" ? paletteResults(doc, query, commands, pathMode, hits) : groupResults(doc, query, { hits }),
@@ -229,7 +236,7 @@ export function SearchBox({
       cursor={cursor}
       optionId={optionId}
       variant={variant}
-      pending={remote.isLoading}
+      pending={waitingForInput || remote.isLoading}
       failed={remote.isError}
       onPick={pick}
       onHover={overlay ? undefined : setCursor}

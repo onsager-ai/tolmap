@@ -6,6 +6,8 @@ import type { MapFileDetail } from "@bindings/MapFileDetail";
 import type { DistrictSymbols, MapDocument } from "@/types";
 import { getMapPiece, getServiceMapSnapshot } from "@/api/client";
 import { personalWeb } from "@/host";
+import { buildAdj } from "@/map/graph";
+import { useEvictUnobservedMapQueries } from "./queries";
 
 function assemble(overview: MapOverview, districts: readonly MapDistrictDetail[]): MapDocument {
   const doc: MapDocument = {
@@ -106,27 +108,37 @@ export function usePersonalMap(
   const detailId = file
     ? hintedDistrict ?? find.data?.data.find(hit => hit.path === file && hit.symbol_index == null)?.district
     : undefined;
-  const ids = [...new Set(detailId == null ? wanted : [detailId, ...wanted])].sort((a, b) => a - b);
+  const orderedIds = [...new Set([detailId, ...wanted])]
+    .filter((id): id is number => id != null);
+  const keys = orderedIds.map(d => ["map-piece", mapPath, "district", d]);
   const details = useQueries({
-    queries: ids.map(d => ({
-      queryKey: ["map-piece", mapPath, "district", d],
+    queries: orderedIds.map((d, i) => ({
+      queryKey: keys[i],
       queryFn: ({ signal }: { signal: AbortSignal }) => getMapPiece<"district">(mapPath!, { kind: "district", district: d }, signal),
       enabled: !!mapPath && !whole.data,
+      gcTime: 0,
       staleTime: Infinity,
       retry: false,
     })),
   });
-  const documents = details.flatMap(detail => detail.data ? [detail.data.data] : []);
-  const key = `${snapshot}|${documents.map(detail => detail.district).join(",")}`;
+  useEvictUnobservedMapQueries(keys);
+  const documents = details.flatMap(detail => detail.data ? [detail.data.data] : []).sort((a, b) => a.district - b.district);
+  const key = documents.map(detail => detail.district).join(",");
+  const base = useMemo(() => overview.data && assemble(overview.data.data, []), [overview.data]);
   const pieces = useMemo(() => {
-    if (!overview.data) return undefined;
+    if (!base || !overview.data) return undefined;
+    const document = documents.length ? assemble(overview.data.data, documents) : base;
     const symbols = new Map<number, DistrictSymbols>();
-    for (const detail of documents) if (detail.symbols) symbols.set(detail.district, detail.symbols);
-    return { document: assemble(overview.data.data, documents), symbols, loaded: new Set(documents.map(part => part.district)) };
+    const districts = new Map<number, MapDistrictDetail>();
+    for (const detail of documents) {
+      districts.set(detail.district, detail);
+      if (detail.symbols) symbols.set(detail.district, detail.symbols);
+    }
+    return { base, document, adjacency: buildAdj(document), symbols, districts, loaded: new Set(districts.keys()) };
     // A loaded district is immutable within its snapshot.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [overview.data, key]);
-  const detail = detailId == null ? undefined : details[ids.indexOf(detailId)];
+  }, [base, key]);
+  const detail = detailId == null ? undefined : details[orderedIds.indexOf(detailId)];
   return {
     data: whole.data?.document ?? pieces?.document,
     isLoading: overview.isLoading || waiting,
@@ -141,9 +153,11 @@ export function usePersonalMap(
     source: overview.data ? "service" as const : undefined,
     mapPath,
     overview: overview.data?.data,
+    pieces,
     loaded: pieces?.loaded,
-    unavailable: new Set(ids.filter((_, index) => details[index].isError && !details[index].isFetching)),
-    retryDistrict: (district: number) => details[ids.indexOf(district)]?.refetch(),
+    detailId,
+    unavailable: new Set(orderedIds.filter((_, index) => details[index].isError && !details[index].isFetching)),
+    retryDistrict: (district: number) => details[orderedIds.indexOf(district)]?.refetch(),
     retrySelection: detail?.refetch ?? find.refetch,
     symbols: pieces?.symbols,
     selectionPending: !whole.data && !!file && (find.isFetching || detail?.isFetching === true),

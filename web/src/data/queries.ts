@@ -1,5 +1,5 @@
-import { useMemo } from "react";
-import { useQueries, useQuery } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef } from "react";
+import { hashKey, useQueries, useQuery, useQueryClient, type QueryKey } from "@tanstack/react-query";
 import type { CatalogueEntry, DistrictSymbols, MapDocument } from "@/types";
 import {
   getServiceCatalogue,
@@ -36,13 +36,14 @@ function fetchStaticMap(owner: string, repo: string): Promise<MapDocument> {
 /** docs/API.md: "Static map collection copies this directory to
  * /maps/<owner>/<repo>.symbols/, so a static client can fetch one district
  * at /maps/<owner>/<repo>.symbols/<district>.json." */
-function fetchStaticDistrictSymbols(owner: string, repo: string, district: number): Promise<DistrictSymbols> {
+function fetchStaticDistrictSymbols(owner: string, repo: string, district: number, signal?: AbortSignal): Promise<DistrictSymbols> {
   return fetchJsonTracked<DistrictSymbols>(
     `/maps/${owner}/${repo}.symbols/${district}.json`,
     `symbols:${owner}/${repo}:${district}`,
     (res) => {
       if (!res.ok) throw new Error(`/maps/${owner}/${repo}.symbols/${district}.json: ${res.status} ${res.statusText}`);
     },
+    signal,
   );
 }
 
@@ -241,6 +242,20 @@ export interface SymbolsPin {
   ready?: boolean;
 }
 
+/** Drop the old pieces after useQueries has detached their observers.
+ * An independently mounted viewer can keep its own active observation. */
+export function useEvictUnobservedMapQueries(keys: readonly QueryKey[]) {
+  const client = useQueryClient();
+  const previous = useRef<Map<string, QueryKey>>(new Map());
+  useEffect(() => {
+    const current = new Map(keys.map(key => [hashKey(key), key]));
+    for (const [hash, key] of previous.current) {
+      if (!current.has(hash)) client.removeQueries({ queryKey: key, exact: true, type: "inactive" });
+    }
+    previous.current = current;
+  });
+}
+
 export function useDistrictSymbolsMap(
   owner: string,
   repo: string,
@@ -249,36 +264,27 @@ export function useDistrictSymbolsMap(
   pin: SymbolsPin = {},
 ): DistrictSymbolsMap {
   const ready = pin.ready ?? true;
+  const keys = districts.map(d => pin.commit ? ["symbols", source, owner, repo, d, pin.commit] : ["symbols", source, owner, repo, d]);
   const queries = useQueries({
-    queries: districts.map((d) => ({
-      queryKey: pin.commit ? ["symbols", source, owner, repo, d, pin.commit] : ["symbols", source, owner, repo, d],
-      queryFn: () =>
+    queries: districts.map((d, i) => ({
+      queryKey: keys[i],
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
         source === "service"
-          ? getServiceDistrictSymbols(owner, repo, d, pin.commit)
-          : fetchStaticDistrictSymbols(owner, repo, d),
+          ? getServiceDistrictSymbols(owner, repo, d, pin.commit, signal)
+          : fetchStaticDistrictSymbols(owner, repo, d, signal),
       enabled: !!source && !!owner && !!repo && ready,
       staleTime: Infinity,
+      gcTime: 0,
       retry: false,
     })),
   });
-  // Recomputed only when what's actually LOADED or its LOADING state
-  // changes (not on every unrelated re-render, which would hand MapCanvas a
-  // new Map identity and trigger a full repaint for nothing -- see
-  // MapCanvas.tsx's state-render effect, keyed on prop identity). `isLoading`
-  // is folded into the signature too, so a fetch settling into a 404 (no
-  // `dataUpdatedAt` change) still produces a fresh loading Set.
-  const signature =
-    districts.map((d, i) => `${d}:${queries[i]?.dataUpdatedAt ?? 0}:${queries[i]?.isLoading ? 1 : 0}`).join(",") +
-    `|${pin.commit ?? ""}|${ready ? 1 : 0}`;
-  return useMemo(() => {
-    const map = new Map<number, DistrictSymbols>();
-    const loading = new Set<number>();
-    districts.forEach((d, i) => {
-      const data = queries[i]?.data;
-      if (data) map.set(d, data);
-      else if (queries[i]?.isLoading) loading.add(d);
-    });
-    return { map, loading };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [signature]);
+  useEvictUnobservedMapQueries(keys);
+  // Start/settle of a fetch only affects the card's loading indicator.
+  // Keep the renderer's map identity until there is symbol data to change.
+  const loaded = queries.flatMap((query, i) => query.data ? [[districts[i], query.data] as const] : []);
+  const signature = hashKey([source, owner, repo, pin.commit,
+    ...queries.flatMap((query, i) => query.data ? [[districts[i], query.dataUpdatedAt]] : []).sort((a, b) => a[0] - b[0])]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const map = useMemo(() => new Map<number, DistrictSymbols>(loaded), [signature]);
+  return { map, loading: new Set(districts.filter((_, i) => queries[i].isLoading)) };
 }

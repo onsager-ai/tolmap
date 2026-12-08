@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { getSnapshotFreshness } from "@/api/client";
+import { ApiRequestError, getSnapshotFreshness } from "@/api/client";
 import type { SnapshotFreshness } from "@bindings/SnapshotFreshness";
 import { DESKTOP_PANEL_LEFT_PX, DESKTOP_PANEL_TOP_PX, DESKTOP_PANEL_WIDTH_PX } from "@/map/layoutProfile";
 
@@ -16,14 +16,21 @@ export function FreshnessStatus({ value }: { value: SnapshotFreshness }) {
   </div>;
 }
 
-export function SnapshotFreshnessNote({ owner, repo, commit, narrow, mapLeft = "env(safe-area-inset-left, 0px)", inline = false }: {
+export function SnapshotFreshnessNote({ owner, repo, commit, immutable = false, narrow, mapLeft = "env(safe-area-inset-left, 0px)", inline = false }: {
   owner: string; repo: string; commit?: string; narrow: boolean;
-  mapLeft?: string; inline?: boolean;
+  mapLeft?: string; inline?: boolean; immutable?: boolean;
 }) {
+  const pinned = owner === "snapshot";
   const { data } = useQuery({
     queryKey: ["snapshot-freshness", owner, repo, commit],
     queryFn: () => getSnapshotFreshness(owner, repo, commit!),
-    enabled: !!commit, retry: false, refetchInterval: 5000,
+    enabled: !!commit && !immutable,
+    retry: false,
+    staleTime: pinned ? Infinity : 0,
+    refetchInterval: ({ state: { data, error } }) => {
+      if (error instanceof ApiRequestError && error.status === 404) return false;
+      return data?.state === "queued" || data?.state === "indexing" ? 5000 : false;
+    },
   });
   if (!data) return null;
   const desktopLeft = DESKTOP_PANEL_LEFT_PX + DESKTOP_PANEL_WIDTH_PX + 12;

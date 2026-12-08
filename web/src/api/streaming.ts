@@ -97,9 +97,10 @@ export async function fetchJsonTracked<T>(
   url: string,
   progressKey: string,
   onResponse?: (response: Response) => void | Promise<void>,
+  signal?: AbortSignal,
 ): Promise<T> {
   try {
-    const response = await fetch(url);
+    const response = await fetch(url, { signal });
     if (onResponse) await onResponse(response);
     setLoadProgress(progressKey, { phase: "downloading", receivedBytes: 0, totalBytes: null });
     const text = await readBodyText(response, (progress) =>

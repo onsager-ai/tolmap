@@ -102,14 +102,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 /** Same non-2xx handling as `request`, but for the two big documents
  * (map, district symbols) that are worth streaming + parsing off the main
  * thread instead of one `res.json()` (src/api/streaming.ts). */
-async function requestTracked<T>(path: string, progressKey: string, observe?: (response: Response) => void | Promise<void>): Promise<T> {
+async function requestTracked<T>(path: string, progressKey: string, observe?: (response: Response) => void | Promise<void>, signal?: AbortSignal): Promise<T> {
   return fetchJsonTracked<T>(`${API_BASE}${path}`, progressKey, async (res) => {
     await observe?.(res);
     if (!res.ok) {
       const body = await parseErrorBody(res);
       throw new ApiRequestError(res.status, body, `${path}: ${res.status} ${res.statusText}`);
     }
-  });
+  }, signal);
 }
 
 /** POST /api/index. `input` is exactly the contract's union — a bare
@@ -168,12 +168,15 @@ export function getServiceDistrictSymbols(
   repo: string,
   district: number,
   commit?: string,
+  signal?: AbortSignal,
 ): Promise<DistrictSymbols> {
   const qs = new URLSearchParams({ district: String(district) });
   if (commit) qs.set("commit", commit);
   return requestTracked<DistrictSymbols>(
     `/maps/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/symbols?${qs}`,
     `symbols:${owner}/${repo}:${district}`,
+    undefined,
+    signal,
   );
 }
 
