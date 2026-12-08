@@ -16,21 +16,23 @@ if [[ ${1:-} == --inside ]]; then
 fi
 
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
-[[ $GITHUB_REPOSITORY == onsager-ai/tolmap &&
+if [[ $GITHUB_WORKFLOW_REF == "onsager-ai/tolmap/.github/workflows/map-query-benchmark-packages.yml@$GITHUB_REF" ]]; then
+  [[ $GITHUB_REPOSITORY == onsager-ai/tolmap &&
+     $GITHUB_EVENT_NAME == pull_request &&
+     $GITHUB_BASE_REF == main &&
+     $GITHUB_HEAD_REF == t3/public-benchmark-artifact &&
+     $GITHUB_REF == refs/pull/*/merge && $# == 3 ]]
+  action=public-maps
+else
+  [[ $GITHUB_REPOSITORY == onsager-ai/tolmap &&
    $GITHUB_EVENT_NAME == pull_request &&
    $GITHUB_BASE_REF == main &&
-   $GITHUB_REF == refs/pull/*/merge ]]
-case "$GITHUB_WORKFLOW_REF" in
-  "onsager-ai/tolmap/.github/workflows/map-query-benchmark.yml@$GITHUB_REF")
-    [[ $GITHUB_HEAD_REF == t3/district-overview-first && $# == 4 && -x $4 ]]
-    action=maps
-    ;;
-  "onsager-ai/tolmap/.github/workflows/map-query-benchmark-packages.yml@$GITHUB_REF")
-    [[ $GITHUB_HEAD_REF == t3/public-benchmark-artifact && $# == 3 ]]
-    action=public-maps
-    ;;
-  *) exit 1 ;;
-esac
+   $GITHUB_HEAD_REF == t3/district-overview-first &&
+   $GITHUB_REF == refs/pull/*/merge &&
+   $GITHUB_WORKFLOW_REF == "onsager-ai/tolmap/.github/workflows/map-query-benchmark.yml@$GITHUB_REF" ]]
+  [[ $# == 4 && -x $4 ]]
+  action=maps
+fi
 cgroot=/sys/fs/cgroup
 [[ $(stat -fc '%T' "$cgroot") == cgroup2fs ]]
 group="$cgroot/tolmap-query-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
