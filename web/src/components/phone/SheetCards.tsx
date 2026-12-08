@@ -423,6 +423,7 @@ export function DistrictSheetCard({
           d={d}
           paths={paths}
           detailStatus={detailStatus}
+          folderCount={summary && "folder_count" in summary && typeof summary.folder_count === "number" ? summary.folder_count : undefined}
           onSelectFile={onSelectFile}
           onSelectDistrict={onSelectDistrict}
           onSelectDirectory={onSelectDirectory}
@@ -585,7 +586,7 @@ export function FileSheetCard({
 
   const kindName = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
   return (
-    <div data-sheet-card={symbolHeader ? "symbol" : "file"}>
+    <div data-sheet-card={symbolHeader ? "symbol" : "file"} data-file-test={doc.test_files?.includes(i) ? "" : undefined}>
       <div data-sheet-dragzone>
         <div className="flex items-start gap-2">
           <div className="min-w-0 flex-1">
@@ -616,7 +617,6 @@ export function FileSheetCard({
               <>
                 <SheetTitle mono>{doc.F[i].split("/").pop()}</SheetTitle>
                 <p className="mt-1 truncate font-mono text-meta text-[var(--dim)]">{doc.F[i]}</p>
-                {doc.test_files?.includes(i) && <span className="text-meta text-[var(--dim)]" data-file-test>Test file</span>}
               </>
             )}
           </div>

@@ -1,5 +1,5 @@
 //! The same ranked folder breakdown used by web/src/map/packageLayout.ts.
-//! The overview only needs the first displayed row when it covers 40%.
+//! Keep the collapsed inspector counts and dominant folder available before detail loads.
 use std::{cmp::Reverse, collections::BTreeMap};
 
 const LIMIT: usize = 5;
@@ -44,7 +44,7 @@ fn rank(rows: &mut [Row<'_>]) {
     rows.sort_by(|a, b| (Reverse(a.files.len()), &a.path).cmp(&(Reverse(b.files.len()), &b.path)));
 }
 
-pub(super) fn mostly<'a>(files: impl Iterator<Item = &'a str>) -> Option<String> {
+pub(super) fn summary<'a>(files: impl Iterator<Item = &'a str>) -> (Option<String>, usize) {
     let paths: Vec<Vec<_>> = files
         .map(|file| {
             file.rsplit_once('/')
@@ -52,7 +52,7 @@ pub(super) fn mostly<'a>(files: impl Iterator<Item = &'a str>) -> Option<String>
         })
         .collect();
     if paths.is_empty() {
-        return None;
+        return (None, 0);
     }
     let root = Row::new(paths.iter().map(Vec::as_slice).collect());
     let total = root.files.len();
@@ -115,8 +115,11 @@ pub(super) fn mostly<'a>(files: impl Iterator<Item = &'a str>) -> Option<String>
         rows.truncate(LIMIT);
         other = next_other;
     }
-    let first = rows.into_iter().next()?;
-    ((1000.0 * first.files.len() as f64 / total as f64).round() >= 400.0).then_some(first.path)
+    let count = rows.len();
+    let mostly = rows.into_iter().next().and_then(|first| {
+        ((1000.0 * first.files.len() as f64 / total as f64).round() >= 400.0).then_some(first.path)
+    });
+    (mostly, count)
 }
 
 #[cfg(test)]
@@ -129,15 +132,18 @@ mod tests {
             "src/a/f", "src/b/f", "src/c/f", "src/d/f", "src/e/f", "src/g/f", "src/h/f", "src/i/f",
             "src/j/f", "src/k/f", "src/l/f",
         ];
-        assert_eq!(mostly(paths.into_iter()).as_deref(), Some("src"));
+        assert_eq!(summary(paths.into_iter()), (Some("src".into()), 1));
     }
 
     #[test]
     fn uses_the_dominant_branch_and_omits_even_coverage() {
         assert_eq!(
-            mostly(["src/a/f", "src/a/g", "src/b/f"].into_iter()).as_deref(),
-            Some("src/a")
+            summary(["src/a/f", "src/a/g", "src/b/f"].into_iter()),
+            (Some("src/a".into()), 2)
         );
-        assert_eq!(mostly(["src/a/f", "src/b/f", "src/c/f"].into_iter()), None);
+        assert_eq!(
+            summary(["src/a/f", "src/b/f", "src/c/f"].into_iter()),
+            (None, 3)
+        );
     }
 }

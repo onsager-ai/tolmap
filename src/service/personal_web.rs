@@ -228,6 +228,7 @@ async fn mark_personal(response: Response) -> Response {
             sign_in: None,
             authorize: None,
         }),
+        embedded: None,
     };
     let injection = format!("<meta name=\"tolmap-personal\" content=\"1\"><script id=\"tolmap-host\" type=\"application/json\">{}</script></head>", serde_json::to_string(&profile).unwrap());
     let html = String::from_utf8_lossy(&bytes).replace("</head>", &injection);

@@ -5,7 +5,7 @@ import { LensWalkthrough, walkthroughHop, walkthroughStep } from "@/lens/LensWal
 import type { LensTarget } from "@bindings/LensTarget";
 import { ComparisonPanel, useComparison } from "@/comparison/ComparisonPanel";
 import { SourceReader } from "@/reader/SourceReader";
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type CSSProperties } from "react";
 import { useNavigate, useParams, useRouter, useSearch } from "@tanstack/react-router";
 import { useCatalogue, useMapDocument, useDistrictSymbolsMap } from "@/data/queries";
 import { usePersonalMap, usePersonalOverview } from "@/data/mapPieces";
@@ -226,8 +226,9 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
 
   // ---------- the phone shell (docs/UX.md §3) ----------
   const router = useRouter();
-  const metrics = usePhoneMetrics();
+  const metrics = usePhoneMetrics(mapAreaRef, doc && !isLoading && !isError ? profile : null);
   const safeArea: SafeArea = { top: metrics.safeTop, right: metrics.safeRight ?? 0, bottom: metrics.safeBottom, left: metrics.safeLeft ?? 0 };
+  const mapSafeAreaStyle = { "--map-safe-top": `${metrics.safeTop}px` } as CSSProperties;
   const previousDesktopWidth = useRef(metrics.width);
   useEffect(() => {
     const previous = previousDesktopWidth.current;
@@ -948,11 +949,12 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       if (search.read) return;
       if (e.defaultPrevented) return;
       const t = e.target as HTMLElement | null;
+      if (e.key === "Enter" && t?.closest("a[href], button, summary")) return;
       const focus: DesktopFocusScope = t?.closest("[data-desktop-search], [data-search-palette]")
         ? "palette"
         : t?.closest('[role="menu"]')
           ? "menu"
-          : t?.closest('[role="dialog"]')
+          : t?.closest('dialog, [role="dialog"]')
             ? "dialog"
             : t?.isContentEditable || t?.closest("input, textarea, select, [contenteditable]")
               ? "text"
@@ -1037,7 +1039,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   const comparisonChrome = search.lens_compare ? <LensComparisonPanel search={search} result={lensComparison} list={lenses.list.data} update={updateSearch} pick={pickLensStop} embedded={narrow} expanded={!narrow || landscape || detent !== "peek"} onExpand={() => changeDetent("half")} /> : search.compare ? <ComparisonPanel search={search} data={comparison.data} pending={comparison.isPending} refreshing={comparison.isFetching && !!comparison.data} error={comparison.error} retry={() => { void comparison.refetch(); }} update={updateSearch} read={(file, commit) => { if (narrow) { pushOverlay("reader"); updateSearch({file, source_commit: commit, read: true, line: 1, end: 1}); } else { desktopReaderEntry.current = true; navigate({to: ".", search: (prev: Record<string, unknown>) => ({...prev, file, source_commit: commit, read: true, line: 1, end: 1}), state: true}); } }} pick={(file, d) => { updateSearch({file, d, read: undefined, source_commit: undefined}); if (d != null) canvasRef.current?.panToDistrict(d); else if (file) { const i = doc?.F.indexOf(file) ?? -1; if (i >= 0) canvasRef.current?.panTo(i); } }} /> : <button className="impact-launch" onClick={() => updateSearch({compare: true})}>Compare commits</button>;
   if (isLoading) {
     return (
-      <div role="status" data-map-progress className="flex h-full items-center justify-center bg-[var(--chrome)] text-small text-[var(--dim)]">
+      <div className="flex h-full items-center justify-center bg-[var(--chrome)] text-small text-[var(--dim)]">
         <LoadProgressIndicator progressKey={`map:${owner}/${repo}`} label={`${owner}/${repo}`} />
       </div>
     );
@@ -1197,14 +1199,14 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     // docs/UX.md §3: the map is full screen; everything else floats over it
     // or lives in the one sheet. No fullscreen mode on phones (§3).
     return (
-      <div className="relative h-full overflow-clip bg-[var(--canvas)]" data-phone-shell data-profile={profile} data-touch="">
+      <div className="relative h-full overflow-clip bg-[var(--canvas)]" data-phone-shell data-profile={profile} data-touch="" style={mapSafeAreaStyle}>
         <div ref={mapAreaRef} className="absolute inset-0">
           {mapCanvas}
         </div>
         {sourceReader}
         <div className="pointer-events-none absolute z-20 flex flex-col gap-2" data-map-status-notes
           style={{ left: `calc(${mapLeft} + 12px)`, right: "calc(68px + env(safe-area-inset-right, 0px))",
-            top: `calc(${early.detailPending || early.detailFailed ? 72 : 122}px + env(safe-area-inset-top, 0px))` }}>
+            top: `calc(${early.detailPending || early.detailFailed ? 72 : 122}px + var(--map-safe-top))` }}>
           <DetailStatusNote pending={early.detailPending} failed={early.detailFailed} narrow mapLeft={mapLeft} inline />
           {wholeNote}
           <SnapshotFreshnessNote owner={readOwner} repo={readRepo} commit={indexedCommit} narrow mapLeft={mapLeft} inline />
@@ -1378,7 +1380,8 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       data-desktop-shell
       data-profile={profile}
       data-touch={touch ? "" : undefined}
-      className={`relative h-full overflow-hidden bg-[var(--canvas)]${isFullscreen ? " fixed inset-0 z-50" : ""}`}
+      style={mapSafeAreaStyle}
+      className={`h-full overflow-hidden bg-[var(--canvas)] ${isFullscreen ? "fixed inset-0 z-50" : "relative"}`}
     >
       {mapCanvas}
       {sourceReader}
@@ -1387,7 +1390,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
         data-map-status-notes
         style={{
           left: `calc(${desktopNotesLeft}px + env(safe-area-inset-left, 0px))`,
-          top: `calc(${DESKTOP_PANEL_TOP_PX}px + env(safe-area-inset-top, 0px))`,
+          top: `calc(${DESKTOP_PANEL_TOP_PX}px + var(--map-safe-top))`,
           width: `min(380px, calc(100% - ${desktopNotesLeft + desktopNotesRight}px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)))`,
         }}
       >

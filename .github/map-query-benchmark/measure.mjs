@@ -197,14 +197,13 @@ async function withBrowser(profile, disk, run) {
     const page = context.pages()[0];
     page.setDefaultTimeout(35_000);
     await page.addInitScript(() => {
-      const startup = { firstMs: null, bootSeen: false, gapFrames: 0 };
+      const startup = { firstMs: null, gapFrames: 0 };
       window.tolmapStartupMeasurement = startup;
       const frame = now => {
         if (document.querySelector("svg.map-svg path.hit[data-k^='d:']")) return;
-        const progress = document.querySelector("[data-map-progress]");
+        const progress = document.querySelector("[data-load-progress]");
         if (progress?.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) && progress.textContent.trim()) {
           startup.firstMs ??= now;
-          startup.bootSeen ||= progress.getAttribute("data-map-progress") === "boot";
         } else if (startup.firstMs != null) {
           startup.gapFrames++;
         }
@@ -296,8 +295,8 @@ async function exercise(page, trace, phone, action, info, target) {
         firstPaintMs: performance.getEntriesByName("first-contentful-paint")[0]?.startTime ?? null,
       }));
       assert.equal(startup.gapFrames, 0, "startup progress disappeared before the map painted");
-      if (phone) assert(startup.bootSeen && startup.firstMs != null && startup.firstPaintMs != null,
-        "the initial HTML did not show loading progress before the map");
+      if (phone) assert(startup.firstMs != null && startup.firstPaintMs != null,
+        "the map loader was not visible before the first map frame");
       return { progressMs: startup.firstMs == null ? null : round(Math.max(startup.firstMs, startup.firstPaintMs ?? 0)) };
     });
   }
@@ -320,7 +319,7 @@ async function exercise(page, trace, phone, action, info, target) {
       const actionableMs = round(performance.now() - begin);
       const opened = performance.now();
       await button(exact, phone);
-      await card.locator("[data-file-test]").waitFor({ state: "visible" });
+      await card.and(page.locator("[data-file-test]")).waitFor({ state: "visible" });
       assert((await card.innerText()).includes(info.path), "picked result opened the wrong file");
       return { actionableMs, fullFileMs: round(performance.now() - opened) };
     });

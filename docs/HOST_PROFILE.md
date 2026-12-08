@@ -22,9 +22,13 @@ existing OSS behavior. The profile supplies presentation, never authority:
 the hosting server must validate sessions, grants, provider permission, immutable
 revision, cache hits, streams, source and downloads independently.
 
-The map fills the area below the shared hosted shell, with existing navigation and camera,
-selection, source-reader and visibility-gate behavior. There is no second
-reader or map implementation in the hosting application.
+By default, the map fills the area below the shared viewer header. Set
+`"embedded": true` in the v1 profile when the host supplies the page layout and
+header. Tolmap then renders the active route directly into `#root`. Give `#root`
+a definite height in the host's content area so the map fills it, and provide
+scrolling for longer pages in the host layout. Route navigation, onboarding and
+map controls still work. Omit `embedded` or set it to `false` to use the shared
+viewer layout and header.
 
 ## Repository catalogue and history
 

@@ -1,12 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Link, useParams } from "@tanstack/react-router";
+import { useParams } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { API_BASE, type IndexResponse } from "@/api/client";
 import { useJobProgress } from "@/api/useJobProgress";
 import { IndexedTime, RepositoryState } from "@/components/RepositoryMeta";
-import { ThemeToggle } from "@/components/ThemeToggle";
-import { AppShell } from "@/components/AppShell";
-import { hostProfile, personalWeb } from "@/host";
+import { personalWeb } from "@/host";
 import { ProgressPage } from "@/routes/IndexJobView";
 import type { JobSnapshot, RepositoryAction, RepositoryHistory, RepositorySnapshot } from "@/types";
 
@@ -113,8 +111,7 @@ export function RepositoryPage() {
     document.querySelectorAll("details[open]").forEach(menu => menu.removeAttribute("open"));
     setError(null); setConfirmation(value);
   }
-  return <div className="h-full overflow-y-auto bg-[var(--chrome)] text-[var(--on)]"><main className="mx-auto flex max-w-[760px] flex-col gap-6 px-5 pb-10 pt-7">
-    {hostProfile ? <AppShell /> : <nav className="flex items-center justify-between"><Link to="/" className="flex min-h-11 items-center text-small text-[var(--accent)]">‹ Repositories</Link><ThemeToggle className="h-11 w-11 rounded-full" /></nav>}
+  return <div className="mx-auto flex w-full max-w-[760px] flex-col gap-6 px-5 pb-10 pt-7">
     {history.isLoading && <p>Loading repository…</p>}
     {history.isError && <div role="alert"><p>Repository history couldn't be reached.</p><button className={button} onClick={() => void history.refetch()}>Retry</button></div>}
     {data && <>
@@ -135,5 +132,5 @@ export function RepositoryPage() {
       </section>
     </>}
     {confirmation && <ConfirmAction confirmation={confirmation} pending={pending} error={error} onClose={() => setConfirmation(null)} onConfirm={() => void perform(confirmation.action, confirmation.leave)} />}
-  </main></div>;
+  </div>;
 }

@@ -224,7 +224,7 @@ export function PhoneChrome(p: PhoneChromeProps) {
         data-search-pill
         className="absolute z-20 flex h-12 items-center gap-1 rounded-[24px] border border-[var(--rule)] bg-[var(--chrome2)] px-0.5 shadow-[0_6px_18px_rgba(0,0,0,.25)]"
         style={{
-          top: "calc(12px + env(safe-area-inset-top, 0px))",
+          top: "calc(12px + var(--map-safe-top, env(safe-area-inset-top, 0px)))",
           left: `calc(${mapLeft} + 12px)`,
           right: "calc(12px + env(safe-area-inset-right, 0px))",
         }}
@@ -266,7 +266,7 @@ export function PhoneChrome(p: PhoneChromeProps) {
         <div
           data-control-column
           className="absolute z-20 flex w-[46px] flex-col overflow-hidden rounded-[12px] border border-[var(--rule)] bg-[var(--chrome2)] shadow-[0_6px_18px_rgba(0,0,0,.25)]"
-          style={{ top: "calc(68px + env(safe-area-inset-top, 0px))", right: "calc(12px + env(safe-area-inset-right, 0px))" }}
+          style={{ top: "calc(68px + var(--map-safe-top, env(safe-area-inset-top, 0px)))", right: "calc(12px + env(safe-area-inset-right, 0px))" }}
         >
           <button type="button" className={controlBtn} onClick={p.onZoomIn} aria-label="Zoom in">
             <PlusIcon />
@@ -433,7 +433,7 @@ function ModalSheet({
             ? {
                 width: `calc(${SIDE_SHEET_WIDTH_PX}px + env(safe-area-inset-left, 0px))`,
                 paddingLeft: "calc(20px + env(safe-area-inset-left, 0px))",
-                paddingTop: "env(safe-area-inset-top, 0px)",
+                paddingTop: "var(--map-safe-top, env(safe-area-inset-top, 0px))",
               }
             : {}),
         }}

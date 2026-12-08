@@ -474,12 +474,12 @@ function ResultList({ id, results, value, cursor, optionId, variant, pending, fa
             : "Type a district, file, class or function name."}
         </p>
       )}
-      {results.query && results.flat.length === 0 && (
-        <p data-search-state={pending ? "loading" : failed ? "error" : "no-results"} role="status" className={`text-[var(--dim)] ${phone ? "px-5 py-7 text-body" : palette ? "px-2.5 py-6 text-small" : "px-3 py-3 text-small"}`}>
-          {pending ? "Searching…" : failed ? "Search unavailable." : variant === "palette" ? (value.trim() ? `No results for “${value.trim()}”.` : "No files are available as a path destination.") : `No district, file or symbol matches “${value.trim()}”.`}
+      {results.query && results.flat.length === 0 && !pending && (
+        <p data-search-state={failed ? "error" : "no-results"} role="status" className={`text-[var(--dim)] ${phone ? "px-5 py-7 text-body" : palette ? "px-2.5 py-6 text-small" : "px-3 py-3 text-small"}`}>
+          {failed ? "Search unavailable." : variant === "palette" ? (value.trim() ? `No results for “${value.trim()}”.` : "No files are available as a path destination.") : `No district, file or symbol matches “${value.trim()}”.`}
         </p>
       )}
-      <div role="listbox" id={id} aria-label="Results">
+      <div role="listbox" id={id} aria-label="Results" aria-busy={pending || undefined}>
         {results.groups.map((g) => (
           <div key={g.kind + g.label} role="group" aria-label={`${g.label}, ${g.items.length}`} data-search-group={g.kind}>
             <div

@@ -5,9 +5,6 @@ import { postIndexJob, cancelJob, retryPersonalJob, ApiRequestError } from "@/ap
 import type { JobSnapshot } from "@/types";
 import type { ProgressValue } from "@bindings/ProgressValue";
 import type { StageId } from "@bindings/StageId";
-import { TolmapLogo } from "@/components/TolmapLogo";
-import { AppShell } from "@/components/AppShell";
-import { ThemeToggle } from "@/components/ThemeToggle";
 import { useLayoutProfile } from "@/hooks/useLayoutProfile";
 import { isPhoneShell } from "@/map/layoutProfile";
 import {
@@ -49,14 +46,6 @@ function useTick(active: boolean): number {
 // ---------- icons ----------
 
 const ICON = { fill: "none", stroke: "currentColor", strokeLinecap: "round" as const, strokeLinejoin: "round" as const };
-
-function ChevronLeft() {
-  return (
-    <svg width="20" height="20" viewBox="0 0 20 20" {...ICON} strokeWidth={2} aria-hidden>
-      <path d="M12.5 4.5 7 10l5.5 5.5" />
-    </svg>
-  );
-}
 
 /** A disclosure's state, turned by its `details` (a `group`) opening. */
 function Chevron() {
@@ -144,34 +133,6 @@ function FailureIcon({ cls }: { cls: FailureView["cls"] }) {
         )}
       </svg>
     </span>
-  );
-}
-
-// ---------- page frame ----------
-
-/** The bar across the top: "‹ tolmap" back to Home on a phone (artboards
- * "Indexing · running" and "Couldn't map"), the brand and the theme button
- * on desktop (artboard "Desktop indexing"). */
-function PageFrame({ narrow, children }: { narrow: boolean; children: ReactNode }) {
-  return (
-    <div className="h-full overflow-y-auto bg-[var(--chrome)] text-[var(--on)]" data-index-page>
-      {hostProfile ? <div className="px-5 pt-4"><AppShell /></div> : narrow ? (
-        <div className="px-3 pt-[max(env(safe-area-inset-top),12px)]">
-          <Link to="/" className="inline-flex h-11 items-center gap-1.5 rounded-[12px] pl-1 pr-3 text-row text-[var(--on)]" aria-label="tolmap home">
-            <ChevronLeft />
-            <TolmapLogo className="h-7 w-auto shrink-0" />
-          </Link>
-        </div>
-      ) : (
-        <header className="flex h-14 items-center justify-between border-b border-[var(--rule)] px-5">
-          <Link to="/" className="text-row text-[var(--on)]" aria-label="tolmap home">
-            <TolmapLogo className="h-7 w-auto shrink-0" />
-          </Link>
-          <ThemeToggle />
-        </header>
-      )}
-      {children}
-    </div>
   );
 }
 
@@ -481,7 +442,7 @@ export function ProgressPage({
   );
   if (narrow) {
     return (
-      <main className="flex min-h-[calc(100%-56px)] flex-col px-5 pb-[max(env(safe-area-inset-bottom),16px)] pt-4" data-job-state={job.status}>
+      <div className="flex flex-1 flex-col px-5 pb-[max(env(safe-area-inset-bottom),16px)] pt-4" data-job-state={job.status}>
         {header}
         {phaseList}
         {foundLine}
@@ -496,11 +457,11 @@ export function ProgressPage({
         <div className="mt-auto pt-8">
           <CancelArea job={job} queued={queued} />
         </div>
-      </main>
+      </div>
     );
   }
   return (
-    <main className="mx-auto grid w-full max-w-[1180px] grid-cols-1 gap-10 px-8 py-12 min-[960px]:grid-cols-[minmax(0,1fr)_minmax(300px,380px)] min-[960px]:gap-12" data-job-state={job.status}>
+    <div className="mx-auto grid w-full max-w-[1180px] grid-cols-1 gap-10 px-8 py-12 min-[960px]:grid-cols-[minmax(0,1fr)_minmax(300px,380px)] min-[960px]:gap-12" data-job-state={job.status}>
       <div className="min-w-0">
         {header}
         {phaseList}
@@ -511,7 +472,7 @@ export function ProgressPage({
         </div>
       </div>
       <div className="min-w-0">{!queued && <TechnicalDetails job={job} phases={phases} open={false} card />}</div>
-    </main>
+    </div>
   );
 }
 
@@ -603,8 +564,8 @@ function FailurePage({ job, slug, narrow }: { job: JobSnapshot; slug: string | u
   }
 
   return (
-    <main
-      className={narrow ? "flex min-h-[calc(100%-56px)] flex-col px-5 pb-[max(env(safe-area-inset-bottom),20px)] pt-6" : "mx-auto w-full max-w-[680px] px-8 py-14"}
+    <div
+      className={narrow ? "flex flex-1 flex-col px-5 pb-[max(env(safe-area-inset-bottom),20px)] pt-6" : "mx-auto w-full max-w-[680px] px-8 py-14"}
       data-job-failure
       data-job-failure-code={job.error_code ?? ""}
       data-failure-class={view.cls}
@@ -642,7 +603,7 @@ function FailurePage({ job, slug, narrow }: { job: JobSnapshot; slug: string | u
       <div className={narrow ? "mt-auto flex flex-col gap-3 pt-10" : "mt-8 flex flex-wrap gap-3"} data-failure-actions>
         {view.actions.map((kind, index) => action(kind, index))}
       </div>
-    </main>
+    </div>
   );
 }
 
@@ -680,53 +641,43 @@ export function IndexJobView() {
 
   if (!search.job) {
     return (
-      <PageFrame narrow={narrow}>
-        <Notice>
-          <p className="text-body text-[var(--dim)]">No mapping job to show.</p>
-          <Link to="/" className="text-body text-[var(--accent)] underline underline-offset-2">
-            Map a repository
-          </Link>
-        </Notice>
-      </PageFrame>
+      <Notice>
+        <p className="text-body text-[var(--dim)]">No mapping job to show.</p>
+        <Link to="/" className="text-body text-[var(--accent)] underline underline-offset-2">
+          Map a repository
+        </Link>
+      </Notice>
     );
   }
 
   if (transportError && !job) {
     return (
-      <PageFrame narrow={narrow}>
-        <Notice>
-          <Slug slug={search.slug} />
-          <p className="text-body text-[var(--link-out)]">Couldn't reach the mapping service: {transportError}</p>
-          <Link to="/" className="text-body text-[var(--accent)] underline underline-offset-2">
-            Home
-          </Link>
-        </Notice>
-      </PageFrame>
+      <Notice>
+        <Slug slug={search.slug} />
+        <p className="text-body text-[var(--link-out)]">Couldn't reach the mapping service: {transportError}</p>
+        <Link to="/" className="text-body text-[var(--accent)] underline underline-offset-2">
+          Home
+        </Link>
+      </Notice>
     );
   }
 
   if (!job) {
     return (
-      <PageFrame narrow={narrow}>
-        <Notice>
-          <Slug slug={search.slug} />
-          <p className="text-body text-[var(--dim)]">Connecting…</p>
-        </Notice>
-      </PageFrame>
+      <Notice>
+        <Slug slug={search.slug} />
+        <p className="text-body text-[var(--dim)]">Connecting…</p>
+      </Notice>
     );
   }
 
-  return (
-    <PageFrame narrow={narrow}>
-      {job.status === "failed" ? (
-        <FailurePage job={job} slug={search.slug} narrow={narrow} />
-      ) : (
-        <ProgressPage job={job} seen={seen} narrow={narrow} />
-      )}
-    </PageFrame>
+  return job.status === "failed" ? (
+    <FailurePage job={job} slug={search.slug} narrow={narrow} />
+  ) : (
+    <ProgressPage job={job} seen={seen} narrow={narrow} />
   );
 }
 
 function Notice({ children }: { children: ReactNode }) {
-  return <main className="mx-auto flex w-full max-w-[680px] flex-col gap-3 px-5 py-10">{children}</main>;
+  return <div className="mx-auto flex w-full max-w-[680px] flex-col gap-3 px-5 py-10">{children}</div>;
 }

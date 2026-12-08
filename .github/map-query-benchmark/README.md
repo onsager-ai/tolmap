@@ -34,12 +34,12 @@ the server. The server and operating-system caches remain warm across runs
 and across the untimed district selection preflight.
 
 - Overview runs from navigation to an on-screen district label with a
-  clickable target verified via `elementFromPoint`. It records first paint with
-  the inline loading status and checks that the status stays visible through
-  the first rendered map frame.
+  clickable target verified via `elementFromPoint`. It records the first visible
+  appearance of the existing map loader and checks that it stays visible
+  through the first rendered map frame.
 - Search starts with opening the search control and entering an exact test
   path. The result must be enabled and selectable. The end-to-end boundary
-  adds the click and the appearance of the exact file card and its test label.
+  adds the click and the appearance of the exact file card and its test-file marker.
   Click-to-card time is also reported on its own.
 - District starts with a map tap and ends with a visible, enabled landmark
   button for that district. On the phone, Details raises the existing sheet.

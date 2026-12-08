@@ -53,6 +53,7 @@ pub struct DistrictSummary {
     pub most_imported: Option<usize>,
     pub mostly: Option<String>,
     pub bridge_target: Option<usize>,
+    pub folder_count: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -255,8 +256,7 @@ pub(crate) fn overview(doc: &MapDocument, map_sha256: String) -> MapOverview {
                     .max_by_key(|(target, count)| (*count, std::cmp::Reverse(*target)))
             })
             .map(|(target, _)| *target);
-        let mostly =
-            crate::map_pieces::folders::mostly(files.iter().map(|&i| doc.files[i].as_str()));
+        let (mostly, folder_count) = folders::summary(files.iter().map(|&i| doc.files[i].as_str()));
         references.extend(most_imported);
         references.extend(landmarks.iter().map(|LandmarkRow((file, ..))| *file));
         summaries.insert(
@@ -265,6 +265,7 @@ pub(crate) fn overview(doc: &MapDocument, map_sha256: String) -> MapOverview {
                 most_imported,
                 mostly,
                 bridge_target,
+                folder_count: Some(folder_count),
             },
         );
     }
