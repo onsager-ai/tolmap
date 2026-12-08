@@ -20,6 +20,24 @@
         color: var(--dim, #5b6367);
         font: 14px/20px Archivo, system-ui, sans-serif;
       }
+      /* Match the home link and controls in AppShell, including the
+         short-landscape padding in repository.css. Inline geometry keeps
+         the label in the main content area before the app CSS loads. */
+      .boot-progress--standalone {
+        --boot-header-control-height: 32px;
+        --boot-header-row: max(2.75rem, calc(var(--boot-header-control-height) + 0.5rem));
+        padding-top: calc(max(8px, env(safe-area-inset-top)) + var(--boot-header-row) + 0.5rem + 1px);
+      }
+      @media (min-width: 640px) {
+        .boot-progress--standalone {
+          --boot-header-control-height: 28px;
+        }
+      }
+      @media (orientation: landscape) and (max-height: 500px) {
+        .boot-progress--standalone {
+          padding-top: calc(env(safe-area-inset-top, 0px) + var(--boot-header-row) + 1px);
+        }
+      }
       :root[data-theme="dark"] .boot-progress {
         background: var(--chrome, #151c21);
         color: var(--dim, #8b989e);
@@ -76,6 +94,8 @@
       if (document.querySelector('meta[name="tolmap-personal"]') &&
           /^\/(snapshot|personal)\/[^/]+\/?$/.test(location.pathname)) {
         const progress = document.querySelector('[data-map-progress="boot"]');
+        const profile = JSON.parse(document.getElementById("tolmap-host")?.textContent || "null");
+        progress.classList.toggle("boot-progress--standalone", profile?.embedded !== true);
         progress.textContent = "loading " + location.pathname.replace(/^\/|\/$/g, "") + "…";
         progress.hidden = false;
       }
