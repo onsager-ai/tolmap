@@ -216,7 +216,10 @@ async function checkMapNavigation(page, host, viewport, mapResponse, topInset) {
   await main.locator(mapView).first().waitFor();
   await canvas.evaluate(element => element.setAttribute("data-navigation-probe", ""));
   const probe = main.locator("svg.map-svg[data-navigation-probe]");
-  const geometry = () => probe.locator("path.hit[data-k^='d:']").evaluateAll(paths => paths.map(path => path.getAttribute("d")));
+  const geometry = () => probe.locator("path.hit[data-k^='d:']").evaluateAll(paths => paths.map(path => {
+    const { x, y, width, height } = path.getBoundingClientRect();
+    return [x, y, width, height].map(Math.round);
+  }));
   const fitted = await geometry();
   await main.getByRole("button", { name: "Zoom in", exact: true }).click();
   await settleCamera(page);

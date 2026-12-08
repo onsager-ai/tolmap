@@ -313,10 +313,9 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   const effectiveTheme = useEffectiveTheme();
   const districtPieces = pieces?.districts;
   const districtGeometry = pieces?.base.districts;
-  const needsPieceLayout = layer === "p" || search.d != null || !!search.dir || indexTab === "folders";
   const pieceLayout = useMemo(
-    () => needsPieceLayout && districtPieces && districtGeometry ? buildPiecePackageLayout(districtPieces, districtGeometry) : undefined,
-    [needsPieceLayout, districtPieces, districtGeometry],
+    () => districtPieces && districtPieces.size > 0 && districtGeometry ? buildPiecePackageLayout(districtPieces, districtGeometry) : undefined,
+    [districtPieces, districtGeometry],
   );
   // The directory and quality cards can open while the whole map is loading.
   const layoutDocument = !pieces || search.dir || quality ? doc : undefined;
@@ -375,12 +374,12 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   // itself) would be a second identical scan of doc.E on this side too.
   const { adj, radj } = useMemo(() => pieces?.adjacency ?? (doc ? buildAdj(doc) : { adj: new Map(), radj: new Map() }), [doc, pieces]);
   const { maxCh, maxCx } = useMemo(() => {
-    if (!doc || layer === "d") return { maxCh: 1, maxCx: 1 };
+    if (!doc || (layer === "d" && !layersOpen)) return { maxCh: 1, maxCx: 1 };
     return {
       maxCh: doc.N.reduce((max, row) => Math.max(max, row[5]), 1),
       maxCx: doc.N.reduce((max, row) => Math.max(max, row[4]), 1),
     };
-  }, [doc, layer]);
+  }, [doc, layer, layersOpen]);
 
   // Desktop used to auto-select the top landmark on load (the reference did
   // this too: `if(R.L.length && !NARROW()) select(R.L[0][0],true)`), landing

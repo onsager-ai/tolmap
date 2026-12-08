@@ -517,6 +517,8 @@ export class MapRenderer {
   private svgRect: DOMRect | null = null;
   private reservedChromeBoxes: Array<[number, number, number, number]> | null = null;
   private previewing = false;
+  private overviewFastSelected = false;
+  private labelledDistricts = new Set<number>();
   private visibleDistricts: ReadonlySet<number> = new Set();
   private lastDistrictViewport: string | undefined;
   private lastDistrictCamera: string | undefined;
@@ -665,12 +667,25 @@ export class MapRenderer {
    * and is called from React (MapView), not here — the renderer only draws
    * whatever Route object it's handed in render(state). */
   loadDocument(doc: MapDocument, pieces?: MapRenderState["pieces"]) {
-    // A render() still held from the previous document must never be
-    // applied over this one (see renderGate.ts); fit(false, state) paints
-    // the new document's state directly.
-    this.renderGate.drop();
+    // Resize and pointer events can arrive before the first fit. Drop old
+    // state and queued work before replacing the document's indices.
+    this.state = null;
+    this.cancelCameraMotion();
+    this.clearPreview();
+    this.renderGate.release();
+    if (this.quietTimer != null) clearTimeout(this.quietTimer);
+    this.quietTimer = null;
+    this.pendingLensStep = null;
+    this.clickAllowed = false;
+    this.pinch = null;
+    if (this.gestures.active) this.svg.classList.remove("dragging");
+    this.gestures = new GestureRecognizer();
+    this.invalidateChromeBounds();
     this.overviewDistricts = null;
     this.clearOverviewDistrictHighlight();
+    if (this.HOVER) this.clearHover();
+    this.keyElements.clear();
+    this.svg.textContent = "";
     this.lastDistrictViewport = undefined;
     this.lastDistrictCamera = undefined;
     const base = pieces?.base ?? doc;
@@ -1251,17 +1266,16 @@ export class MapRenderer {
     const zoomingOut = k0 / nk > 1.2;
     const overview = (fitting || zoomingOut) && this.isOverviewTarget(nk);
     const hideDetail = zoomingOut && nk / this.fitScale() <= 1.2;
-    this.overviewGlide = overview || hideDetail;
-    if (hideDetail) this.detailLayer?.setAttribute("display", "none");
     if (reduce) {
       this.k = nk;
       this.tx = ntx;
       this.ty = nty;
-      this.overviewGlide = false;
       if (overview) this.finishOverviewFit();
       if (!this.gestures.active && !this.releaseRenders()) this.draw();
       return;
     }
+    this.overviewGlide = overview || hideDetail;
+    if (hideDetail) this.detailLayer?.setAttribute("display", "none");
     if (this.quietTimer != null) clearTimeout(this.quietTimer);
     this.quietTimer = null;
     this.renderGate.hold();
@@ -1835,6 +1849,8 @@ export class MapRenderer {
     const state = this.state;
     const svg = this.svg;
     if (!state) return;
+    this.overviewFastSelected = false;
+    this.labelledDistricts.clear();
     const { doc, geo, layer, sel, selSym, selD, route, folderFiles, folderOnlyIslands } = state;
     const profile = layoutProfile(this.mapBoxW, this.mapBoxH);
     const desktopLabels = hasDesktopMapLabels(profile);
@@ -2552,12 +2568,18 @@ export class MapRenderer {
     const zoom = this.k / this.fitScale();
     if (!previous || previous.selD === state.selD || !this.outlinesOnly(zoom) ||
         state.geo === "t" || state.lens || state.lensComparison || state.impactFiles?.length ||
-        state.impactDistricts?.length || this.previewing || this.k !== this.drawnK ||
+        state.impactDistricts?.length || this.reservedChromeBoxes == null ||
+        this.previewing || this.k !== this.drawnK ||
         this.tx !== this.drawnTx || this.ty !== this.drawnTy) return false;
 
     const { selD: before, ...previousState } = previous;
     const { selD: after, ...nextState } = state;
-    if ((Object.keys(nextState) as (keyof typeof nextState)[]).some(key => nextState[key] !== previousState[key])) return false;
+    const keys = [...Object.keys(previousState), ...Object.keys(nextState)] as (keyof typeof nextState)[];
+    if (keys.some(key => nextState[key] !== previousState[key])) return false;
+    // A full paint gives the selected label priority over its neighbours.
+    // Repaint to give a hidden name room or restore names it displaced.
+    if ((after != null && !this.labelledDistricts.has(after)) ||
+        (before != null && !this.overviewFastSelected)) return false;
     const changed = [before, after].filter((id): id is number => id != null);
     // Selecting a faded island can reveal geometry and labels that were
     // absent in the previous frame, so it still needs a paint.
@@ -2565,6 +2587,7 @@ export class MapRenderer {
     for (const d of changed) for (const path of this.districtPaths.get(d)!) {
       this.styleDistrictPath(path, d, d === after, false, false, 1);
     }
+    this.overviewFastSelected = after != null;
     this.reportDistrictViewport(this.worldViewport(), this.visibleDistricts, new Set(after == null ? [] : [after]), zoom, after == null, false);
     return true;
   }
@@ -2742,7 +2765,7 @@ export class MapRenderer {
     // does not add district names in the lower part of the view.
     const sx0 = this.X(wx0), sx1 = this.X(wx1), sy0 = this.Y(wy0), sy1 = this.Y(wy1);
     if (!isIsland && sx0 >= 0 && sy0 >= 0 && sx1 <= this.VW && sy1 <= this.VH &&
-        sx1 - sx0 >= nameWidth && sy1 - sy0 >= nameHeight) {
+        sx1 - sx0 >= nameWidth / 4 && sy1 > sy0) {
       const fine: Array<[number, number]> = [];
       const rowCount = Math.min(20, Math.max(1, Math.floor((sy1 - sy0) / 6)));
       const columnOrder = [4, 3, 5, 2, 6, 1, 7, 0, 8];
@@ -3017,6 +3040,7 @@ export class MapRenderer {
       // B4 scope item 1: "+N files" badges are a #48 dot-thinning artefact --
       // footprint mode never thins (every file always draws its own
       // footprint), so there is never a hidden count to report there.
+      if (labelPlaced) this.labelledDistricts.add(+d);
       const hidden = !desktopLabels && labelPlaced && !this.hasFootprints ? this.hiddenFileCount(+d, alwaysDrawn) : 0;
       if (desktopLabels && labelPlaced && desktopSubtitleAllowed && !isIsland) {
         put(x, labelY + SUBTITLE_OFFSET_PX, `${doc.districts[d].size} files`, MIN_LABEL_PX, 0.45, undefined, +d, true);
@@ -3890,7 +3914,7 @@ export class MapRenderer {
       const [x0, y0, x1, y1] = bounds;
       const dx = (x0 + x1) / 2 - cx;
       const dy = (y0 + y1) / 2 - cy;
-      const shortSidePx = Math.min(x1 - x0, y1 - y0) * this.k * (this.cssW / this.VW);
+      const shortSidePx = Math.min(x1 - x0, y1 - y0) * this.k;
       const depth = isClassExpanded(true, shortSidePx, false) ? "full" : "top";
       const candidate = { file, depth, distanceSquared: dx * dx + dy * dy } satisfies SymbolCardFile;
       const files = byDistrict.get(district);
@@ -4956,7 +4980,7 @@ export class MapRenderer {
     // reaching this HOVER-gated listener at all (defensive: the device-level
     // matchMedia check that gates registering it in the first place already
     // makes this unlikely).
-    if (e.pointerType !== "mouse" || this.gestures.active || this.wheelActive || this.svg.classList.contains("previewing")) {
+    if (e.pointerType !== "mouse" || this.gestures.active || this.wheelActive || this.previewing) {
       this.clearHover();
       return;
     }
@@ -5219,6 +5243,7 @@ export class MapRenderer {
   }
 
   private pointerDown(e: PointerEvent) {
+    if (!this.state) return;
     // Issue #51 follow-up: clear a settle timer inherited from a PREVIOUS,
     // already-finished gesture the instant a new pointer sequence starts.
     // Touch click dispatch is not guaranteed to land in the same task as
@@ -5409,6 +5434,7 @@ export class MapRenderer {
   // both cases already take the same branch.
   private wheel(e: WheelEvent) {
     e.preventDefault();
+    if (!this.state) return;
     this.wheelActive = true;
     if (this.quietTimer != null) clearTimeout(this.quietTimer);
     this.quietTimer = null;

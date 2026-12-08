@@ -297,6 +297,7 @@ const fakeLayer = {
 };
 const fakeSvg = {
   firstChild: null as object | null,
+  textContent: "",
   style: { transform: "" },
   ownerDocument: { documentElement: {
     setAttribute: (name: string, value: string) => previewAttributes.set(name, value),
@@ -527,6 +528,18 @@ assert.equal(detailAttributes.has("display"), false, "interrupting fit restores 
 assert.equal(reportedViewports.length, 0, "interrupted fits leave district demand in place");
 assert.equal(caches.symFullAsked.size, 0, "interrupting an overview fit can request districts again");
 assert.equal(caches.symFilesAsked.size, 0, "interrupting an overview fit can request file cards again");
+
+const previousDocument = queueRenderAfterWheel();
+caches.glide(2, 10, 10);
+fakeSvg.textContent = "old map";
+renderer.loadDocument(withA.doc, withA.pieces);
+assert.equal(caches.state, null, "the next fit must supply the new document's state");
+assert.equal(fakeSvg.textContent, "", "old geometry is gone before the next fit");
+assert.equal(frames.size, 0, "a document change cancels the old glide");
+assert.equal(caches.renderGate.latest, null, "a document change discards the held render");
+renderer.fit(false, withA);
+assert.equal(painted.at(-1), withA);
+assert.notEqual(painted.at(-1), previousDocument);
 
 renderer.destroy();
 

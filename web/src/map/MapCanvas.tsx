@@ -110,6 +110,7 @@ export function MapCanvas({
   const layerRef = useRef<HTMLDivElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const rendererRef = useRef<MapRenderer | null>(null);
+  const finishOpening = useRef<(() => void) | null>(null);
   // Callbacks close over React state/URL setters that change every render;
   // stash the latest in a ref so the renderer (constructed once) always
   // calls the current version without needing to be torn down and rebuilt.
@@ -144,24 +145,6 @@ export function MapCanvas({
     };
   }, []);
 
-  useImperativeHandle(
-    handleRef,
-    () => ({
-      fit: (anim = true) => rendererRef.current?.fit(anim),
-      panTo: (i, anim = true) => rendererRef.current?.panTo(i, anim),
-      panToDistrict: (d, anim = true) => rendererRef.current?.panToDistrict(d, anim),
-      frameDistricts: (districts) => rendererRef.current?.frameDistricts(districts),
-      frameLensStep: (target, hop, anim = true) => rendererRef.current?.frameLensStep(target, hop, anim),
-      highlightDistricts: (districts) => rendererRef.current?.highlightDistricts(districts),
-      zoomDistrict: (d) => rendererRef.current?.zoomDistrict(d),
-      zoomBy: (f) => rendererRef.current?.zoomBy(f),
-      hoverSymbol: (g) => rendererRef.current?.hoverSymbol(g),
-      setInsets: (next) => rendererRef.current?.setInsets(next),
-      setDirectFileTaps: (on) => rendererRef.current?.setDirectFileTaps(on),
-    }),
-    [],
-  );
-
   const state = useMemo<MapRenderState>(() => ({
     doc, pieces, lens, lensRoads, lensComparison, impactFiles, impactDistricts, geo, layer,
     sel, selSym, selD, route, packageGrouping, districtPaths, folderFiles, folderOnlyIslands,
@@ -169,24 +152,27 @@ export function MapCanvas({
   }), [doc, pieces, lens, lensRoads, lensComparison, impactFiles, impactDistricts, geo, layer,
     sel, selSym, selD, route, packageGrouping, districtPaths, folderFiles, folderOnlyIslands,
     folderLabels, activeDirectory, districtSymbols, unavailableCenterDistrict, selHSym]);
-  const latestState = useRef(state);
-  latestState.current = state;
-  const renderedState = useRef<MapRenderState | null>(null);
+  const latest = useRef({ state, chromeLayoutKey });
+  latest.current = { state, chromeLayoutKey };
+  const rendered = useRef<typeof latest.current | null>(null);
   const lastSizeRef = useRef<{ w: number; h: number } | null>(null);
   const insetsRef = useRef(insets);
   insetsRef.current = insets;
 
-  // Index the incoming document after the shell commit. Fit and paint at the
-  // next frame with the real map box and the latest state for this repo.
+  // Clear the previous document at commit. Fit and paint with the latest
+  // state on the next frame, or sooner if a caller needs to move the camera.
   const repoKey = doc.repo;
-  useEffect(() => {
+  useLayoutEffect(() => {
     const renderer = rendererRef.current;
     const wrap = wrapRef.current;
     if (!renderer || !wrap) return;
-    const initial = latestState.current;
+    const initial = latest.current.state;
     renderer.loadDocument(initial.doc, initial.pieces);
-    const frame = requestAnimationFrame(() => {
-      const next = latestState.current;
+    const open = () => {
+      cancelAnimationFrame(frame);
+      finishOpening.current = null;
+      const opening = latest.current;
+      const next = opening.state;
       if (next.doc !== initial.doc || next.pieces !== initial.pieces) renderer.loadDocument(next.doc, next.pieces);
       const size = lastSizeRef.current;
       if (size) {
@@ -195,34 +181,50 @@ export function MapCanvas({
         const { width, height } = wrap.getBoundingClientRect();
         renderer.resize(width, height);
       }
-      renderer.setInsets(insetsRef.current);
       renderer.fit(false, next);
       // Deep links keep the opening scale while bringing an offscreen target into view.
       if (next.sel != null) renderer.panTo(next.sel, false);
       else if (next.selD != null) renderer.panToDistrict(next.selD, false);
-      renderedState.current = next;
-    });
+      rendered.current = opening;
+    };
+    const frame = requestAnimationFrame(open);
+    finishOpening.current = open;
     return () => {
       cancelAnimationFrame(frame);
-      renderedState.current = null;
+      finishOpening.current = null;
+      rendered.current = null;
     };
   }, [repoKey]);
+
+  // Chrome insets reach the renderer without moving the camera. MapView
+  // decides when a move is owed (for instance when a sheet covers a stop).
+  const insetsKey = JSON.stringify(insets);
+  useLayoutEffect(() => {
+    rendererRef.current?.setInsets(insetsRef.current);
+  }, [insetsKey]);
 
   useLayoutEffect(() => {
     rendererRef.current?.invalidateChromeBounds();
   }, [chromeLayoutKey]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const renderer = rendererRef.current;
-    const previous = renderedState.current;
+    const previous = rendered.current;
     if (!renderer || !previous) return;
+    const next = latest.current;
     const render = () => {
       renderer.render(state);
-      renderedState.current = state;
+      rendered.current = next;
     };
-    if (previous.sel !== state.sel || previous.selD !== state.selD || previous.selSym !== state.selSym ||
-        previous.selHSym !== state.selHSym || previous.geo !== state.geo || previous.layer !== state.layer ||
-        previous.route !== state.route || previous.activeDirectory !== state.activeDirectory) {
+    const before = previous.state;
+    const piecesChanged = before.pieces !== state.pieces;
+    const samePieceBase = piecesChanged && !!state.pieces && state.pieces.base === before.pieces?.base;
+    const streamingOnly = previous.chromeLayoutKey === chromeLayoutKey &&
+      (piecesChanged || before.districtSymbols !== state.districtSymbols) &&
+      (Object.keys(state) as (keyof MapRenderState)[]).every(key =>
+        key === "pieces" || key === "districtSymbols" ||
+        (key === "doc" && samePieceBase) || before[key] === state[key]);
+    if (!streamingOnly) {
       render();
       return;
     }
@@ -232,13 +234,29 @@ export function MapCanvas({
     return () => cancelAnimationFrame(frame);
   }, [state, chromeLayoutKey]);
 
-  // docs/UX.md §3.3: new chrome insets (a sheet detent, a resize) reach the
-  // renderer without moving the camera -- MapView decides when a move is
-  // owed (a raised sheet covering the selection) and asks for it itself.
-  const insetsKey = JSON.stringify(insets);
-  useLayoutEffect(() => {
-    rendererRef.current?.setInsets(insetsRef.current);
-  }, [insetsKey]);
+  useImperativeHandle(
+    handleRef,
+    (): MapCanvasHandle => {
+      const camera = () => {
+        finishOpening.current?.();
+        return rendererRef.current;
+      };
+      return {
+        fit: (anim = true) => camera()?.fit(anim),
+        panTo: (i, anim = true) => camera()?.panTo(i, anim),
+        panToDistrict: (d, anim = true) => camera()?.panToDistrict(d, anim),
+        frameDistricts: (districts) => camera()?.frameDistricts(districts),
+        frameLensStep: (target, hop, anim = true) => camera()?.frameLensStep(target, hop, anim),
+        highlightDistricts: (districts) => rendererRef.current?.highlightDistricts(districts),
+        zoomDistrict: (d) => camera()?.zoomDistrict(d),
+        zoomBy: (f) => camera()?.zoomBy(f),
+        hoverSymbol: (g) => rendererRef.current?.hoverSymbol(g),
+        setInsets: (next) => rendererRef.current?.setInsets(next),
+        setDirectFileTaps: (on) => rendererRef.current?.setDirectFileTaps(on),
+      };
+    },
+    [],
+  );
 
   // The wrapper's box, watched once for the component's life. Selection,
   // layer, geo and route changes must never touch this subscription: the

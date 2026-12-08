@@ -582,6 +582,12 @@ export const DesktopPanel = memo(function DesktopPanel(p: DesktopPanelProps) {
   const [districtFilesExpanded, setDistrictFilesExpanded] = useState(false);
   const crumbs = desktopPanelCrumbs(p.views, p.cardProps.doc, p.repoLabel);
   const top = p.views[p.views.length - 1] ?? { type: "overview" as const };
+  const panelKey = top.type === "district" ? `district:${top.district}`
+    : top.type === "file" ? `file:${top.file}`
+    : top.type === "symbol" ? (
+      top.hierarchicalSymbol != null ? `symbol:${top.file}:hierarchical:${top.hierarchicalSymbol}`
+        : `symbol:${top.file}:${top.symbol ?? top.label}`
+    ) : top.type;
   const { overviewDoc } = p;
   const layerOverview = useLayerOverview(overviewDoc, p.packageGrouping, p.layer);
   const onHighlightDistrictsRef = useRef(p.onHighlightDistricts);
@@ -690,7 +696,7 @@ export const DesktopPanel = memo(function DesktopPanel(p: DesktopPanelProps) {
             <PanelIcon size={17} />
           </button>
         </div>
-        <div key={top.type} data-panel-content data-selection-panel={top.type === "overview" ? undefined : ""} className="min-h-0 overflow-y-auto px-4 pb-4 pt-1 [overscroll-behavior:contain] panel-enter" style={{ scrollbarWidth: "thin" }}>
+        <div key={panelKey} data-panel-content data-selection-panel={top.type === "overview" ? undefined : ""} className="min-h-0 overflow-y-auto px-4 pb-4 pt-1 [overscroll-behavior:contain] panel-enter" style={{ scrollbarWidth: "thin" }}>
           {(top.type === "overview" || top.type === "file" || top.type === "symbol") && p.walkthrough}
           {top.type === "overview" && p.lenses}
           {top.type === "overview" && p.cardProps.detailStatus ? <SelectionCard {...p.cardProps} desktopPanel /> : top.type === "overview" ? (
