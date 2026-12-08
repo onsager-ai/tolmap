@@ -277,6 +277,7 @@ const caches = renderer as unknown as {
   symbolCardOrder: number[];
   k: number;
   tx: number;
+  ty: number;
   loadedFilesByDistrict: Map<number, Set<number>>;
   outAdj: Map<number, number[]>;
   lensStepGeometry(target: LensTarget): { point: [number, number]; sides: number[]; pending: boolean };
@@ -335,6 +336,7 @@ caches.pendingLensStep = pendingStep;
 assert.equal(caches.lensStepGeometry(lensTarget).pending, true, "partial district symbols keep missing lens files pending");
 renderer.render(partialLensState);
 assert.equal(caches.pendingLensStep, pendingStep, "pending lens steps wait for the target file card");
+caches.pendingLensStep = null;
 
 const both = caches.state;
 const neighborCard: DistrictSymbols = { ...nextCard, district: 1, files: [1], symbols: [raw.symbols[2]], symbol_indices: [20] };

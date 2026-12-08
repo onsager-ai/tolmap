@@ -215,7 +215,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       districts: demand.symbolCards,
       centerDistrict,
       centerLoading: !!pieces && centerDistrict != null &&
-        (demand.symbolCards.has(centerDistrict) || personal.detailId === centerDistrict) &&
+        (demand.districts.has(centerDistrict) || personal.detailId === centerDistrict) &&
         !pieces.loaded.has(centerDistrict) && !personal.unavailable.has(centerDistrict),
       compact: narrow || demand.compactViewport,
     },
