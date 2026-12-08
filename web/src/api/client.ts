@@ -10,7 +10,7 @@ import type { MapPiece } from "@bindings/MapPiece";
 import type { DistrictSymbols, JobSnapshot, MapDocument } from "@/types";
 import { fetchJsonTracked } from "./streaming";
 
-export const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/$/, "") || "/api";
+export const API_BASE = (import.meta.env?.VITE_API_BASE as string | undefined)?.replace(/\/$/, "") || "/api";
 
 export interface IndexAccepted {
   job_id: string;
@@ -169,16 +169,25 @@ export function getServiceDistrictSymbols(
   district: number,
   commit?: string,
   signal?: AbortSignal,
+  options: { files?: readonly number[]; view?: "cards" } = {},
 ): Promise<DistrictSymbols> {
   const qs = new URLSearchParams({ district: String(district) });
   if (commit) qs.set("commit", commit);
+  if (options.files?.length) {
+    const files = [...new Set(options.files)].sort((a, b) => a - b).slice(0, MAX_SYMBOL_CARD_FILES);
+    qs.set("files", files.join(","));
+  }
+  if (options.view) qs.set("view", options.view);
   return requestTracked<DistrictSymbols>(
     `/maps/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/symbols?${qs}`,
-    `symbols:${owner}/${repo}:${district}`,
+    `symbols:${owner}/${repo}:${district}${options.view === "cards" ? ":cards" : ""}`,
     undefined,
     signal,
   );
 }
+
+// Matches the service's parse_file_filter limit.
+export const MAX_SYMBOL_CARD_FILES = 256;
 
 /** Reachability probe used to pick a data source (see src/data/queries.ts).
  * A short timeout matters here: with no service running, same-origin `/api`

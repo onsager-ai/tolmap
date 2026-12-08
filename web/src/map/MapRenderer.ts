@@ -13,6 +13,8 @@ import { terminateJsonWorker } from "@/api/streaming";
 // the constructor. React owns selection/geo/layer state and the URL; this
 // class only draws and reports gestures.
 import type { DistrictSymbols, MapDocument, Neighbourhood } from "@/types";
+import { MAX_SYMBOL_CARD_FILES } from "@/api/client";
+import type { SymbolCardRequest } from "@/data/symbolCardRequests";
 import {
   BUILD_ZOOM,
   CARD_HARD_FLOOR_PX,
@@ -225,7 +227,7 @@ export interface MapRenderState {
    * hand (TanStack Query cache, fetched lazily -- see data/queries.ts's
    * useDistrictSymbolsMap). A district not yet fetched (or a document with
    * no symbols sibling at all) is simply absent here; the renderer requests
-   * a missing one via `onNeedSymbols` and degrades silently until it
+   * missing files via `onNeedSymbolCards` and degrades silently until data
    * arrives (scope item 1's "must degrade silently"). */
   districtSymbols: ReadonlyMap<number, DistrictSymbols>;
   /** A GLOBAL hierarchical-symbol index (docs/API.md's `symbol_indices`
@@ -248,14 +250,9 @@ export interface MapRendererCallbacks {
   onClearSelection(): void;
   onSelectDirectory(path: string): void;
   onPreviewDirectory(path?: string): void;
-  /** Issue #82 C2 scope item 1: a file just crossed the symbol gate (or is
-   * newly selected) and its district's symbols aren't loaded yet. MapView
-   * debounces these into its `wantedDistricts` state, which flows back down
-   * as `MapRenderState.districtSymbols` once the fetch resolves. Calling
-   * this repeatedly for the same district is cheap and expected (idempotent
-   * Set add on the caller's side) -- the renderer has no notion of "already
-   * asked" beyond a per-document dedupe against redundant same-paint calls. */
+  /** Full district detail for selection and symbol references. */
   onNeedSymbols(district: number): void;
+  onNeedSymbolCards?(requests: SymbolCardRequest[]): void;
   onDistrictViewport?(view: DistrictViewport): void;
   /** Fired once a drag has actually moved the map, so React can dismiss
    * transient chrome (the mobile drawer, a suggestion list) the way a real
@@ -385,7 +382,11 @@ export class MapRenderer {
   // lookups for the symbols React currently holds and dedupes missing requests.
   private fileFootprintArea: Map<number, number> = new Map();
   private symbolSource: ReadonlyMap<number, DistrictSymbols> | null = null;
-  private symAsked = new Set<number>();
+  private loadedFilesByDistrict = new Map<number, Set<number>>();
+  private symFilesAsked = new Set<number>();
+  private symFullAsked = new Set<number>();
+  private symbolCardOrder: number[] = [];
+  private centerDistrict: number | null = null;
   // Rebuilt every paint by drawSymbolCardsPass: every symbol that actually
   // got a card drawn this frame (VIS, in the prototype's own terms) plus
   // its screen-space anchor -- rollReferences' "roll up to what's on
@@ -561,6 +562,7 @@ export class MapRenderer {
   private readonly onHoverMove = (e: PointerEvent) => this.hoverMove(e);
   private readonly onHoverLeave = () => this.clearHover();
   private hoverKey: string | null = null;
+  private hoverSymbolDocument: DistrictSymbols | undefined;
   // A Package overview row can span several districts. Keep it in this same
   // renderer-owned hover path so map paint and pointer hover never need a
   // second React-side highlighting model.
@@ -703,7 +705,11 @@ export class MapRenderer {
     this.districtFootprintBounds.clear();
     this.fileFootprintArea.clear();
     this.symbolSource = null;
-    this.symAsked.clear();
+    this.loadedFilesByDistrict.clear();
+    this.symFilesAsked.clear();
+    this.symFullAsked.clear();
+    this.symbolCardOrder = [];
+    this.centerDistrict = null;
     this.symVisible.clear();
     this.symScreenAnchor.clear();
     this.symDecodedByDistrict.clear();
@@ -751,6 +757,7 @@ export class MapRenderer {
         this.neighbourhoodShade.delete(id);
         this.neighbourhoodCentroid.delete(id);
       }
+      if (previous?.districts.has(d) && !next.districts.has(d)) this.clearSymbolRequests(d);
       this.districtFiles.delete(d);
       this.districtOrder.delete(d);
       this.districtNeighbourhoods.delete(d);
@@ -762,7 +769,6 @@ export class MapRenderer {
       this.districtFootprintBounds.delete(d);
       const prefix = `${d}\0`;
       for (const key of this.repeatedBasenames) if (key.startsWith(prefix)) this.repeatedBasenames.delete(key);
-      if (previous?.districts.has(d) && !next.districts.has(d)) this.symAsked.delete(d);
       const piece = next.districts.get(d);
       if (piece) {
         // A piece includes remote endpoints for links. Only its own files
@@ -1091,7 +1097,7 @@ export class MapRenderer {
     this.cancelPendingGestureWork();
     this.draw();
     const pending = this.pendingLensStep;
-    if (pending && state.districtSymbols.has(pending.target.district)) {
+    if (pending && state.districtSymbols.get(pending.target.district)?.files.includes(pending.target.file)) {
       this.pendingLensStep = null;
       const [k, tx, ty] = pending.camera;
       // Refine the step only while its own camera move stands.
@@ -1188,10 +1194,13 @@ export class MapRenderer {
         !target.route && !target.folderFiles && !target.lens && !target.lensComparison &&
         !target.impactDistricts?.length && !target.impactFiles?.length) {
       const limit = compactMap(this.mapBoxW, this.mapBoxH) ? 2 : 3;
-      this.callbacks.onDistrictViewport?.({ visible: new Set(), protected: new Set(), candidates: [], overview: true, limit });
+      this.callbacks.onDistrictViewport?.({ visible: new Set(), protected: new Set(), candidates: [], centerDistrict: null, overview: true, limit });
       terminateJsonWorker();
       // An interrupted glide must be able to request its previous pieces again.
-      this.symAsked.clear();
+      this.symFilesAsked.clear();
+      this.symFullAsked.clear();
+      this.symbolCardOrder = [];
+      this.centerDistrict = null;
       this.lastDistrictViewport = undefined;
       this.lastDistrictCamera = undefined;
     }
@@ -1608,7 +1617,7 @@ export class MapRenderer {
     const file = this.anchor(target.file);
     if (!target.symbol) return { point: file, sides: [], pending: false };
     const raw = this.state!.districtSymbols.get(target.district);
-    if (!raw) return { point: file, sides: [], pending: true };
+    if (!raw || !raw.files.includes(target.file)) return { point: file, sides: [], pending: true };
     const decoded = decodeDistrictSymbols(raw);
     const local = raw.symbols.findIndex(row => row[0] === target.file && (row[1] === target.symbol!.name || target.symbol!.name.endsWith(`.${row[1]}`)) && row[3] === target.symbol!.start);
     const rings = local >= 0 ? decoded.cardContours(local) : null;
@@ -2232,6 +2241,9 @@ export class MapRenderer {
       ({ cx, cy, r }): [number, number, number, number] => [cx - r - 1, cy - r - 1, 2 * (r + 1), 2 * (r + 1)],
     );
 
+    const noSelection = sel == null && selD == null && !route && !folderFiles && !state.lens && !state.lensComparison;
+    this.reportDistrictViewport(view, visibleDistricts, protectedDistricts, zf0, noSelection, filesNeedingCards.length > 0);
+
     // B4 (nested footprints, issue #82 scope item 2; perf follow-up): flush
     // the batched footprint fills, THEN draw neighbourhood gutters -- both
     // AFTER the per-file loop (so a gutter's surface-coloured stroke paints
@@ -2493,8 +2505,6 @@ export class MapRenderer {
       }
       g.appendChild(outlines);
     }
-    const noSelection = sel == null && selD == null && !route && !folderFiles && !state.lens && !state.lensComparison;
-    this.reportDistrictViewport(view, visibleDistricts, protectedDistricts, zf0, noSelection);
   }
 
   private worldViewport(margin = 0): Bounds {
@@ -2503,20 +2513,41 @@ export class MapRenderer {
   }
 
   private reportDistrictViewport(
-    view: Bounds, visible: ReadonlySet<number>, pinned: ReadonlySet<number>, zf: number, noSelection: boolean,
+    view: Bounds, visible: ReadonlySet<number>, pinned: ReadonlySet<number>, zf: number, noSelection: boolean, hasCards: boolean,
   ) {
     if (this.gestures.active || this.wheelActive || this.animId != null) return;
     const state = this.state!;
     const limit = compactMap(this.mapBoxW, this.mapBoxH) ? 2 : 3;
     const overview = zf <= 1.2 && noSelection && pinned.size === 0;
     const camera = `${view.join(",")}|${this.k}|${zf}|${limit}`;
-    const signature = `${camera}|${overview}|${[...pinned].sort((a, b) => a - b).join(",")}`;
+    const signature = `${camera}|${overview}|${hasCards}|${[...pinned].sort((a, b) => a - b).join(",")}`;
     if (this.lastDistrictViewport === signature) return;
     this.lastDistrictViewport = signature;
     const moved = this.lastDistrictCamera !== camera;
     this.lastDistrictCamera = camera;
-    for (const d of this.symAsked) if (overview || (!visible.has(d) && !pinned.has(d))) this.symAsked.delete(d);
-    const candidates = moved && state.pieces && zf > 1.4
+    const cx = (view[0] + view[2]) / 2;
+    const cy = (view[1] + view[3]) / 2;
+    let centerDistrict: number | null = null;
+    for (const d of visible) {
+      if ((centerDistrict == null || d < centerDistrict) && this.districtContains(d, cx, cy)) centerDistrict = d;
+    }
+    this.centerDistrict = centerDistrict;
+    for (const d of this.symFullAsked) if (overview || (!visible.has(d) && !pinned.has(d))) this.symFullAsked.delete(d);
+    if (overview) {
+      this.symFilesAsked.clear();
+      this.symbolCardOrder = [];
+    } else {
+      for (const d of this.districtFiles.keys()) {
+        if (visible.has(d) || pinned.has(d)) continue;
+        for (const file of this.districtFiles.get(d)!) this.symFilesAsked.delete(file);
+      }
+      this.symbolCardOrder = this.symbolCardOrder.filter(d => visible.has(d) || pinned.has(d));
+    }
+    // A dense center can be below the normal piece gate while a neighboring
+    // parcel is already large enough for cards. Give the center a piece
+    // request so it can settle and release the queued neighbors.
+    const prioritizeCenter = hasCards && centerDistrict != null && !!state.pieces && zf > 1.4 && !state.pieces.loaded.has(centerDistrict);
+    const candidates = (moved || prioritizeCenter) && state.pieces && zf > 1.4
       ? rankViewportDistricts([...visible].flatMap(id => {
           const bounds = this.districtWorldBounds.get(id);
           if (!bounds || state.pieces!.loaded.has(id)) return [];
@@ -2525,7 +2556,12 @@ export class MapRenderer {
           return [{ id, bounds, perFilePx, polygons: state.doc.districts[id].blob }];
         }), view, (id, x, y) => this.districtContains(id, x, y))
       : moved ? [] : null;
-    this.callbacks.onDistrictViewport?.({ visible, protected: pinned, candidates, overview, limit });
+    if (prioritizeCenter && centerDistrict != null && candidates && candidates[0] !== centerDistrict) {
+      const index = candidates.indexOf(centerDistrict);
+      if (index >= 0) candidates.splice(index, 1);
+      candidates.unshift(centerDistrict);
+    }
+    this.callbacks.onDistrictViewport?.({ visible, protected: pinned, candidates, centerDistrict, overview, limit });
   }
 
   /** Even-odd point-in-polygon over a district's blob polygons, in world
@@ -3737,23 +3773,29 @@ export class MapRenderer {
    * just walking already-fetched, already-parsed JSON into lookup maps --
    * see symbolCards.ts's decodeDistrictSymbols), and request any district a
    * gated file needs but doesn't have yet. Populates symDecodedByDistrict/
-   * symLocalByGlobal for the WHOLE loaded set, not just districts touched by
-   * `filesNeedingCards` this frame -- a selHSym or a reference-line far
-   * endpoint can point at a symbol whose OWN file isn't currently gated. */
+   * symLocalByGlobal for every loaded district's own symbols, including
+   * files outside the current card gate. Full documents also carry remote
+   * endpoint rows, which must not replace an endpoint's own symbol entry. */
   private refreshDecodedSymbols(districtSymbols: ReadonlyMap<number, DistrictSymbols>, filesNeedingCards: readonly number[]): void {
     if (districtSymbols !== this.symbolSource) {
       for (const d of changedDistricts(this.symbolSource ?? new Map(), districtSymbols)) {
         const previous = this.symDecodedByDistrict.get(d);
         if (previous) {
-          for (const global of previous.globalToLocal.keys()) this.symLocalByGlobal.delete(global);
+          for (const global of previous.globalToLocal.keys()) {
+            if (this.symLocalByGlobal.get(global)?.decoded === previous) this.symLocalByGlobal.delete(global);
+          }
         }
         const raw = districtSymbols.get(d);
         if (raw) {
           const decoded = decodeDistrictSymbols(raw);
+          const files = new Set(raw.files);
+          this.loadedFilesByDistrict.set(d, files);
           this.symDecodedByDistrict.set(d, decoded);
-          for (const [global, local] of decoded.globalToLocal) this.symLocalByGlobal.set(global, { decoded, local });
+          for (const [global, local] of decoded.globalToLocal) {
+            if (files.has(raw.symbols[local][0])) this.symLocalByGlobal.set(global, { decoded, local });
+          }
         } else {
-          this.symAsked.delete(d);
+          this.clearSymbolRequests(d);
           this.symDecodedByDistrict.delete(d);
         }
       }
@@ -3762,12 +3804,66 @@ export class MapRenderer {
     const cardFiles = new Set(filesNeedingCards);
     for (const decoded of this.symDecodedByDistrict.values()) decoded.retainContourFiles(cardFiles);
     if (this.gestures.active || this.wheelActive || this.animId != null) return;
+    if (!this.callbacks.onNeedSymbolCards) {
+      for (const file of cardFiles) {
+        const d = D_(this.state!.doc, file);
+        if (!districtSymbols.has(d)) this.requestFullSymbols(d);
+      }
+      return;
+    }
+
+    const view = this.worldViewport();
+    const cx = (view[0] + view[2]) / 2;
+    const cy = (view[1] + view[3]) / 2;
+    const byDistrict = new Map<number, { files: number[]; distance: number }>();
+    const missing = new Set<number>();
     for (const file of cardFiles) {
       const d = D_(this.state!.doc, file);
-      if (districtSymbols.has(d) || this.symAsked.has(d)) continue;
-      this.symAsked.add(d);
-      this.callbacks.onNeedSymbols(d);
+      if (this.loadedFilesByDistrict.get(d)?.has(file)) continue;
+      const bounds = this.fileFootprintBounds.get(file);
+      if (!bounds || !viewportOverlap(bounds, view)) continue;
+      const distance = Math.hypot(Math.max(0, bounds[0] - cx, cx - bounds[2]), Math.max(0, bounds[1] - cy, cy - bounds[3]));
+      const group = byDistrict.get(d);
+      if (group) {
+        group.files.push(file);
+        group.distance = Math.min(group.distance, distance);
+      } else {
+        byDistrict.set(d, { files: [file], distance });
+      }
+      missing.add(file);
     }
+
+    const order = [...byDistrict.keys()].sort((a, b) =>
+      Number(b === this.centerDistrict) - Number(a === this.centerDistrict) ||
+      byDistrict.get(a)!.distance - byDistrict.get(b)!.distance || a - b);
+    // Publish a replacement only when the desired files or priority change.
+    // MapView keeps suppressed batches pending until their slot opens.
+    if (missing.size === this.symFilesAsked.size && [...missing].every(file => this.symFilesAsked.has(file)) &&
+        order.length === this.symbolCardOrder.length && order.every((d, i) => d === this.symbolCardOrder[i])) return;
+    this.symFilesAsked = missing;
+    this.symbolCardOrder = order;
+    const requests: SymbolCardRequest[] = [];
+    for (const district of order) {
+      const files = byDistrict.get(district)!.files.sort((a, b) => a - b);
+      for (let i = 0; i < files.length; i += MAX_SYMBOL_CARD_FILES) {
+        requests.push({ district, files: files.slice(i, i + MAX_SYMBOL_CARD_FILES) });
+      }
+    }
+    this.callbacks.onNeedSymbolCards(requests);
+  }
+
+  private clearSymbolRequests(district: number): void {
+    for (const file of this.districtFiles.get(district) ?? this.loadedFilesByDistrict.get(district) ?? []) {
+      this.symFilesAsked.delete(file);
+    }
+    this.symFullAsked.delete(district);
+    this.loadedFilesByDistrict.delete(district);
+  }
+
+  private requestFullSymbols(district: number): void {
+    if (this.symFullAsked.has(district)) return;
+    this.symFullAsked.add(district);
+    this.callbacks.onNeedSymbols(district);
   }
 
   /** The symbol-card layer for every file `filesNeedingCards` collected this
@@ -4197,9 +4293,9 @@ export class MapRenderer {
       if (key.startsWith("s:")) {
         const a = this.symScreenAnchor.get(idNum);
         if (a) return a;
-        const e2 = this.symLocalByGlobal.get(idNum);
-        if (!e2) return null;
-        const p = fileXY(this.state!.doc, this.state!.geo, decoded.raw.symbols[e2.local][0]);
+        const endpoint = decoded.globalToLocal.get(idNum);
+        if (endpoint == null) return null;
+        const p = fileXY(this.state!.doc, this.state!.geo, decoded.raw.symbols[endpoint][0]);
         return [this.X(p[0]), this.Y(p[1])];
       }
       const p = fileXY(this.state!.doc, this.state!.geo, idNum);
@@ -4820,11 +4916,14 @@ export class MapRenderer {
     const previousKey = this.hoverKey;
     this.hoverKey = key;
     this.hoverEls = key ? (this.keyElements.get(key) ?? []) : [];
+    const symbol = key?.startsWith("hs:") ? this.symLocalByGlobal.get(Number(key.slice(3))) : undefined;
+    this.hoverSymbolDocument = symbol?.decoded.raw;
     // Issue #82 C2: hovering a symbol card (or leaving one) redraws just the
     // reference-line group -- no full repaint, see renderSymbolRefs' own
     // doc comment. Gated on either key actually being a symbol so a plain
     // file/road/district hover never pays for the (cheap, but non-zero)
     // rollReferences walk.
+    if (this.HOVER && symbol && this.callbacks.onNeedSymbolCards) this.requestFullSymbols(symbol.decoded.raw.district);
     if (previousKey?.startsWith("hs:") || key?.startsWith("hs:")) {
       this.renderSymbolRefs(this.state?.selHSym ?? null);
     }
@@ -4876,9 +4975,9 @@ export class MapRenderer {
   /** Re-finds every element for the CURRENT hoverKey after a real paint() --
    * the one paint() itself was already told to call (its own comment), now
    * from the FRESH keyElements map that SAME paint() just rebuilt (paint()
-   * calls this after rebuilding it). Leaves hoverKey/the card alone: only
-   * the element references and their class need refreshing, and the
-   * import-preview overlay was already wiped as a side effect of
+   * calls this after rebuilding it). Refresh a symbol card when its
+   * document changes so the reference counts follow the arriving edges.
+   * The import-preview overlay was already wiped as a side effect of
    * `svg.textContent = ""` -- re-arm its timer too, the same as a fresh
    * hover would get, so a paint triggered by something OTHER than this
    * pointer moving (a different selection, a layer switch) doesn't leave
@@ -4889,6 +4988,15 @@ export class MapRenderer {
       return;
     }
     this.hoverEls = this.keyElements.get(this.hoverKey) ?? [];
+    if (this.hoverKey.startsWith("hs:")) {
+      const raw = this.symLocalByGlobal.get(Number(this.hoverKey.slice(3)))?.decoded.raw;
+      if (raw !== this.hoverSymbolDocument) {
+        this.hoverSymbolDocument = raw;
+        const content = this.hoverContent(this.hoverKey);
+        if (content) this.hoverCard.showCard(content);
+        else this.hoverCard.hideCard();
+      }
+    }
     if (this.hoverKey.startsWith("r:")) {
       const [, a, b] = this.hoverKey.split(":");
       this.hoverEls = [...this.hoverEls, ...(this.keyElements.get(`d:${a}`) ?? []), ...(this.keyElements.get(`d:${b}`) ?? [])];
@@ -4914,6 +5022,7 @@ export class MapRenderer {
   private clearHover() {
     if (this.hoverKey?.startsWith("dir:")) this.callbacks.onPreviewDirectory(undefined);
     const wasSymbol = this.hoverKey?.startsWith("hs:");
+    this.hoverSymbolDocument = undefined;
     for (const e of this.hoverEls) e.classList.remove("hovered");
     this.hoverEls = [];
     this.hoverKey = null;

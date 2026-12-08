@@ -8,6 +8,7 @@ import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useReducer,
 import { useNavigate, useParams, useRouter, useSearch } from "@tanstack/react-router";
 import { useCatalogue, useMapDocument, useDistrictSymbolsMap } from "@/data/queries";
 import { usePersonalMap, usePersonalOverview } from "@/data/mapPieces";
+import type { SymbolCardRequest } from "@/data/symbolCardRequests";
 import { retainDistricts, viewportRequests, type DistrictViewport } from "@/map/districtViewport";
 import { personalWeb } from "@/host";
 import { MapCanvas, type MapCanvasHandle } from "@/map/MapCanvas";
@@ -52,7 +53,14 @@ import { rowName } from "@/map/symbolCards";
 import "@/reader/reader.css";
 
 const SourceReader = lazy(() => import("@/reader/SourceReader").then(module => ({ default: module.SourceReader })));
-const EMPTY_DEMAND = { districts: new Set<number>(), symbols: new Set<number>() };
+const EMPTY_DEMAND = {
+  districts: new Set<number>(),
+  fullSymbols: new Set<number>(),
+  symbolCards: new Map<number, readonly number[]>(),
+  centerDistrict: null as number | null,
+  compactViewport: false,
+};
+const NO_CARD_FILES: readonly number[] = [];
 
 class SourceReaderBoundary extends Component<{ children: ReactNode; modal: boolean; onClose: () => void }, { failed: boolean }> {
   state = { failed: false };
@@ -118,8 +126,9 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   const [pathPick, setPathPick] = useState<PathPick | null>(null);
   const pin = { commit: search.base ?? search.commit ?? early.commit, wait: early.waiting };
   const overview = usePersonalOverview(owner, repo, pin);
+  const legacy = useMapDocument(owner, repo, pin);
   const snapshot = overview.data?.snapshot ?? undefined;
-  const mapKey = personalWeb ? snapshot : pin.commit;
+  const mapKey = personalWeb ? snapshot : legacy.mapSha256 ?? legacy.indexedCommit ?? pin.commit;
   const demand = requested.pin === mapKey ? requested : EMPTY_DEMAND;
   const updateDemand = useCallback((update: (current: typeof EMPTY_DEMAND) => typeof EMPTY_DEMAND) => {
     setRequested(previous => {
@@ -135,13 +144,12 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     });
   }, [updateDemand]);
   const onNeedSymbols = useCallback((district: number) => {
-    updateDemand(current => current.symbols.has(district) ? current : {
-      ...current, symbols: new Set(current.symbols).add(district),
+    updateDemand(current => current.fullSymbols.has(district) ? current : {
+      ...current, fullSymbols: new Set(current.fullSymbols).add(district),
     });
   }, [updateDemand]);
   const full = search.layer !== "d" || !!(quality || indexTab === "folders" || pathPick || search.dir || search.lens || search.compare);
   const personal = usePersonalMap(overview, pin.wait, demand.districts, search.file, full, hint?.pin === mapKey ? hint : undefined);
-  const legacy = useMapDocument(owner, repo, pin);
   const { data: doc, isLoading, isError, error, source, indexedCommit, mapSha256, repositoryId } = personalWeb ? personal : legacy;
   const readOwner = snapshot ? "snapshot" : owner;
   const readRepo = snapshot ?? repo;
@@ -190,22 +198,50 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     walkRef.current?.(search.path, search.step, false);
   }, [completeMap, lenses.data, search.path, search.step, search.lens_compare]);
 
-  // Embedded district symbols are available as soon as a piece arrives.
-  // The separate endpoint is only needed after a file crosses the symbol
-  // gate or is selected, and only once the district has arrived without them.
-  const fallbackDistricts = [...demand.symbols].filter(d =>
-    !personal.symbols?.has(d) && (!pieces || pieces.loaded.has(d))).sort((a, b) => a - b);
-  const legacySymbols = useDistrictSymbolsMap(
+  // Embedded symbols also satisfy an explicit full-district request.
+  const fallbackDistricts = [...demand.fullSymbols].filter(d =>
+    !pieces || pieces.loaded.has(d) || personal.unavailable.has(d));
+  const profile = useLayoutProfile();
+  // `narrow` is the phone shell, in either orientation.
+  const narrow = isPhoneShell(profile);
+  const centerDistrict = demand.centerDistrict;
+  const { map: districtSymbolsMap, loading: symbolsLoadingDistricts } = useDistrictSymbolsMap(
     readOwner,
     readRepo,
     source,
     fallbackDistricts,
     { commit: resolvedCommit, ready: !early.waiting && !early.detailPending },
+    {
+      districts: demand.symbolCards,
+      centerDistrict,
+      centerLoading: !!pieces && centerDistrict != null &&
+        (demand.districts.has(centerDistrict) || personal.detailId === centerDistrict) &&
+        !pieces.loaded.has(centerDistrict) && !personal.unavailable.has(centerDistrict),
+      compact: narrow || demand.compactViewport,
+    },
+    personal.symbols?.size ? personal.symbols : undefined,
   );
-  const districtSymbolsMap = useMemo(() => personal.symbols
-    ? new Map([...personal.symbols, ...legacySymbols.map])
-    : legacySymbols.map, [personal.symbols, legacySymbols.map]);
-  const symbolsLoadingDistricts = legacySymbols.loading;
+  function onNeedSymbolCards(requests: SymbolCardRequest[]) {
+    updateDemand(current => {
+      if (source === "static") {
+        const fullSymbols = new Set(current.fullSymbols);
+        for (const { district } of requests) fullSymbols.add(district);
+        return fullSymbols.size === current.fullSymbols.size ? current : { ...current, fullSymbols };
+      }
+
+      const symbolCards = new Map<number, number[]>();
+      for (const { district, files } of requests) {
+        const queued = symbolCards.get(district);
+        if (queued) queued.push(...files);
+        else symbolCards.set(district, [...files]);
+      }
+      const retained = new Map<number, readonly number[]>(symbolCards);
+      for (const district of current.symbolCards.keys()) {
+        if (!retained.has(district)) retained.set(district, NO_CARD_FILES);
+      }
+      return { ...current, symbolCards: retained };
+    });
+  }
   // The job ended: the map's URL is the plain one again (a shared link
   // should not watch a finished job), while the commit stays pinned.
   useEffect(() => {
@@ -219,9 +255,6 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   const [previewDirectory, setPreviewDirectory] = useState<{ repo: string; path: string } | null>(null);
 
   // ---------- the layout profile (docs/UX.md §9) ----------
-  const profile = useLayoutProfile();
-  // `narrow` is the phone shell, in either orientation.
-  const narrow = isPhoneShell(profile);
   const landscape = profile === "landscape";
   const touch = isTouchProfile(profile);
   // §9: the landscape side sheet is open (360) or collapsed (0).
@@ -448,11 +481,12 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   // has no symbols sibling at all) degrades silently: every reader below
   // just sees `null` and renders what it would have before this feature.
   const selFileDistrict = doc && sel != null ? D_(doc, sel) : null;
-  const selSymbolsDoc = selFileDistrict != null ? districtSymbolsMap.get(selFileDistrict) : undefined;
+  const rawSelSymbolsDoc = selFileDistrict != null ? districtSymbolsMap.get(selFileDistrict) : undefined;
+  const selSymbolsDoc = sel != null && rawSelSymbolsDoc?.files.includes(sel) ? rawSelSymbolsDoc : undefined;
 
   const selSymbolsLoading = selFileDistrict != null && !selSymbolsDoc && (
     (pieces && !pieces.loaded.has(selFileDistrict) && !personal.unavailable.has(selFileDistrict)) ||
-    !demand.symbols.has(selFileDistrict) || symbolsLoadingDistricts.has(selFileDistrict)
+    !demand.fullSymbols.has(selFileDistrict) || symbolsLoadingDistricts.has(selFileDistrict)
   );
 
   // A selected file's district bypasses the viewport budget so its detail is
@@ -478,10 +512,20 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     updateDemand(current => {
       const requests = viewportRequests(viewport, current.districts, settled);
       const districts = retainDistricts(requests, viewport);
-      const symbols = retainDistricts(current.symbols, viewport);
-      if (pieces) for (const id of symbols) if (!districts.has(id) && !pinned.has(id)) symbols.delete(id);
-      return sameOrder(current.districts, districts) && sameOrder(current.symbols, symbols)
-        ? current : { districts, symbols };
+      const fullSymbols = retainDistricts(current.fullSymbols, viewport);
+      const retainedCards = retainDistricts(new Set(current.symbolCards.keys()), viewport);
+      if (pieces) {
+        for (const ids of [fullSymbols, retainedCards]) {
+          for (const id of ids) if (!districts.has(id) && !pinned.has(id)) ids.delete(id);
+        }
+      }
+      // Preserve the renderer's card priority while dropping evicted districts.
+      const symbolCards = retainedCards.size === current.symbolCards.size ? current.symbolCards
+        : new Map([...current.symbolCards].filter(([id]) => retainedCards.has(id)));
+      const compactViewport = view.limit <= 2;
+      return sameOrder(current.districts, districts) && sameOrder(current.fullSymbols, fullSymbols) &&
+        symbolCards === current.symbolCards && current.centerDistrict === view.centerDistrict && current.compactViewport === compactViewport
+        ? current : { districts, fullSymbols, symbolCards, centerDistrict: view.centerDistrict, compactViewport };
     });
   }
 
@@ -1052,6 +1096,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     onSelectDirectory: (path) => selectDirectory(path),
     onPreviewDirectory: (path) => setPreviewDirectory(path && doc ? { repo: doc.repo, path } : null),
     onNeedSymbols,
+    onNeedSymbolCards,
     onDistrictViewport,
   };
 

@@ -66,6 +66,7 @@ export function rankViewportDistricts(
 export interface DistrictViewport {
   visible: ReadonlySet<number>;
   protected: ReadonlySet<number>;
+  centerDistrict: number | null;
   /** Null for a state update at the same camera, which does not start a batch. */
   candidates: readonly number[] | null;
   overview: boolean;
