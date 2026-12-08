@@ -1258,7 +1258,7 @@ async fn map_detail(
                 .ok_or_else(|| ApiError::not_found("saved symbols unavailable"))?;
             let file =
                 stored_file(&symbols, &format!("{district}.json")).map_err(piece_error)?;
-            let Some(files) = files.or_else(|| cards_only.then(|| BTreeSet::new())) else {
+            let Some(files) = files.or_else(|| cards_only.then(BTreeSet::new)) else {
                 let mut response = artifact(file, None).await?;
                 if owner == "snapshot" {
                     response.headers_mut().insert(
@@ -1277,7 +1277,9 @@ async fn map_detail(
                 } else {
                     files
                 };
-                Ok::<_, ApiError>(document.filter_files(&requested, cards_only))
+                document
+                    .filter_files(&requested, cards_only)
+                    .ok_or_else(|| ApiError::not_found("saved symbols unavailable"))
             })
             .await
             .map_err(|_| ApiError::internal("saved symbols query stopped"))??;
@@ -1287,6 +1289,10 @@ async fn map_detail(
                     header::CACHE_CONTROL,
                     "private, max-age=3600, immutable".parse().unwrap(),
                 );
+            } else {
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
             }
             Ok(response)
         },

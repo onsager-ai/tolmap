@@ -146,16 +146,16 @@ async fn snapshot_symbols_support_file_scoped_cards_and_immutable_cache() {
             "symbol_indices": [10, 11, 12],
             "symbols": [
                 [4, "Parent", 0, 1, 2, -1, 2, false],
-                [4, "Child", 1, 2, 3, 0, 1, false],
+                [4, "Child", 1, 2, 3, 10, 1, false],
                 [7, "Other", 1, 1, 2, -1, 1, false]
             ],
-            "edges": [[0, 1, 2, 1], [1, 1, 2, 1]],
+            "edges": [[10, 11, 2, 1], [11, 11, 2, 1]],
             "kinds": ["function"],
             "module_code_lines": {"4": 2, "7": 3},
             "coverage": {"calls_total": 0, "calls_resolved": 0, "unresolved": {}},
             "symbol_rings": [null, [[1, 2]], null],
             "module_rings": {"4": [[1, 2]], "7": [[3, 4]]},
-            "header_rings": {"4": [[5, 6]], "7": [[7, 8]]}
+            "header_rings": {"10": [[5, 6]], "11": [[6, 7]], "12": [[7, 8]]}
         }"#,
     )
     .unwrap();
@@ -168,8 +168,25 @@ async fn snapshot_symbols_support_file_scoped_cards_and_immutable_cache() {
     let filtered_json: serde_json::Value = serde_json::from_str(&filtered).unwrap();
     assert_eq!(filtered_json["files"], serde_json::json!([4]));
     assert_eq!(filtered_json["symbols"].as_array().unwrap().len(), 2);
+    assert_eq!(filtered_json["symbols"][1][5], 10);
     assert_eq!(filtered_json["edges"], serde_json::json!([]));
+    assert_eq!(
+        filtered_json["header_rings"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["10", "11"]
+    );
     assert!(filtered.len() < full.len());
+
+    let (status, scoped) = request(&app, "GET", &format!("{base}&files=4"), "").await;
+    assert_eq!(status, StatusCode::OK);
+    let scoped_json: serde_json::Value = serde_json::from_str(&scoped).unwrap();
+    assert_eq!(scoped_json["symbols"][1][5], 10);
+    assert_eq!(scoped_json["edges"], serde_json::json!([[10, 11, 2, 1]]));
+    assert_eq!(scoped_json["header_rings"].as_object().unwrap().len(), 2);
 
     for invalid in [
         format!("{base}&files=x"),
@@ -184,6 +201,45 @@ async fn snapshot_symbols_support_file_scoped_cards_and_immutable_cache() {
             request(&app, "GET", &invalid, "").await.0,
             StatusCode::BAD_REQUEST
         );
+    }
+
+    for malformed in [
+        r#"
+            {
+                "district": 0,
+                "files": [4],
+                "symbol_indices": [10],
+                "symbols": [[4, "x", 0, 0, 1, -1, 1, false]],
+                "edges": [],
+                "kinds": [],
+                "module_code_lines": {},
+                "coverage": {"calls_total": 0, "calls_resolved": 0, "unresolved": {}},
+                "symbol_rings": [null],
+                "module_rings": {},
+                "header_rings": {}
+            }
+        "#,
+        r#"
+            {
+                "district": 0,
+                "files": [4],
+                "symbol_indices": [10],
+                "symbols": [[4, "x", 0, 0, 1, -1, 1, false]],
+                "edges": [],
+                "kinds": [],
+                "module_code_lines": {},
+                "coverage": {"calls_total": 0, "calls_resolved": 0, "unresolved": {}},
+                "symbol_rings": [],
+                "module_rings": {},
+                "header_rings": {}
+            }
+        "#,
+    ] {
+        std::fs::write(&symbols_path, malformed).unwrap();
+        let (status, body) = request(&app, "GET", &format!("{base}&files=4"), "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let error: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(error["message"], "saved symbols unavailable");
     }
 
     for path in [
