@@ -18,7 +18,7 @@ fi
 [[ $GITHUB_REPOSITORY == onsager-ai/tolmap &&
    $GITHUB_EVENT_NAME == pull_request &&
    $GITHUB_BASE_REF == main &&
-   $GITHUB_HEAD_REF == t3/district-overview-first &&
+   $GITHUB_HEAD_REF == t3/benchmark-geometry-timeout &&
    $GITHUB_REF == refs/pull/*/merge &&
    $GITHUB_WORKFLOW_REF == "onsager-ai/tolmap/.github/workflows/map-query-benchmark.yml@$GITHUB_REF" ]]
 [[ $# == 4 && -x $4 ]]

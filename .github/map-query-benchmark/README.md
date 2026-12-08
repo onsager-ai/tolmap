@@ -88,7 +88,10 @@ checks exercise the viewer using the real server. The synthetic Compare workflow
 still covers comparisons with an available report.
 
 Each browser visit has a 75 s deadline and up to 5 s for browser close. The
-saved-view log names the viewer and step so a deadline identifies what stalled.
+saved-view check uses Chromium's Resource Timing to require a successful decoded
+transfer of the exact whole-map URL, compares its decoded byte count across
+viewers, and then checks rendered geometry. The log names the viewer and step
+so a deadline identifies what stalled.
 
 The full-detail benchmark uses district 0 on both pins, as in the previously
 measured 5.78 s Magpie and 8.78 s T3 Code baselines. Panel-open timing remains a

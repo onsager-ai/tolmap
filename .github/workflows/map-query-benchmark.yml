@@ -16,7 +16,7 @@ jobs:
     if: >-
       ${{ github.repository == 'onsager-ai/tolmap' && !github.event.repository.private
           && github.event.pull_request.head.repo.full_name == github.repository
-          && github.head_ref == 't3/district-overview-first' }}
+          && github.head_ref == 't3/benchmark-geometry-timeout' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     env:
@@ -68,7 +68,7 @@ jobs:
           cargo build --locked --release --bin tolmap
           set -o pipefail
           fixture_test=$(cargo test --locked --release --lib --no-run --message-format=json |
-            jq -r 'select(.reason=="compiler-artifact" and .target.name=="tolmap" and .profile.test and .executable!=null) | .executable')
+            jq -r 'select(.reason=="compiler-artifact" and .target.name=="tolmap" and .target.kind==["lib"] and .profile.test and .executable!=null) | .executable')
           test -x "$fixture_test"
           printf 'TOLMAP_QUERY_FIXTURE_TEST=%s\n' "$fixture_test" >> "$GITHUB_ENV"
           CARGO_TARGET_DIR="$PWD/reviewed-mapper/target" cargo build --locked --release --bin tolmap --manifest-path reviewed-mapper/Cargo.toml
