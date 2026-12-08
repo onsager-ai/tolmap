@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { appendFile, mkdtemp, readFile, rm } from "node:fs/promises";
+import { get } from "node:http";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
+
 const { chromium } = createRequire(new URL("../../web/package.json", import.meta.url))("playwright");
-const [base, root, serverPid] = process.argv.slice(2);
+const [base, root, serverPid, mainBase] = process.argv.slice(2);
 const cases = JSON.parse(await readFile(join(root, "cases.json"), "utf8"));
 const profiles = [
   { name: "slow-4g", width: 390, height: 844, rtt: 150, down: 200_000, up: 93_750, cpu: 4 },
@@ -274,9 +277,164 @@ async function commonDistrict(info) {
     }));
     all.push(result.hits);
   }
-  const target = Object.keys(all[0]).find(id => all[1][id] && info.landmarks[id]?.length);
-  assert(target != null, "no common named and hittable landmark district");
+  // Both earlier full-detail baselines used district 0 on these exact pins.
+  const target = "0";
+  assert(all.every(hits => hits[target]) && info.landmarks[target]?.length,
+    "baseline district 0 is not hittable on both profiles");
   return target;
+}
+
+async function mapEncoding(info, target) {
+  const url = `${base}/api/maps/snapshot/${info.snapshot}/query?kind=district&district=${target}`;
+  let digest;
+  for (const coding of ["identity", "br", "gzip"]) {
+    const measurement = await timed(async () => {
+      const { headers, body } = await new Promise((resolve, reject) => {
+        get(url, { headers: { "accept-encoding": coding } }, response => {
+          const chunks = [];
+          response.on("data", chunk => chunks.push(chunk));
+          response.on("error", reject);
+          response.on("end", () => resolve({ headers: response.headers, body: Buffer.concat(chunks), status: response.statusCode }));
+        }).on("error", reject);
+      }).then(response => {
+        assert.equal(response.status, 200, "district encoding probe did not return a saved piece");
+        return response;
+      });
+      assert.equal(headers["content-encoding"], coding === "identity" ? undefined : coding);
+      assert.match(headers.vary ?? "", /(?:^|, *)accept-encoding(?:,|$)/i);
+      assert.equal(headers["cache-control"], "private, no-store");
+      return { body, headers };
+    });
+    const { body, headers, ...metrics } = measurement;
+    const decoded = coding === "br" ? brotliDecompressSync(body) : coding === "gzip" ? gunzipSync(body) : body;
+    const contentDigest = createHash("sha256").update(decoded).digest("hex");
+    if (coding === "identity") digest = contentDigest;
+    else assert(contentDigest === digest, "encoding changed the district payload");
+    const fields = coding === "identity"
+      ? Object.fromEntries(Object.entries(JSON.parse(decoded).data)
+          .map(([field, value]) => [field, Buffer.byteLength(JSON.stringify(value))]))
+      : undefined;
+    report("encoding", { map: info.name, coding, headers: safeHeaders(headers), encodedBytes: body.length,
+      decodedBytes: decoded.length, fieldBytes: fields, ...metrics });
+  }
+}
+
+const fileGeometry = 'svg.map-svg [data-k^="f:"], svg.map-svg [data-footprint-batch]';
+const geometryModes = [
+  ["churn", "?layer=c"],
+  ["complexity", "?layer=x"],
+  ["package", "?layer=p"],
+  ["folder", null],
+  ["compare", "?compare=true"],
+];
+
+async function geometryAndSelection(page, phone, origin, info, mode, query) {
+  const wholePath = `/api/maps/snapshot/${info.snapshot}`;
+  const whole = page.waitForResponse(response => new URL(response.url()).pathname === wholePath && response.ok());
+  await page.goto(`${origin}/snapshot/${info.snapshot}${query}`, { waitUntil: "commit" });
+  const finished = await (await whole).finished();
+  assert.equal(finished, null, "the whole map response did not finish");
+  const geometry = page.locator(fileGeometry);
+  await geometry.first().waitFor({ state: "attached" });
+  const rows = await geometry.evaluateAll(elements => elements.map(el => [
+    el.tagName, ...["data-k", "data-footprint-batch", "d", "cx", "cy", "r",
+      "x", "y", "width", "height", "fill", "fill-opacity"].map(attr => el.getAttribute(attr)),
+  ]));
+  const signature = createHash("sha256").update(JSON.stringify(rows)).digest("hex");
+  const colorCount = new Set(rows.map(row => row.at(-2))).size;
+  assert(rows.length > 0 && colorCount > 1, "file geometry or coloring was absent");
+  if (mode === "churn") {
+    const point = await page.locator('svg.map-svg [data-footprint-cell][data-k^="f:"]').evaluateAll(elements => {
+      for (const el of elements) {
+        const r = el.getBoundingClientRect();
+        const x = r.left + r.width / 2;
+        const y = r.top + r.height / 2;
+        if (x < 20 || y < 100 || y > innerHeight - 240) continue;
+        if (document.elementFromPoint(x, y)?.closest("[data-k]") === el) return { x, y };
+      }
+      return null;
+    });
+    assert(point, "no rendered file footprint could be tapped");
+    const tap = () => phone ? page.touchscreen.tap(point.x, point.y) : page.mouse.click(point.x, point.y);
+    await tap();
+    await page.locator('[data-sheet-card="district"]').waitFor({ state: "visible" });
+    assert(new URL(page.url()).searchParams.has("d"), "first footprint tap did not select a district");
+    await tap();
+    await page.locator('[data-sheet-card="file"] [data-link-counts]').waitFor({ state: "visible" });
+    const selected = new URL(page.url()).searchParams.get("file");
+    assert(selected, "second footprint tap did not select a file");
+    return { signature, rows: rows.length, colorCount, selected: createHash("sha256").update(selected).digest("hex") };
+  }
+  return { signature, rows: rows.length, colorCount };
+}
+
+async function detailRecovery(page, phone, info, target, file) {
+  let fail;
+  const release = new Promise(resolve => { fail = resolve; });
+  let requests = 0;
+  await page.route(url => url.pathname.endsWith("/query") &&
+    url.searchParams.get("kind") === "district" && url.searchParams.get("district") === target, async route => {
+    if (++requests !== 1) return route.continue();
+    await release;
+    await route.fulfill({ status: 503, json: { error: "test_unavailable" } });
+  });
+  try {
+    await visit(page, info);
+    const { x, y } = (await hitTargets(page, { [target]: info.districts[target] }))[target];
+    if (phone) await page.touchscreen.tap(x, y);
+    else await page.mouse.click(x, y);
+    const district = page.locator('[data-sheet-card="district"]');
+    if (phone) await button(district.getByRole("button", { name: "Details", exact: true }), phone);
+    const path = info.landmarks[target][0];
+    const landmark = district.getByRole("button", { name: path, exact: true });
+    await button(file ? landmark : district.locator("[data-district-files-toggle]"), phone);
+    const card = file ? page.locator('[data-sheet-card="file"]') : district;
+    const note = card.locator("[data-detail-status]");
+    await note.and(card.locator('[data-detail-status="pending"]')).waitFor({ state: "visible" });
+    if (file) await card.getByText(path, { exact: true }).first().waitFor({ state: "visible" });
+    else await landmark.waitFor({ state: "visible" });
+    fail();
+    await note.and(card.locator('[data-detail-status="failed"]')).waitFor({ state: "visible" });
+    if (file) await card.getByText(path, { exact: true }).first().waitFor({ state: "visible" });
+    else await landmark.waitFor({ state: "visible" });
+    await button(note.getByRole("button", { name: "Retry", exact: true }), phone);
+    await card.locator(file ? "[data-link-counts]" : "[data-district-key-file]").first().waitFor({ state: "visible" });
+    assert(requests >= 2, "retry did not issue a new request");
+  } finally {
+    fail();
+  }
+}
+
+async function verify(map, check, action) {
+  try {
+    report(check.kind, { map, ...check.meta, ...await action() });
+  } catch (error) {
+    const failure = { map, check: check.kind, ...check.meta, type: error.name,
+      reason: error instanceof assert.AssertionError ? error.message.split("\n")[0] : "UI outcome or readiness timed out" };
+    failures.push(failure);
+    report("failed-sample", failure);
+  }
+}
+
+async function checkPersonalViewer(info, target) {
+  await verify(info.name, { kind: "encoded-payload", meta: {} }, () => mapEncoding(info, target));
+  for (const profile of profiles) {
+    for (const [mode, suffix] of geometryModes) {
+      const query = suffix ?? `?dir=${encodeURIComponent(info.path.split("/").slice(0, -1).join("/"))}`;
+      const visitMode = origin => disposable(disk => withBrowser(profile, disk, (page, _trace, phone) =>
+        geometryAndSelection(page, phone, origin, info, mode, query)));
+      await verify(info.name, { kind: "geometry", meta: { profile: profile.name, mode } }, async () => {
+        const baseline = await visitMode(mainBase);
+        const candidate = await visitMode(base);
+        assert.deepEqual(candidate, baseline, "personal view geometry and selection differ from main");
+        return candidate;
+      });
+    }
+    for (const file of [false, true]) {
+      await verify(info.name, { kind: "detail-recovery", meta: { profile: profile.name, file } }, () =>
+        disposable(disk => withBrowser(profile, disk, (page, _trace, phone) => detailRecovery(page, phone, info, target, file))));
+    }
+  }
 }
 
 async function exercise(page, trace, phone, action, info, target) {
@@ -374,6 +532,7 @@ for (const info of cases) {
     continue;
   }
   report("fixture", { map: info.name, files: info.mappedFiles, tests: info.mappedTests, district: Number(target) });
+  await checkPersonalViewer(info, target);
   for (const profile of profiles) for (const action of actions) for (let repetition = 1; repetition <= repetitions; repetition++) {
     await disposable(async disk => {
       let coldUrls;
@@ -421,6 +580,11 @@ for (const info of cases) for (const profile of profiles) for (const cache of ["
       budgets.push(`${label}: first view ${p75("timeMs")} ms (target around ${target} ms)`);
     }
     if (action === "district" && p75("timeMs") > 3000) budgets.push(`${label}: usable district ${p75("timeMs")} ms exceeds 3,000 ms`);
+    if (action === "district-detail" && cache === "cold") {
+      const mainMedian = { magpie: 5778.8, t3code: 8777.2 }[info.name];
+      const median = quantile(rows.map(row => row.timeMs), 0.5);
+      budgets.push(`${label}: full district detail median ${median} ms (prior median ${mainMedian} ms)`);
+    }
     if (action === "search") budgets.push(`${label}: search result ${p75("actionableMs")} ms (target around 350 ms)`);
   }
   lines.push(`| ${info.name} | ${profile.name} | ${cache} | ${action} | ${rows.length} | ${quantile(rows.map(r => r.timeMs), 0.5)} / ${p75("timeMs")} | ${p75("progressMs")} | ${p75("actionableMs")} | ${p75("fullFileMs")} | ${p75("wireBytes")} | ${p75("serverCpuMs")} | ${quantile(rows.map(r => r.serverSamplePeakRssKiB), 1)} | ${queryCancels} / ${cancelled.length - queryCancels} |`);

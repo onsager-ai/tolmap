@@ -29,7 +29,7 @@ the runner's CPU without CDP throttling. Each action and repetition uses its
 own fresh browser profile for the cold pass and relaunches Chromium over that
 same profile for the warm pass. The cold pass primes the same action, with no
 service worker or in-memory JavaScript state carried into the warm pass.
-Private query responses specify `no-store`, so the warm pass still exercises
+Private query responses specify `private, no-store`, so the warm pass still exercises
 the server. The server and operating-system caches remain warm across runs
 and across the untimed district selection preflight.
 
@@ -71,3 +71,23 @@ the visible outcome fails. The idle server window lasts 750 ms. Linux
 sampled every 25 ms, and lifetime peak RSS. These process counters exclude
 Chromium and the earlier indexer. With three repetitions, the nearest-rank
 p75 equals the largest observation in each cell.
+
+## Saved-view parity and response encodings
+
+The same candidate server serves a second instance with the production viewer
+built from the exact PR base SHA. Its whole-map read sees the same retained
+snapshot. At both viewports, the two viewers compare file geometry and color
+in churn, complexity, packages, a selected folder, and the Compare shell.
+The churn probe also compares the result of two taps on the same file footprint.
+The candidate uses real held district requests to confirm a visible pending state,
+preserved card content after a failed request, and a successful retry. These
+checks exercise the viewer using the real server. The synthetic Compare workflow
+still covers comparisons with an available report.
+
+The full-detail benchmark uses district 0 on both pins, as in the previously
+measured 5.78 s Magpie and 8.78 s T3 Code baselines. Panel-open timing remains a
+separate row. Before the browser samples, real HTTP probes request identity,
+Brotli, and gzip, verify equal decoded bytes and the response cache headers, and
+record CPU and body size by encoding. Identity includes file read, validation,
+and serialization. Top-level decoded field sizes indicate which district data
+accounts for the transfer independently of the encoder.

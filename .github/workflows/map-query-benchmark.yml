@@ -22,6 +22,7 @@ jobs:
     env:
       PREPARED_MAPPER: e05c01a92a62d056558b546d6b6bf617a6819b3d
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+      MAIN_SHA: ${{ github.event.pull_request.base.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,6 +32,11 @@ jobs:
         with:
           ref: e05c01a92a62d056558b546d6b6bf617a6819b3d
           path: reviewed-mapper
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.MAIN_SHA }}
+          path: main-viewer
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
@@ -79,6 +85,13 @@ jobs:
         run: |
           pnpm exec tsc --project tsconfig.app.json --noEmit
           pnpm exec vite build
+      - name: Build the exact main viewer for comparison
+        timeout-minutes: 8
+        working-directory: main-viewer/web
+        run: |
+          test "$(git rev-parse HEAD)" = "$MAIN_SHA"
+          pnpm install --frozen-lockfile
+          pnpm exec vite build
       - uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
@@ -120,13 +133,15 @@ jobs:
           export TOLMAP_STATIC_DIR="$PWD/web/dist"
           target/release/tolmap --data "$root/data" web --addr 127.0.0.1:8878 >"$root/server.log" 2>&1 &
           server=$!
-          trap 'kill "$server" 2>/dev/null || true' EXIT
+          TOLMAP_STATIC_DIR="$PWD/main-viewer/web/dist" target/release/tolmap --data "$root/data" web --addr 127.0.0.1:8879 >"$root/main-server.log" 2>&1 &
+          main_server=$!
+          trap 'kill "$server" "$main_server" 2>/dev/null || true' EXIT
           for attempt in {1..30}; do
-            if curl --disable -fsS -o /dev/null http://127.0.0.1:8878/api/healthz; then break; fi
+            if curl --disable -fsS -o /dev/null http://127.0.0.1:8878/api/healthz http://127.0.0.1:8879/api/healthz; then break; fi
             sleep 0.25
           done
           export TOLMAP_CLK_TCK="$(getconf CLK_TCK)"
-          timeout --kill-after=2s 1000s node .github/map-query-benchmark/measure.mjs http://127.0.0.1:8878 "$root" "$server"
+          timeout --kill-after=2s 1000s node .github/map-query-benchmark/measure.mjs http://127.0.0.1:8878 "$root" "$server" http://127.0.0.1:8879
       - name: Delete runner-only source, maps, browser profiles and logs
         if: always()
         run: rm -rf -- "$RUNNER_TEMP/query-benchmark"
