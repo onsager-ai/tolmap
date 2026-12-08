@@ -15,6 +15,7 @@
 //      without a browser.
 import type { MapDocument } from "@/types";
 import { D_, polygonArea } from "./geometry";
+import { viewportOverlap, type Bounds } from "./districtViewport";
 import { inRings } from "./roads";
 
 type Pt = [number, number];
@@ -50,37 +51,26 @@ export function districtMedianFootprintArea(doc: MapDocument): Map<number, numbe
   return out;
 }
 
+export const MAX_CELLS_PER_POLY = 64;
+
 export interface FootprintIndex {
-  /** World-space grid cell size. */
   cell: number;
-  /** cell key ("cx,cy") -> file indices whose bbox overlaps that cell. A
-   * file can appear in several cells (its bbox can span more than one), so a
-   * lookup only ever needs to check ONE cell -- the one containing the query
-   * point -- not a 3x3 neighbourhood, unlike the point-to-point grids in
-   * colour.ts/footprints.ts's own former near-neighbour search: those find
-   * the nearest of many discrete POINTS, which can sit just across a cell
-   * boundary from the query cell, while this index inserts by AREA overlap,
-   * so any polygon covering the query point was already registered in the
-   * query point's own cell when it was built. */
   grid: Map<string, number[]>;
+  large: number[];
+  boxes: Map<number, Bounds>;
 }
 
-/** Every file with a `P` polygon, bucketed by world-space bbox overlap. Cell
- * size is the MEDIAN file bbox extent across the document -- large enough
- * that most files land in a small, boundable number of cells (not one cell
- * per pixel), small enough that a query's single cell doesn't end up
- * holding a large fraction of the document (dify: 6,347 files, cells sized
- * to its own median footprint keep bucket counts in the tens, not
- * thousands). Built once per document (MapRenderer.loadDocument), the same
- * "per-document work never repeats per paint" rule every other cache in
- * that method follows. */
-export function buildFootprintIndex(doc: MapDocument): FootprintIndex {
+/** Bbox overlap puts an ordinary polygon in every cell where it can be hit.
+ * Use the district's median extent to keep buckets small, and handle large
+ * outliers separately so a single parcel cannot turn a fine grid into a
+ * multi-million-cell allocation. */
+export function buildFootprintIndex(doc: MapDocument, files?: Iterable<number>): FootprintIndex {
   const grid = new Map<string, number[]>();
-  if (!doc.P) return { cell: 1, grid };
+  const large: number[] = [];
+  const boxes = new Map<number, Bounds>();
   const extents: number[] = [];
-  const boxes = new Map<number, [number, number, number, number]>();
-  for (let i = 0; i < doc.F.length; i++) {
-    const poly = doc.P[String(i)];
+  for (const i of files ?? Object.keys(doc.P ?? {}).map(Number)) {
+    const poly = doc.P?.[i];
     if (!poly || poly.length < 3) continue;
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (const [x, y] of poly) {
@@ -92,15 +82,18 @@ export function buildFootprintIndex(doc: MapDocument): FootprintIndex {
     boxes.set(i, [x0, y0, x1, y1]);
     extents.push(Math.max(x1 - x0, y1 - y0));
   }
-  if (extents.length === 0) return { cell: 1, grid };
   extents.sort((a, b) => a - b);
-  const median = extents[extents.length >> 1] || 1e-6;
-  const cell = Math.max(median, 1e-6);
+  const cell = Math.max(extents[extents.length >> 1] || 1e-6, 1e-6);
   for (const [i, [x0, y0, x1, y1]] of boxes) {
     const cx0 = Math.floor(x0 / cell);
     const cx1 = Math.floor(x1 / cell);
     const cy0 = Math.floor(y0 / cell);
     const cy1 = Math.floor(y1 / cell);
+    if (![cx0, cx1, cy0, cy1].every(Number.isSafeInteger) ||
+        (cx1 - cx0 + 1) * (cy1 - cy0 + 1) > MAX_CELLS_PER_POLY) {
+      large.push(i);
+      continue;
+    }
     for (let cx = cx0; cx <= cx1; cx++) {
       for (let cy = cy0; cy <= cy1; cy++) {
         const key = `${cx},${cy}`;
@@ -113,7 +106,7 @@ export function buildFootprintIndex(doc: MapDocument): FootprintIndex {
       }
     }
   }
-  return { cell, grid };
+  return { cell, grid, large, boxes };
 }
 
 function withinBoundary(p: Pt, poly: readonly Pt[], tolerance: number): boolean {
@@ -159,34 +152,28 @@ function withinBoundary(p: Pt, poly: readonly Pt[], tolerance: number): boolean 
 export function hitTestFootprint(doc: MapDocument, index: FootprintIndex, wx: number, wy: number, boundaryTolerance = 0): number | null {
   if (!doc.P) return null;
   const p: Pt = [wx, wy];
-  const cx = Math.floor(wx / index.cell);
-  const cy = Math.floor(wy / index.cell);
-  if (boundaryTolerance <= 0) {
-    const bucket = index.grid.get(`${cx},${cy}`);
-    if (!bucket) return null;
-    for (const i of bucket) {
-      const poly = doc.P[String(i)];
-      if (poly && inRings(p, [poly])) return i;
-    }
-    return null;
-  }
-  const radius = Math.ceil(boundaryTolerance / index.cell);
-  const candidates = new Set<number>();
-  for (let x = cx - radius; x <= cx + radius; x++) {
-    for (let y = cy - radius; y <= cy + radius; y++) {
-      for (const i of index.grid.get(`${x},${y}`) ?? []) candidates.add(i);
+  const bounds: Bounds = [wx - boundaryTolerance, wy - boundaryTolerance, wx + boundaryTolerance, wy + boundaryTolerance];
+  const [cx0, cy0, cx1, cy1] = bounds.map(value => Math.floor(value / index.cell));
+  const candidates = new Set(index.large);
+  if (![cx0, cx1, cy0, cy1].every(Number.isSafeInteger) ||
+      (cx1 - cx0 + 1) * (cy1 - cy0 + 1) > MAX_CELLS_PER_POLY) {
+    // A pixel of tolerance can span many cells at low zoom in a tiny district.
+    for (const i of index.boxes.keys()) candidates.add(i);
+  } else {
+    for (let x = cx0; x <= cx1; x++) {
+      for (let y = cy0; y <= cy1; y++) {
+        for (const i of index.grid.get(`${x},${y}`) ?? []) candidates.add(i);
+      }
     }
   }
-  const ordered = [...candidates].sort((a, b) => a - b);
-  for (const i of ordered) {
-    const poly = doc.P[String(i)];
-    if (poly && inRings(p, [poly])) return i;
+  let exact: number | null = null;
+  let near: number | null = null;
+  for (const i of candidates) {
+    if (exact != null && i >= exact) continue;
+    const poly = doc.P[i];
+    if (!poly || !viewportOverlap(index.boxes.get(i)!, bounds)) continue;
+    if (inRings(p, [poly])) exact = i;
+    else if (boundaryTolerance > 0 && (near == null || i < near) && withinBoundary(p, poly, boundaryTolerance)) near = i;
   }
-  if (boundaryTolerance > 0) {
-    for (const i of ordered) {
-      const poly = doc.P[String(i)];
-      if (poly && withinBoundary(p, poly, boundaryTolerance)) return i;
-    }
-  }
-  return null;
+  return exact ?? near;
 }

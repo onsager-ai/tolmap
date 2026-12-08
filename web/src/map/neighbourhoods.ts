@@ -34,14 +34,15 @@ export const NEIGHBOURHOOD_ADJACENCY_SPAN_FRACTION = 0.06;
  * neighbourhood set -- O(k^2) per district for its own k neighbourhoods
  * rather than O(n^2) over the whole document's neighbourhood count (dify: 512
  * neighbourhoods total, but at most a few dozen per district). */
-export function assignNeighbourhoodShades(doc: MapDocument): Map<string, number> {
+export function assignNeighbourhoodShades(doc: MapDocument, ids = Object.keys(doc.neighbourhoods ?? {})): Map<string, number> {
   const shade = new Map<string, number>();
   const neighbourhoods = doc.neighbourhoods;
   if (!neighbourhoods) return shade;
   const byDistrict = new Map<number, string[]>();
-  for (const [id, n] of Object.entries(neighbourhoods)) {
-    if (!byDistrict.has(n.d)) byDistrict.set(n.d, []);
-    byDistrict.get(n.d)!.push(id);
+  for (const id of ids) {
+    const d = neighbourhoods[id].d;
+    if (!byDistrict.has(d)) byDistrict.set(d, []);
+    byDistrict.get(d)!.push(id);
   }
   for (const [, ids] of byDistrict) {
     let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
@@ -102,11 +103,11 @@ export function neighbourhoodOf(doc: MapDocument, i: number): Neighbourhood | nu
  * L-shaped or thin neighbourhood blob, but the mean of its own files' real
  * positions cannot land further from the mass than the mass itself extends.
  * Computed once per document (MapRenderer.loadDocument), not per paint. */
-export function neighbourhoodCentroids(doc: MapDocument): Map<string, [number, number]> {
+export function neighbourhoodCentroids(doc: MapDocument, files: Iterable<number> = doc.N.keys()): Map<string, [number, number]> {
   const sums = new Map<string, [number, number, number]>();
   const ids = doc.file_neighbourhoods;
   if (!ids) return new Map();
-  for (let i = 0; i < ids.length; i++) {
+  for (const i of files) {
     const id = ids[i];
     if (id == null) continue;
     const [x, y] = fileXY(doc, "r", i);

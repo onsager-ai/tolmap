@@ -506,21 +506,11 @@ body {
 .map-svg.dragging {
   cursor: grabbing;
 }
-/* Issue #51: while a gesture is in preview -- MapRenderer.preview() moving
-   the drawn <g> with a transform instead of repainting -- every stroke width
-   baked into the DOM scales with that transform's `scale()` along with
-   everything else. non-scaling-stroke keeps stroke width constant in device
-   pixels for exactly that transient window (the class comes off again the
-   moment a real paint() runs), which reads as noticeably less "rubbery" on
-   the thin district/road outlines than letting them scale too.
-   Scoped to the class rather than applied unconditionally, so it costs
-   nothing outside a gesture and never adds a per-element attribute to what
-   paint() itself puts in the DOM. */
-.map-svg.previewing path,
-.map-svg.previewing line,
-.map-svg.previewing rect,
-.map-svg.previewing polyline {
-  vector-effect: non-scaling-stroke;
+/* Composite the drawn group during gestures. Keep strokes in the group so
+   the browser can scale the same layer until the settled paint. */
+.map-svg.previewing > g {
+  transform-origin: 0 0;
+  will-change: transform;
 }
 
 /* Desktop hover (readable-overview PR, scope item 4): MapRenderer toggles

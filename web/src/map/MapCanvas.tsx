@@ -122,7 +122,7 @@ export function MapCanvas({
       onClearSelection: () => callbacksRef.current.onClearSelection(),
       onSelectDirectory: (path) => callbacksRef.current.onSelectDirectory(path),
       onPreviewDirectory: (path) => callbacksRef.current.onPreviewDirectory(path),
-      onNeedDistrict: (d) => callbacksRef.current.onNeedDistrict?.(d),
+      onDistrictViewport: (view) => callbacksRef.current.onDistrictViewport?.(view),
       onNeedSymbols: (d) => callbacksRef.current.onNeedSymbols(d),
       onDragStart: () => callbacksRef.current.onDragStart?.(),
       onPanDismiss: () => callbacksRef.current.onPanDismiss?.(),
@@ -184,7 +184,7 @@ export function MapCanvas({
   useLayoutEffect(() => {
     const renderer = rendererRef.current;
     if (!renderer || !wrapRef.current) return;
-    renderer.loadDocument(doc, pieces?.flows);
+    renderer.loadDocument(doc, pieces);
     const r = wrapRef.current.getBoundingClientRect();
     renderer.resize(r.width, r.height);
     // Before fit(): the opening frame is measured against the real chrome.

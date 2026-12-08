@@ -4,11 +4,11 @@ import { cutRoads, isDebtLens } from "@/lens/debt";
 import { LensWalkthrough, walkthroughHop, walkthroughStep } from "@/lens/LensWalkthrough";
 import type { LensTarget } from "@bindings/LensTarget";
 import { ComparisonPanel, useComparison } from "@/comparison/ComparisonPanel";
-import { SourceReader } from "@/reader/SourceReader";
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type CSSProperties } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState, type CSSProperties } from "react";
 import { useNavigate, useParams, useRouter, useSearch } from "@tanstack/react-router";
 import { useCatalogue, useMapDocument, useDistrictSymbolsMap } from "@/data/queries";
 import { usePersonalMap, usePersonalOverview } from "@/data/mapPieces";
+import { retainDistricts, viewportRequests, type DistrictViewport } from "@/map/districtViewport";
 import { personalWeb } from "@/host";
 import { MapCanvas, type MapCanvasHandle } from "@/map/MapCanvas";
 import type { FrameInsets, MapRendererCallbacks } from "@/map/MapRenderer";
@@ -49,6 +49,14 @@ import { type PathPick, type StructureCardState } from "@/components/phone/Sheet
 import { desktopPanelCrumbs, desktopPanelReducer, DESKTOP_PANEL_OVERVIEW, type DesktopPanelView } from "@/map/desktopPanel";
 import { rowName } from "@/map/symbolCards";
 
+const SourceReader = lazy(() => import("@/reader/SourceReader").then(module => ({ default: module.SourceReader })));
+const EMPTY_DEMAND = { districts: new Set<number>(), symbols: new Set<number>() };
+
+function sameOrder(a: ReadonlySet<number>, b: ReadonlySet<number>) {
+  const order = [...b];
+  return a.size === b.size && [...a].every((id, index) => id === order[index]);
+}
+
 /** The /:owner/:repo page. The layout follows docs/UX.md §9's profiles
  * (map/layoutProfile.ts): the phone shell (components/phone/PhoneChrome.tsx)
  * or §5's full-bleed map with floating desktop/tablet chrome and one left
@@ -77,7 +85,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   // (`?job=`) is pinned to that job's commit, and asks for symbols only once
   // the job is done.
   const early = useEarlyMapJob(search.job);
-  const [requested, setRequested] = useState<{ pin?: string; ids: Set<number> }>({ ids: new Set() });
+  const [requested, setRequested] = useState<{ pin?: string } & typeof EMPTY_DEMAND>(EMPTY_DEMAND);
   const [hint, setHint] = useState<{ pin?: string; path: string; district: number }>();
   const [quality, setQuality] = useState(false);
   const [indexTab, setIndexTab] = useState<"districts" | "folders">("districts");
@@ -86,18 +94,27 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   const overview = usePersonalOverview(owner, repo, pin);
   const snapshot = overview.data?.snapshot ?? undefined;
   const mapKey = personalWeb ? snapshot : pin.commit;
-  const wantedDistricts = useMemo(() => requested.pin === mapKey ? requested.ids : new Set<number>(), [requested, mapKey]);
-  const setWantedDistricts = useCallback((update: (ids: Set<number>) => Set<number>) => {
-    setRequested(current => {
-      const ids = update(current.pin === mapKey ? current.ids : new Set<number>());
-      return ids === current.ids ? current : { pin: mapKey, ids };
+  const demand = requested.pin === mapKey ? requested : EMPTY_DEMAND;
+  const updateDemand = useCallback((update: (current: typeof EMPTY_DEMAND) => typeof EMPTY_DEMAND) => {
+    setRequested(previous => {
+      const current = previous.pin === mapKey ? previous : EMPTY_DEMAND;
+      const next = update(current);
+      return next === current ? previous : { ...next, pin: mapKey };
     });
   }, [mapKey]);
   const requestDistrictDetail = useCallback((district: number) => {
-    setWantedDistricts(ids => ids.has(district) ? ids : new Set(ids).add(district));
-  }, [setWantedDistricts]);
+    if (!personalWeb) return;
+    updateDemand(current => current.districts.has(district) ? current : {
+      ...current, districts: new Set(current.districts).add(district),
+    });
+  }, [updateDemand]);
+  const onNeedSymbols = useCallback((district: number) => {
+    updateDemand(current => current.symbols.has(district) ? current : {
+      ...current, symbols: new Set(current.symbols).add(district),
+    });
+  }, [updateDemand]);
   const full = search.layer !== "d" || !!(quality || indexTab === "folders" || pathPick || search.dir || search.lens || search.compare);
-  const personal = usePersonalMap(overview, pin.wait, wantedDistricts, search.file, full, hint?.pin === mapKey ? hint : undefined);
+  const personal = usePersonalMap(overview, pin.wait, demand.districts, search.d, search.file, full, hint?.pin === mapKey ? hint : undefined);
   const legacy = useMapDocument(owner, repo, pin);
   const { data: doc, isLoading, isError, error, source, indexedCommit, mapSha256, repositoryId } = personalWeb ? personal : legacy;
   const readOwner = snapshot ? "snapshot" : owner;
@@ -109,9 +126,10 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   });
   const flows = personal.whole ? undefined : personal.overview?.flows;
   const summaries = !personal.whole ? personal.overview?.summaries : undefined;
-  const pieces = useMemo(() => flows ? {
-    flows, requested: wantedDistricts, loaded: personal.whole ? undefined : personal.loaded, summaries,
-  } : undefined, [flows, personal.whole, personal.loaded, wantedDistricts, summaries]);
+  const pieces = useMemo(() => flows && personal.pieces ? {
+    base: personal.pieces.base, adjacency: personal.pieces.adjacency,
+    districts: personal.pieces.districts, loaded: personal.pieces.loaded, flows, summaries,
+  } : undefined, [flows, personal.pieces, summaries]);
   const layer = personalWeb && full && !personal.whole ? "d" : search.layer;
 
   // Use the registration for display and keep the route's exact snapshot for reads.
@@ -146,50 +164,16 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     walkRef.current?.(search.path, search.step, false);
   }, [completeMap, lenses.data, search.path, search.step, search.lens_compare]);
 
-  // Issue #82 C2 scope item 1: districts whose symbols the map/sidebar
-  // currently want. Two sources add to this set and it only ever grows for
-  // the life of one loaded document (TanStack Query's own staleTime:
-  // Infinity cache means asking again is free) -- MapRenderer reports a
-  // newly-gated file's district through onNeedSymbols (debounced below), and
-  // the effect right after this state declaration adds the SELECTED file's
-  // district unconditionally and immediately (spec: "or when a file in it is
-  // selected" -- that's a deliberate, synchronous action, not something to
-  // wait 200ms on).
-  const pendingDistrictsRef = useRef<Set<number>>(new Set());
-  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const onNeedSymbols = (d: number) => {
-    pendingDistrictsRef.current.add(d);
-    if (flushTimerRef.current == null) {
-      flushTimerRef.current = setTimeout(() => {
-        flushTimerRef.current = null;
-        const toAdd = pendingDistrictsRef.current;
-        pendingDistrictsRef.current = new Set();
-        setWantedDistricts((prev) => {
-          let changed = false;
-          const next = new Set(prev);
-          for (const d2 of toAdd) {
-            if (!next.has(d2)) {
-              next.add(d2);
-              changed = true;
-            }
-          }
-          return changed ? next : prev;
-        });
-      }, 200); // debounced (spec item 7): a burst of pan/zoom frames collapses to one flush
-    }
-  };
-  useEffect(() => {
-    return () => {
-      if (flushTimerRef.current != null) clearTimeout(flushTimerRef.current);
-      flushTimerRef.current = null;
-      pendingDistrictsRef.current.clear();
-    };
-  }, [mapKey]);
+  // Embedded district symbols are available as soon as a piece arrives.
+  // The separate endpoint is only needed after a file crosses the symbol
+  // gate or is selected, and only once the district has arrived without them.
+  const fallbackDistricts = [...demand.symbols].filter(d =>
+    !personal.symbols?.has(d) && (!pieces || pieces.loaded.has(d))).sort((a, b) => a - b);
   const legacySymbols = useDistrictSymbolsMap(
     readOwner,
     readRepo,
-    personalWeb && !personal.whole ? undefined : source,
-    [...wantedDistricts].filter(d => !personal.symbols?.has(d)),
+    source,
+    fallbackDistricts,
     { commit: resolvedCommit, ready: !early.waiting && !early.detailPending },
   );
   const districtSymbolsMap = useMemo(() => personal.symbols
@@ -337,7 +321,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   // already computes both from one pass over doc.E -- discarding radj and
   // having MapRenderer separately rebuild it (it does, for the map surface
   // itself) would be a second identical scan of doc.E on this side too.
-  const { adj, radj } = useMemo(() => (doc ? buildAdj(doc) : { adj: new Map(), radj: new Map() }), [doc]);
+  const { adj, radj } = useMemo(() => pieces?.adjacency ?? (doc ? buildAdj(doc) : { adj: new Map(), radj: new Map() }), [doc, pieces]);
   const { maxCh, maxCx } = useMemo(() => {
     if (!doc) return { maxCh: 1, maxCx: 1 };
     return {
@@ -443,29 +427,41 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   const selFileDistrict = doc && sel != null ? D_(doc, sel) : null;
   const selSymbolsDoc = selFileDistrict != null ? districtSymbolsMap.get(selFileDistrict) : undefined;
 
-  // Issue #82 C2 follow-up: true while this file's district symbols are
-  // still fetching, OR haven't been added to `wantedDistricts` yet -- the
-  // effect right below adds it synchronously, but the render in between has
-  // no query for it at all yet, which would otherwise read as "definitely no
-  // symbols" for one frame. SelectionPanel shows a single "loading
-  // symbols…" line for either case rather than flashing its old flat list,
-  // falling back to that list only once the district is confirmed to have
-  // none (query settled, still no data).
-  const selSymbolsLoading =
-    selFileDistrict != null &&
-    !selSymbolsDoc &&
-    (personalWeb && !personal.whole ? !personal.loaded?.has(selFileDistrict) && !personal.unavailable.has(selFileDistrict) : !wantedDistricts.has(selFileDistrict) || symbolsLoadingDistricts.has(selFileDistrict));
+  const selSymbolsLoading = selFileDistrict != null && !selSymbolsDoc && (
+    (pieces && !pieces.loaded.has(selFileDistrict) && !personal.unavailable.has(selFileDistrict)) ||
+    !demand.symbols.has(selFileDistrict) || symbolsLoadingDistricts.has(selFileDistrict)
+  );
 
-  // Spec item 1's other trigger ("or when a file in it is selected"): add
-  // the selected file's district to `wantedDistricts` immediately, not on
-  // the renderer's own 200ms-debounced onNeedSymbols path -- a deliberate
-  // file selection deserves its outline tree right away, not after whatever
-  // zoom-driven bursts happen to be in flight.
+  // URL selections bypass the viewport budget, including a plain district
+  // deep link and a file whose district was resolved by the search index.
   useEffect(() => {
-    if (selFileDistrict == null) return;
-    setWantedDistricts((prev) => (prev.has(selFileDistrict) ? prev : new Set(prev).add(selFileDistrict)));
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selFileDistrict, mapKey]);
+    const district = personal.detailId ?? search.d;
+    if (district != null) requestDistrictDetail(district);
+  }, [personal.detailId, search.d, requestDistrictDetail]);
+  useEffect(() => {
+    if (selFileDistrict != null) onNeedSymbols(selFileDistrict);
+  }, [selFileDistrict, onNeedSymbols]);
+
+  function onDistrictViewport(view: DistrictViewport) {
+    const pinned = new Set(view.protected);
+    if (search.d != null) pinned.add(search.d);
+    if (personal.detailId != null) pinned.add(personal.detailId);
+    const road = flows?.find(({ a, b }) => structure?.key === `r:${a}:${b}`);
+    if (road) {
+      pinned.add(road.a);
+      pinned.add(road.b);
+    }
+    const viewport = { ...view, protected: pinned, overview: view.overview && pinned.size === 0 && !search.file };
+    const settled = new Set([...(personal.loaded ?? []), ...personal.unavailable]);
+    updateDemand(current => {
+      const additions = viewportRequests(viewport, current.districts, settled);
+      const districts = retainDistricts(new Set([...current.districts, ...additions]), viewport);
+      const symbols = retainDistricts(current.symbols, viewport);
+      if (pieces) for (const id of symbols) if (!districts.has(id) && !pinned.has(id)) symbols.delete(id);
+      return sameOrder(current.districts, districts) && sameOrder(current.symbols, symbols)
+        ? current : { districts, symbols };
+    });
+  }
 
   // Resolves a card tap's GLOBAL symbol index back to its file, across every
   // district currently loaded -- the renderer only ever reports a symbol it
@@ -521,7 +517,11 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   // no flag to thread through every caller.
   function selectFile(i: number, opts: { symbol?: number } = {}) {
     if (!doc?.N[i]) return;
-    if (personalWeb) setHint({ pin: mapKey, path: doc.F[i], district: D_(doc, i) });
+    if (personalWeb) {
+      const district = D_(doc, i);
+      setHint({ pin: mapKey, path: doc.F[i], district });
+      requestDistrictDetail(district);
+    }
     if (!narrow) {
       const district = D_(doc, i);
       if (opts.symbol != null) {
@@ -545,6 +545,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   // panning (its target can be genuinely off screen) -- see the dedicated
   // wrapper passed to <Sidebar> below, which calls this and then pans.
   function selectDistrict(d: number) {
+    requestDistrictDetail(d);
     if (!narrow) dispatchDesktopView({ type: "map-district", district: d });
     updateSearch({ file: undefined, sym: undefined, d, dir: undefined });
     if (!narrow) {
@@ -583,6 +584,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       canvasRef.current?.panToDistrict(pick.d);
     } else if (pick.path && pick.district != null && !doc?.N[pick.i]) {
       setHint({ pin: mapKey, path: pick.path, district: pick.district });
+      requestDistrictDetail(pick.district);
       updateSearch({ file: pick.path, sym: pick.kind === "symbol" ? pick.s : undefined, hsym: undefined, d: undefined, dir: undefined });
     } else {
       selectFile(pick.i, pick.kind === "symbol" ? { symbol: pick.s } : {});
@@ -1024,7 +1026,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       if (!detail) return false;
       const flow = flows?.find(({ a, b }) => key === `r:${a}:${b}`);
       if (flow && !personal.whole && !personal.loaded?.has(flow.a) && !personal.loaded?.has(flow.b)) {
-        setWantedDistricts(previous => new Set(previous).add(flow.a));
+        requestDistrictDetail(flow.a);
       }
       setStructure({ key, lines, detail });
       changeDetent("peek");
@@ -1032,8 +1034,8 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     },
     onSelectDirectory: (path) => selectDirectory(path),
     onPreviewDirectory: (path) => setPreviewDirectory(path && doc ? { repo: doc.repo, path } : null),
-    onNeedSymbols: (d) => onNeedSymbols(d),
-    onNeedDistrict: (d) => onNeedSymbols(d),
+    onNeedSymbols,
+    onDistrictViewport,
   };
 
   const comparisonChrome = search.lens_compare ? <LensComparisonPanel search={search} result={lensComparison} list={lenses.list.data} update={updateSearch} pick={pickLensStop} embedded={narrow} expanded={!narrow || landscape || detent !== "peek"} onExpand={() => changeDetent("half")} /> : search.compare ? <ComparisonPanel search={search} data={comparison.data} pending={comparison.isPending} refreshing={comparison.isFetching && !!comparison.data} error={comparison.error} retry={() => { void comparison.refetch(); }} update={updateSearch} read={(file, commit) => { if (narrow) { pushOverlay("reader"); updateSearch({file, source_commit: commit, read: true, line: 1, end: 1}); } else { desktopReaderEntry.current = true; navigate({to: ".", search: (prev: Record<string, unknown>) => ({...prev, file, source_commit: commit, read: true, line: 1, end: 1}), state: true}); } }} pick={(file, d) => { updateSearch({file, d, read: undefined, source_commit: undefined}); if (d != null) canvasRef.current?.panToDistrict(d); else if (file) { const i = doc?.F.indexOf(file) ?? -1; if (i >= 0) canvasRef.current?.panTo(i); } }} /> : <button className="impact-launch" onClick={() => updateSearch({compare: true})}>Compare commits</button>;
@@ -1128,7 +1130,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   const sourceRepository = otherSnapshot && snapshot ? repositoryId : undefined;
   const sourceOwner = sourceRepository ? "personal" : readOwner;
   const sourceRepo = sourceRepository ?? readRepo;
-  const sourceReader = search.read && search.file ? <SourceReader key={JSON.stringify([sourceOwner, sourceRepo, sourceCommit, search.file, search.line, search.end])} modal={narrow} owner={sourceOwner} repo={sourceRepo} repositoryLabel={repositoryLabel} path={search.file} commit={sourceCommit} start={search.line} end={search.end} onClose={closeSource} /> : null;
+  const sourceReader = search.read && search.file ? <Suspense fallback={null}><SourceReader key={JSON.stringify([sourceOwner, sourceRepo, sourceCommit, search.file, search.line, search.end])} modal={narrow} owner={sourceOwner} repo={sourceRepo} repositoryLabel={repositoryLabel} path={search.file} commit={sourceCommit} start={search.line} end={search.end} onClose={closeSource} /></Suspense> : null;
   const sourceAction = !search.read && sel != null && (!search.compare || search.lens_compare) ? <button ref={sourceActionRef} className={`source-action${narrow ? " source-action-sheet" : ""}`} onClick={openSource}>Read selected source</button> : null;
 
   const mapInsets = search.compare
@@ -1217,7 +1219,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
             top: `calc(${early.detailPending || early.detailFailed ? 72 : 122}px + var(--map-safe-top))` }}>
           <DetailStatusNote pending={early.detailPending} failed={early.detailFailed} narrow mapLeft={mapLeft} inline />
           {wholeNote}
-          <SnapshotFreshnessNote owner={readOwner} repo={readRepo} commit={indexedCommit} narrow mapLeft={mapLeft} inline />
+          <SnapshotFreshnessNote owner={readOwner} repo={readRepo} commit={indexedCommit} immutable={source === "static"} narrow mapLeft={mapLeft} inline />
         </div>
         {!search.lens_compare && comparisonChrome}
         <PhoneChrome
@@ -1406,7 +1408,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       >
         <DetailStatusNote pending={early.detailPending} failed={early.detailFailed} narrow={false} inline />
         {wholeNote}
-          <SnapshotFreshnessNote owner={readOwner} repo={readRepo} commit={indexedCommit} narrow={false} inline />
+          <SnapshotFreshnessNote owner={readOwner} repo={readRepo} commit={indexedCommit} immutable={source === "static"} narrow={false} inline />
       </div>
       {comparisonChrome}
       {!narrow && sourceAction}
