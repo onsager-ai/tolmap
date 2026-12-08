@@ -131,6 +131,84 @@ async fn malformed_personal_map_query_returns_json_api_error() {
 }
 
 #[tokio::test]
+async fn snapshot_symbols_support_file_scoped_cards_and_immutable_cache() {
+    let (dir, app, state) = setup();
+    repo(&state.library.store, &dir.path().join("missing-checkout"));
+    publish(&state.library.store, dir.path(), "cards");
+    let symbols_path = dir
+        .path()
+        .join("repositories/repo-id/snapshots/cards/symbols/0.json");
+    std::fs::write(
+        &symbols_path,
+        r#"{
+            "district": 0,
+            "files": [4, 7],
+            "symbol_indices": [10, 11, 12],
+            "symbols": [
+                [4, "Parent", 0, 1, 2, -1, 2, false],
+                [4, "Child", 1, 2, 3, 0, 1, false],
+                [7, "Other", 1, 1, 2, -1, 1, false]
+            ],
+            "edges": [[0, 1, 2, 1], [1, 1, 2, 1]],
+            "kinds": ["function"],
+            "module_code_lines": {"4": 2, "7": 3},
+            "coverage": {"calls_total": 0, "calls_resolved": 0, "unresolved": {}},
+            "symbol_rings": [null, [[1, 2]], null],
+            "module_rings": {"4": [[1, 2]], "7": [[3, 4]]},
+            "header_rings": {"4": [[5, 6]], "7": [[7, 8]]}
+        }"#,
+    )
+    .unwrap();
+
+    let base = "/api/maps/snapshot/cards/symbols?district=0";
+    let (status, full) = request(&app, "GET", base, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, filtered) = request(&app, "GET", &format!("{base}&files=4&view=cards"), "").await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    let filtered_json: serde_json::Value = serde_json::from_str(&filtered).unwrap();
+    assert_eq!(filtered_json["files"], serde_json::json!([4]));
+    assert_eq!(filtered_json["symbols"].as_array().unwrap().len(), 2);
+    assert_eq!(filtered_json["edges"], serde_json::json!([]));
+    assert!(filtered.len() < full.len());
+
+    for invalid in [
+        format!("{base}&files=x"),
+        format!("{base}&files=4,,7"),
+        format!(
+            "{base}&files={}",
+            (0..257).map(|_| "1").collect::<Vec<_>>().join(",")
+        ),
+        format!("{base}&view=unknown"),
+    ] {
+        assert_eq!(
+            request(&app, "GET", &invalid, "").await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    for path in [
+        "/api/maps/snapshot/cards/query?kind=district&district=0",
+        base,
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("host", "localhost:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers()["cache-control"],
+            "private, max-age=3600, immutable"
+        );
+    }
+}
+
+#[tokio::test]
 async fn legacy_queries_are_pinned_and_cannot_open_symlinked_artifacts() {
     use std::os::unix::fs::symlink;
 
