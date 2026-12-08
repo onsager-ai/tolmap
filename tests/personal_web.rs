@@ -142,19 +142,20 @@ async fn snapshot_symbols_support_file_scoped_cards_and_immutable_cache() {
         &symbols_path,
         r#"{
             "district": 0,
-            "files": [4, 7],
-            "symbol_indices": [10, 11, 12],
+            "files": [1, 7],
+            "symbol_indices": [10, 11, 12, 13],
             "symbols": [
-                [4, "Parent", 0, 1, 2, -1, 2, false],
-                [4, "Child", 1, 2, 3, 10, 1, false],
-                [7, "Other", 1, 1, 2, -1, 1, false]
+                [1, "Parent", 0, 1, 2, -1, 2, false],
+                [1, "Child", 1, 2, 3, 10, 1, false],
+                [7, "Other", 1, 1, 2, -1, 1, false],
+                [9, "Remote", 1, 1, 2, -1, 1, false]
             ],
-            "edges": [[10, 11, 2, 1], [11, 12, 2, 1]],
+            "edges": [[10, 11, 2, 1], [11, 12, 2, 1], [10, 12, 2, 1], [10, 13, 2, 1]],
             "kinds": ["function"],
-            "module_code_lines": {"4": 2, "7": 3},
+            "module_code_lines": {"1": 2, "7": 3},
             "coverage": {"calls_total": 0, "calls_resolved": 0, "unresolved": {}},
-            "symbol_rings": [null, [[1, 2]], null],
-            "module_rings": {"4": [[1, 2]], "7": [[3, 4]]},
+            "symbol_rings": [null, [[1, 2]], null, null],
+            "module_rings": {"1": [[1, 2]], "7": [[3, 4]]},
             "header_rings": {"10": [[5, 6]], "11": [[6, 7]], "12": [[7, 8]]}
         }"#,
     )
@@ -163,10 +164,10 @@ async fn snapshot_symbols_support_file_scoped_cards_and_immutable_cache() {
     let base = "/api/maps/snapshot/cards/symbols?district=0";
     let (status, full) = request(&app, "GET", base, "").await;
     assert_eq!(status, StatusCode::OK);
-    let (status, filtered) = request(&app, "GET", &format!("{base}&files=4&view=cards"), "").await;
+    let (status, filtered) = request(&app, "GET", &format!("{base}&files=1&view=cards"), "").await;
     assert_eq!(status, StatusCode::OK, "{filtered}");
     let filtered_json: serde_json::Value = serde_json::from_str(&filtered).unwrap();
-    assert_eq!(filtered_json["files"], serde_json::json!([4]));
+    assert_eq!(filtered_json["files"], serde_json::json!([1]));
     assert_eq!(filtered_json["symbols"].as_array().unwrap().len(), 2);
     assert_eq!(filtered_json["symbols"][1][5], 10);
     assert_eq!(filtered_json["edges"], serde_json::json!([]));
@@ -181,16 +182,90 @@ async fn snapshot_symbols_support_file_scoped_cards_and_immutable_cache() {
     );
     assert!(filtered.len() < full.len());
 
-    let (status, scoped) = request(&app, "GET", &format!("{base}&files=4"), "").await;
+    let (status, scoped) = request(&app, "GET", &format!("{base}&files=1"), "").await;
     assert_eq!(status, StatusCode::OK);
     let scoped_json: serde_json::Value = serde_json::from_str(&scoped).unwrap();
     assert_eq!(scoped_json["symbols"][1][5], 10);
     assert_eq!(scoped_json["edges"], serde_json::json!([[10, 11, 2, 1]]));
     assert_eq!(scoped_json["header_rings"].as_object().unwrap().len(), 2);
 
+    let top_cards_path = format!("{base}&files=1&view=cards&depth=top");
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&top_cards_path)
+                .header("host", "localhost:8787")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["cache-control"],
+        "private, max-age=3600, immutable"
+    );
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let top_cards: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(top_cards["files"], serde_json::json!([1]));
+    assert_eq!(top_cards["symbol_indices"], serde_json::json!([10]));
+    assert_eq!(
+        top_cards["symbols"],
+        serde_json::json!([[1, "Parent", 0, 1, 2, -1, 2, false]])
+    );
+    assert_eq!(top_cards["symbol_rings"], serde_json::json!([null]));
+    assert_eq!(top_cards["header_rings"], serde_json::json!({}));
+    assert_eq!(top_cards["edges"], serde_json::json!([]));
+    let (status, repeated) = request(&app, "GET", &top_cards_path, "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(repeated.as_bytes(), body.as_ref());
+
+    let (status, top) = request(&app, "GET", &format!("{base}&depth=top"), "").await;
+    assert_eq!(status, StatusCode::OK);
+    let top: serde_json::Value = serde_json::from_str(&top).unwrap();
+    assert_eq!(top["files"], serde_json::json!([1, 7]));
+    assert_eq!(top["symbol_indices"], serde_json::json!([10, 12, 13]));
+    assert_eq!(
+        top["edges"],
+        serde_json::json!([[10, 12, 2, 1], [10, 13, 2, 1]])
+    );
+
+    let personal_path = "/api/maps/personal/repo-id/symbols?district=0&view=cards";
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(personal_path)
+                .header("host", "localhost:8787")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "private, no-store");
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let unscoped_cards: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        unscoped_cards["symbol_indices"],
+        serde_json::json!([10, 11, 12])
+    );
+
+    let (status, invalid_depth) = request(&app, "GET", &format!("{base}&depth=bogus"), "").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let invalid_depth: serde_json::Value = serde_json::from_str(&invalid_depth).unwrap();
+    assert_eq!(invalid_depth["message"], "unsupported symbols depth");
+
+    std::fs::write(&symbols_path, full.replace("Parent", "Updated parent")).unwrap();
+    let (status, updated) = request(&app, "GET", &top_cards_path, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let updated: serde_json::Value = serde_json::from_str(&updated).unwrap();
+    assert_eq!(updated["symbols"][0][1], "Updated parent");
+
     for invalid in [
         format!("{base}&files=x"),
-        format!("{base}&files=4,,7"),
+        format!("{base}&files=1,,7"),
         format!(
             "{base}&files={}",
             (0..257).map(|_| "1").collect::<Vec<_>>().join(",")
