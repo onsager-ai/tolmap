@@ -89,14 +89,14 @@ impl DistrictSymbols {
                 rings
                     .iter()
                     .filter(|(file, _)| requested_files.contains(file))
-                    .map(|(&sym_idx, rings)| (sym_idx, rings.clone()))
+                    .map(|(&file, rings)| (file, rings.clone()))
                     .collect()
             }),
             header_rings: self.header_rings.as_ref().map(|rings| {
                 rings
                     .iter()
                     .filter(|(sym_idx, _)| kept_globals.contains(sym_idx))
-                    .map(|(&file, rings)| (file, rings.clone()))
+                    .map(|(&sym_idx, rings)| (sym_idx, rings.clone()))
                     .collect()
             }),
         })
