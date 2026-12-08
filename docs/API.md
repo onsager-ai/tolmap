@@ -111,7 +111,8 @@ access includes private source and credential-backed management.
 The personal viewer uses `GET /api/maps/{owner}/{id}/query` for three operations.
 The response has a `kind` and a matching `data` value defined by the Rust
 `MapPiece` schema. Each response includes `x-tolmap-snapshot`,
-`x-tolmap-repository-id`, and `x-tolmap-commit` and uses `Cache-Control: no-store`.
+`x-tolmap-repository-id`, and `x-tolmap-commit` and uses `Cache-Control: private, no-store`. Eligible responses negotiate Brotli,
+gzip, or identity and vary by `Accept-Encoding`.
 
 - `kind=overview` returns district outlines, names, aggregate roads, landmark
   summaries, precomputed folder and bridge facts, coverage, and the original
