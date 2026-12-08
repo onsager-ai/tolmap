@@ -8,16 +8,32 @@ import { layoutProfile, type LayoutProfile } from "@/map/layoutProfile";
 // keyboard and pinch zoom shrink the visual viewport, and neither should
 // swap the page's layout under a person typing in search.
 
-function subscribe(cb: () => void) {
-  window.addEventListener("resize", cb);
-  window.addEventListener("orientationchange", cb);
-  return () => {
-    window.removeEventListener("resize", cb);
-    window.removeEventListener("orientationchange", cb);
-  };
+function readProfile(): LayoutProfile {
+  return typeof window === "undefined" ? "desktop" : layoutProfile(window.innerWidth, window.innerHeight);
 }
+
+let current = readProfile();
+const listeners = new Set<() => void>();
+
+function updateProfile() {
+  const next = readProfile();
+  if (next === current) return;
+  current = next;
+  for (const listener of listeners) listener();
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("resize", updateProfile);
+  window.addEventListener("orientationchange", updateProfile);
+}
+
+function subscribe(cb: () => void) {
+  listeners.add(cb);
+  return () => { listeners.delete(cb); };
+}
+
 function getSnapshot(): LayoutProfile {
-  return layoutProfile(window.innerWidth, window.innerHeight);
+  return current;
 }
 
 export function useLayoutProfile(): LayoutProfile {

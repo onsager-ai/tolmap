@@ -484,6 +484,7 @@ body {
    including over exposed canvas during a zoom-out preview. */
 .map-surface {
   overflow: hidden;
+  contain: strict;
   cursor: grab;
   touch-action: none;
 }
@@ -517,11 +518,13 @@ body {
   user-select: none;
   -webkit-user-select: none;
 }
-/* Composite the SVG at its CSS box origin until the settled paint. */
-.map-svg.previewing {
-  transform-box: border-box;
+/* The HTML layer composites without relaying out the SVG root. */
+.map-layer {
+  position: absolute;
+  inset: 0;
   transform-origin: 0 0;
   will-change: transform;
+  contain: layout style;
 }
 
 /* Desktop hover (readable-overview PR, scope item 4): MapRenderer toggles

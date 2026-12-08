@@ -79,7 +79,11 @@ export function viewportRequests(
   settled: ReadonlySet<number>,
 ): ReadonlySet<number> {
   if (view.candidates == null) return wanted;
-  const priority = view.candidates.filter(id => !settled.has(id) && !(view.protected.has(id) && wanted.has(id))).slice(0, view.limit);
+  const center = view.centerDistrict;
+  const soloCenter = view.limit <= 2 && center != null && !settled.has(center) &&
+    (view.candidates.includes(center) || wanted.has(center));
+  const priority = soloCenter ? [center] : view.candidates
+    .filter(id => !settled.has(id) && !(view.protected.has(id) && wanted.has(id))).slice(0, view.limit);
   // A rapid second zoom can settle while the first batch is still in flight.
   // Unsubscribe from superseded requests so the latest view can use the
   // budget. Loaded pieces and explicit selections keep their observers.

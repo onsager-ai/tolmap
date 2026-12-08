@@ -43,10 +43,11 @@ function assemble(overview: MapOverview, districts: readonly MapDistrictDetail[]
     if (row.symbols.length) doc.S[id] = row.symbols;
   }
   for (const [id, row] of Object.entries(overview.files)) add(Number(id), row);
-  const edges = new Map<string, [number, number]>();
+  const edges = new Map<number, [number, number]>();
   for (const district of districts) {
     for (const [id, row] of Object.entries(district.files)) add(Number(id), row);
-    for (const edge of district.edges) edges.set(edge.join(":"), edge);
+    // File IDs are below file_count; the pair stays exact at the 100,000-file cap.
+    for (const edge of district.edges) edges.set(edge[0] * overview.file_count + edge[1], edge);
     Object.assign(doc.U, district.uses);
     Object.assign(doc.neighbourhoods!, district.neighbourhoods);
   }

@@ -1,12 +1,12 @@
 import type { DistrictSummary } from "@bindings/DistrictSummary";
-import { useEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import type { CatalogueEntry, MapDocument } from "@/types";
 import type { Layer } from "@/map/constants";
-import { CH, CX_, districtColor, ramp } from "@/map/geometry";
-import { displayLanguage, layerOverviewHeadline } from "@/map/layerOverview";
-import { buildDistrictIndexRow, districtIndexDistrictIds } from "@/map/districtIndex";
-import type { PackageGrouping, PackageLayout } from "@/map/packageLayout";
+import { districtColor } from "@/map/geometry";
+import { displayLanguage, formatInteger, layerOverviewHeadline } from "@/map/layerOverview";
+import { buildDistrictIndexRow, districtIndexDistrictIds, type DistrictIndexRow } from "@/map/districtIndex";
+import { EMPTY_PACKAGE_LAYOUT, type PackageGrouping, type PackageLayout } from "@/map/packageLayout";
 import {
   COMMAND_BAR_HEIGHT_PX,
   COMMAND_BAR_TOP_PX,
@@ -122,7 +122,7 @@ function InfoIcon() {
 
 export interface DesktopChromeProps {
   catalogue: CatalogueEntry[] | undefined;
-  doc: MapDocument;
+  overviewDoc: MapDocument;
   mapPath?: string;
   repoSlug: string;
   repoLabel: string;
@@ -150,13 +150,13 @@ export interface DesktopChromeProps {
 }
 
 /** Full-bleed desktop/tablet command bar, actions, dialogs and map controls. */
-export function DesktopChrome(p: DesktopChromeProps) {
+export const DesktopChrome = memo(function DesktopChrome(p: DesktopChromeProps) {
   const openAddRepository = useAddRepository();
   const navigate = useNavigate();
   const [menuOpen, setMenuOpen] = useState(false);
   const repoButtonRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const menuRows = useMemo(() => repoRows(p.catalogue, p.doc, p.repoSlug), [p.catalogue, p.doc, p.repoSlug]);
+  const menuRows = useMemo(() => repoRows(p.catalogue, p.overviewDoc, p.repoSlug), [p.catalogue, p.overviewDoc, p.repoSlug]);
   const [themeChoice, setThemeChoice] = useThemeChoice();
   const commands = useMemo<SearchCommandDefinition[]>(() => [
     // §5.1's commands, each with the §5.2 key that does the same thing shown
@@ -449,7 +449,7 @@ export function DesktopChrome(p: DesktopChromeProps) {
       {p.searchOpen && (
         <div ref={searchPopoverRef} data-desktop-search-shell className="absolute inset-0 z-[70]">
           <SearchBox
-            doc={p.doc}
+            doc={p.overviewDoc}
             mapPath={p.mapPath}
             onPick={p.onSearchPick}
             onCommand={runCommand}
@@ -480,7 +480,7 @@ export function DesktopChrome(p: DesktopChromeProps) {
       />
     </>
   );
-}
+});
 
 function KeyboardDialog({ onClose, touch }: { onClose(): void; touch: boolean }) {
   const rootRef = useRef<HTMLElement>(null);
@@ -548,7 +548,7 @@ export interface DesktopPanelProps {
   /** Issue #248: the lens walkthrough card, above the stop's card. */
   walkthrough?: ReactNode;
   lenses?: ReactNode;
-  doc: MapDocument;
+  overviewDoc: MapDocument;
   mapContext: string;
   summaries?: Record<number, DistrictSummary>;
   repoLabel: string;
@@ -576,34 +576,25 @@ export interface DesktopPanelProps {
   cardProps: ComponentProps<typeof SelectionCard>;
 }
 
-export function DesktopPanel(p: DesktopPanelProps) {
+export const DesktopPanel = memo(function DesktopPanel(p: DesktopPanelProps) {
   const panelRef = useRef<HTMLElement>(null);
   const [districtFoldersExpanded, setDistrictFoldersExpanded] = useState(false);
   const [districtFilesExpanded, setDistrictFilesExpanded] = useState(false);
-  const crumbs = desktopPanelCrumbs(p.views, p.doc, p.repoLabel);
+  const crumbs = desktopPanelCrumbs(p.views, p.cardProps.doc, p.repoLabel);
   const top = p.views[p.views.length - 1] ?? { type: "overview" as const };
-  const layerOverview = useLayerOverview(p.doc, p.packageGrouping);
+  const { overviewDoc } = p;
+  const layerOverview = useLayerOverview(overviewDoc, p.packageGrouping, p.layer);
   const onHighlightDistrictsRef = useRef(p.onHighlightDistricts);
   onHighlightDistrictsRef.current = p.onHighlightDistricts;
+  // Streamed rows already have their folder and landmark summaries in the overview.
+  const indexLayout = p.summaries ? EMPTY_PACKAGE_LAYOUT : p.packageLayout;
   const indexRows = useMemo(() => {
-    const ids = districtIndexDistrictIds(p.doc).sort((a, b) =>
-      p.doc.districts[String(b)].size - p.doc.districts[String(a)].size || a - b,
+    if (p.layer !== "d") return [];
+    const ids = districtIndexDistrictIds(overviewDoc).sort((a, b) =>
+      overviewDoc.districts[b].size - overviewDoc.districts[a].size || a - b,
     );
-    return ids.map((id) => buildDistrictIndexRow(p.doc, p.packageLayout, id, p.summaries?.[id]));
-  }, [p.doc, p.packageLayout, p.summaries]);
-  const filesByDistrict = useMemo(() => {
-    const files = new Map<number, number[]>();
-    p.doc.N.forEach((row, index) => {
-      const ids = files.get(row[0]) ?? [];
-      ids.push(index);
-      files.set(row[0], ids);
-    });
-    return files;
-  }, [p.doc]);
-  const [maxCh, maxCx] = useMemo(() => [
-    p.doc.N.reduce((max, row) => Math.max(max, row[5]), 1),
-    p.doc.N.reduce((max, row) => Math.max(max, row[4]), 1),
-  ], [p.doc]);
+    return ids.map(id => buildDistrictIndexRow(overviewDoc, indexLayout, id, p.summaries?.[id]));
+  }, [overviewDoc, indexLayout, p.summaries, p.layer]);
 
   useEffect(() => {
     const panel = panelRef.current;
@@ -619,29 +610,9 @@ export function DesktopPanel(p: DesktopPanelProps) {
 
   useEffect(() => {
     onHighlightDistrictsRef.current(null);
-  }, [p.layer, p.doc]);
+  }, [p.layer, overviewDoc]);
 
-  const colorForDistrict = (district: number): string => {
-    const members = filesByDistrict.get(district) ?? [];
-    if (p.layer === "d") return districtColor(p.doc, district);
-    if (p.layer === "c" || p.layer === "x") {
-      const values = members.map((index) => p.layer === "c" ? CH(p.doc, index) : CX_(p.doc, index)).sort((a, b) => a - b);
-      if (values.length === 0) return "var(--dim)";
-      // The median is a value in the map document, matching the one colour
-      // used to summarize this district's current file layer in the row.
-      const middle = values[Math.floor((values.length - 1) / 2)];
-      return ramp(middle / (p.layer === "c" ? maxCh : maxCx));
-    }
-    const colors = new Map<string, number>();
-    for (const index of members) {
-      const color = p.packageGrouping.fileColors[index];
-      colors.set(color, (colors.get(color) ?? 0) + 1);
-    }
-    return [...colors.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0] ?? "var(--dim)";
-  };
-
-  const rowColor = (district: number) => colorForDistrict(district);
-  const filesWithoutLinks = filesWithoutLinksLabel(p.doc.coverage);
+  const filesWithoutLinks = filesWithoutLinksLabel(overviewDoc.coverage);
 
   return (
     <>
@@ -719,7 +690,7 @@ export function DesktopPanel(p: DesktopPanelProps) {
             <PanelIcon size={17} />
           </button>
         </div>
-        <div key={`${top.type}-${JSON.stringify(top)}`} data-panel-content data-selection-panel={top.type === "overview" ? undefined : ""} className="min-h-0 overflow-y-auto px-4 pb-4 pt-1 [overscroll-behavior:contain] panel-enter" style={{ scrollbarWidth: "thin" }}>
+        <div key={top.type} data-panel-content data-selection-panel={top.type === "overview" ? undefined : ""} className="min-h-0 overflow-y-auto px-4 pb-4 pt-1 [overscroll-behavior:contain] panel-enter" style={{ scrollbarWidth: "thin" }}>
           {(top.type === "overview" || top.type === "file" || top.type === "symbol") && p.walkthrough}
           {top.type === "overview" && p.lenses}
           {top.type === "overview" && p.cardProps.detailStatus ? <SelectionCard {...p.cardProps} desktopPanel /> : top.type === "overview" ? (
@@ -733,7 +704,7 @@ export function DesktopPanel(p: DesktopPanelProps) {
                     <HeadlineText text={layerOverviewHeadline(layerOverview, "d").primary} />
                   </h2>
                   <p className="mt-1.5 flex flex-wrap items-center gap-x-1 text-meta leading-[1.45] text-[var(--dim)]">
-                    modularity <span className="font-mono">{p.doc.q.toFixed(3)}</span> ·
+                    modularity <span className="font-mono">{overviewDoc.q.toFixed(3)}</span> ·
                     <button type="button" data-open-map-quality onClick={p.onOpenQuality} className="inline-flex items-center gap-1 rounded px-0.5 hover:text-[var(--on)]" aria-label={`${filesWithoutLinks}. Open map quality`}>
                       <span data-unconnected-count>{filesWithoutLinks}</span><InfoIcon />
                     </button>
@@ -749,25 +720,7 @@ export function DesktopPanel(p: DesktopPanelProps) {
                     </div>
                   </div>
                   {p.indexTab === "districts" ? (
-                    <div className="-mx-2 mt-1 flex flex-col gap-px" data-district-index>
-                      {indexRows.map((row) => {
-                        const keyFile = row.keyFiles[0];
-                        return (
-                          <button key={row.d} type="button" data-district-index-row={row.d} data-panel-district={row.d} onMouseEnter={() => p.onHighlightDistricts([row.d])} onMouseLeave={() => p.onHighlightDistricts(null)} onFocus={() => p.onHighlightDistricts([row.d])} onBlur={() => p.onHighlightDistricts(null)} onClick={() => { p.onHighlightDistricts(null); p.onSelectDistrict(row.d); }} className="flex h-[50px] min-h-[50px] w-full shrink-0 items-center gap-2.5 rounded-[10px] px-2.5 py-1.5 text-left hover:bg-[var(--chrome-hover)] outline-none focus-visible:bg-[color-mix(in_srgb,var(--accent)_12%,transparent)]">
-                            <i aria-hidden="true" className="h-2.5 w-2.5 shrink-0 rounded-[3px]" style={{ background: rowColor(row.d) }} />
-                            <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                              <span className="truncate text-small font-semibold">{row.name}</span>
-                              <span className="flex min-w-0 items-center gap-1 text-meta text-[var(--dim)]">
-                                {row.mostly && <span className="min-w-0 truncate">mostly <span className="font-mono">{row.mostly}</span></span>}
-                                {row.mostly && keyFile && <span className="shrink-0">·</span>}
-                                {keyFile && <span data-district-index-key-file={keyFile.file} className="shrink-0 truncate font-mono">{p.doc.F[keyFile.file]?.split("/").pop()}</span>}
-                              </span>
-                            </span>
-                            <span className="shrink-0 font-mono text-meta text-[var(--dim)]">{row.size.toLocaleString("en-US")}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
+                    <DesktopDistrictRows doc={overviewDoc} rows={indexRows} onHighlight={p.onHighlightDistricts} onSelect={p.onSelectDistrict} />
                   ) : (
                     <div className="px-1" data-folder-tab>
                       <FolderBody layout={p.packageLayout} activeDirectory={p.activeDirectory} onSelectDirectory={p.onSelectDirectory} touchTargets={p.touch} />
@@ -779,7 +732,7 @@ export function DesktopPanel(p: DesktopPanelProps) {
                   <LayerOverviewHeadline overview={layerOverview} layer={p.layer} className={DESKTOP_HEADLINE} />
                   <div className="mt-4">
                     <LayerOverviewIndex
-                      doc={p.doc}
+                      doc={overviewDoc}
                       overview={layerOverview}
                       layer={p.layer}
                       touch={p.touch}
@@ -831,7 +784,36 @@ export function DesktopPanel(p: DesktopPanelProps) {
       />
     </>
   );
-}
+});
+
+const DesktopDistrictRows = memo(function DesktopDistrictRows({ doc, rows, onHighlight, onSelect }: {
+  doc: MapDocument;
+  rows: readonly DistrictIndexRow[];
+  onHighlight(districts: readonly number[] | null): void;
+  onSelect(district: number): void;
+}) {
+  return (
+    <div className="-mx-2 mt-1 flex flex-col gap-px" data-district-index>
+      {rows.map(row => {
+        const keyFile = row.keyFiles[0];
+        return (
+          <button key={row.d} type="button" data-district-index-row={row.d} data-panel-district={row.d} onMouseEnter={() => onHighlight([row.d])} onMouseLeave={() => onHighlight(null)} onFocus={() => onHighlight([row.d])} onBlur={() => onHighlight(null)} onClick={() => { onHighlight(null); onSelect(row.d); }} className="flex h-[50px] min-h-[50px] w-full shrink-0 items-center gap-2.5 rounded-[10px] px-2.5 py-1.5 text-left hover:bg-[var(--chrome-hover)] outline-none focus-visible:bg-[color-mix(in_srgb,var(--accent)_12%,transparent)]">
+            <i aria-hidden="true" className="h-2.5 w-2.5 shrink-0 rounded-[3px]" style={{ background: districtColor(doc, row.d) }} />
+            <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <span className="truncate text-small font-semibold">{row.name}</span>
+              <span className="flex min-w-0 items-center gap-1 text-meta text-[var(--dim)]">
+                {row.mostly && <span className="min-w-0 truncate">mostly <span className="font-mono">{row.mostly}</span></span>}
+                {row.mostly && keyFile && <span className="shrink-0">·</span>}
+                {keyFile && <span data-district-index-key-file={keyFile.file} className="shrink-0 truncate font-mono">{doc.F[keyFile.file]?.split("/").pop()}</span>}
+              </span>
+            </span>
+            <span className="shrink-0 font-mono text-meta text-[var(--dim)]">{formatInteger(row.size)}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+});
 
 function DesktopLegend({
   layer,

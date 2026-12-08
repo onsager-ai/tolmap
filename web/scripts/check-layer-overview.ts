@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Pure checks for the map-document overview calculations on each layer.
 
-import { buildLayerOverview, CHURN_HISTORY_WINDOW_COMMITS, LAYER_OVERVIEW_FILE_LIMIT, LAYER_OVERVIEW_MIN_DISTRICT_FILES, layerOverviewHeadline } from "../src/map/layerOverview";
+import { buildLayerOverview, CHURN_HISTORY_WINDOW_COMMITS, formatInteger, LAYER_OVERVIEW_FILE_LIMIT, LAYER_OVERVIEW_MIN_DISTRICT_FILES, layerOverviewHeadline } from "../src/map/layerOverview";
 import { districtIndexDistrictIds } from "../src/map/districtIndex";
 import type { PackageGrouping } from "../src/map/packageLayout";
 import type { MapDocument } from "../src/types";
@@ -89,6 +89,15 @@ const grouping: PackageGrouping = {
 };
 
 const overview = buildLayerOverview(doc, grouping);
+const districtOnly = buildLayerOverview({
+  ...doc,
+  get N(): MapDocument["N"] { throw new Error("district overview must not scan file metrics"); },
+}, grouping, "d");
+report(eq(districtOnly.district, overview.district), "district-only counts match the full overview");
+for (const [value, expected] of [[0, "0"], [999, "999"], [1_000, "1,000"], [7_899, "7,899"], [1_234_567, "1,234,567"]] as const) {
+  report(formatInteger(value) === expected, `formats ${value} with en-US integer grouping`);
+}
+
 report(overview.district.mainlandDistricts === 3 && overview.district.islandDistricts === 0 && overview.district.files === 6, "District keeps its current district and file counts", overview.district);
 report(overview.churn.windowCommits === CHURN_HISTORY_WINDOW_COMMITS && overview.churn.windowCommits === 4000, "Churn names the indexer's 4,000 non-merge commit window", overview.churn.windowCommits);
 report(overview.churn.knownFiles === 5 && overview.churn.fileCommitTouches === 16, "missing churn is excluded while per-file commit counts remain exact", overview.churn);

@@ -169,7 +169,7 @@ export function getServiceDistrictSymbols(
   district: number,
   commit?: string,
   signal?: AbortSignal,
-  options: { files?: readonly number[]; view?: "cards" } = {},
+  options: { files?: readonly number[]; view?: "cards"; depth?: "top" } = {},
 ): Promise<DistrictSymbols> {
   const qs = new URLSearchParams({ district: String(district) });
   if (commit) qs.set("commit", commit);
@@ -178,6 +178,7 @@ export function getServiceDistrictSymbols(
     qs.set("files", files.join(","));
   }
   if (options.view) qs.set("view", options.view);
+  if (options.depth) qs.set("depth", options.depth);
   return requestTracked<DistrictSymbols>(
     `/maps/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/symbols?${qs}`,
     `symbols:${owner}/${repo}:${district}${options.view === "cards" ? ":cards" : ""}`,
