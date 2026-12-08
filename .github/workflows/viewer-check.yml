@@ -65,6 +65,15 @@ jobs:
           done
           cat mock-api.log vite.log
           exit 1
+      - name: Fetch the pinned shared bottom-sheet check
+        if: matrix.revision == 'head'
+        run: |
+          pin=6a5f797cee9173cbd4c41b4d1f631a07807852e1
+          sheet_checker="$RUNNER_TEMP/bottom-sheet.mjs"
+          curl --fail --silent --show-error --location \
+            "https://raw.githubusercontent.com/onsager-ai/onsager/$pin/checks/ui/bottom-sheet.mjs" --output "$sheet_checker"
+          printf '%s  %s\n' d7d3d0ff773aed1fb4a63e1b48acba25f55ecf145d1709f82fd772528437d45c "$sheet_checker" | sha256sum --check
+          echo "TOLMAP_BOTTOM_SHEET_CHECK=$sheet_checker" >> "$GITHUB_ENV"
       - name: Capture matched routes
         env:
           REVISION: ${{ matrix.revision }}
