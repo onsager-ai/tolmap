@@ -17,9 +17,9 @@ export function FreshnessStatus({ value }: { value: SnapshotFreshness }) {
   }
   return <div role="status" data-snapshot-state={value.state}>
     <span>{indexed ? `Viewing ${indexed}. ` : "No complete snapshot. "}</span>
-    {value.state === "queued" && <span>{requested} is queued. The saved snapshot stays available.</span>}
-    {value.state === "indexing" && <span>Indexing {requested}. The saved snapshot stays available.</span>}
-    {value.state === "failed" && <span>Indexing {requested} failed. {value.failure_reason} </span>}
+    {value.state === "queued" && <span>Indexing is queued. The saved snapshot stays available.</span>}
+    {value.state === "indexing" && <span>Indexing is in progress. The saved snapshot stays available.</span>}
+    {value.state === "failed" && <span>Indexing failed. {value.failure_reason} </span>}
     {value.state === "stale" && <span>{requested ? `Current revision ${requested} differs. ` : "Checkout revision unavailable. "}{behind == null
       ? "Commits behind unknown. "
       : `${behind} ${behind === 1 ? "commit" : "commits"} behind. `}</span>}
@@ -39,7 +39,8 @@ export function SnapshotFreshnessNote({ owner, repo, commit, immutable = false, 
     queryFn: () => getSnapshotFreshness(owner, repo, commit!),
     enabled: !!commit && !immutable,
     retry: false,
-    staleTime: pinned ? Infinity : 0,
+    staleTime: pinned ? 15_000 : 0,
+    refetchOnMount: "always",
     refetchInterval: ({ state: { data, error } }) => {
       if (error instanceof ApiRequestError && error.status === 404) return false;
       return data?.state === "queued" || data?.state === "indexing" ? 5000 : false;

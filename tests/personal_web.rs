@@ -417,6 +417,51 @@ async fn legacy_queries_are_pinned_and_cannot_open_symlinked_artifacts() {
 }
 
 #[tokio::test]
+async fn saved_map_artifacts_remain_readable_when_live_github_probe_is_unavailable() {
+    let (dir, app, state) = setup();
+    let repository = Repository {
+        id: "repo-id".into(),
+        name: "example".into(),
+        kind: "github".into(),
+        location: "tolmap-probe-unavailable.invalid/example/repo".into(),
+        observed_head: None,
+        observed_at: None,
+    };
+    state.library.store.register(&repository).unwrap();
+    publish(&state.library.store, dir.path(), "offline");
+
+    let (status, map) = request(&app, "GET", "/api/maps/snapshot/offline", "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(map.contains("httpx/_client.py"));
+
+    let (status, freshness) = request(
+        &app,
+        "GET",
+        &format!(
+            "/api/maps/snapshot/offline/freshness?commit={}",
+            "a".repeat(40)
+        ),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{freshness}");
+    let freshness: serde_json::Value = serde_json::from_str(&freshness).unwrap();
+    assert_eq!(freshness["state"], "unknown");
+    assert!(freshness["requested_commit"].is_null());
+
+    let (status, piece) = request(
+        &app,
+        "GET",
+        "/api/maps/snapshot/offline/query?kind=search&q=httpx%2F_client.py",
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{piece}");
+    let piece: serde_json::Value = serde_json::from_str(&piece).unwrap();
+    assert_eq!(piece["data"][0]["path"], "httpx/_client.py");
+}
+
+#[tokio::test]
 async fn malformed_personal_index_bodies_return_json_api_errors() {
     let (_dir, app, _state) = setup();
 
