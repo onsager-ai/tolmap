@@ -49,7 +49,7 @@
     align-self: center;
     flex: none;
     width: 72px;
-    height: 16px;
+    height: 28px;
     touch-action: none;
   }
   .add-repository-handle span { width: 36px; height: 4px; border-radius: 999px; background: var(--grabber); }
