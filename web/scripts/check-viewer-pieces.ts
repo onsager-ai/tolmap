@@ -48,10 +48,9 @@ assert.equal(hitTestFootprint(footprints, index, 0.000005, 0.000005), 0, "smalle
 assert.equal(hitTestFootprint(footprints, index, 1, 1), 1, "large footprints remain tappable");
 assert.equal(hitTestFootprint(footprints, index, 0.000015, 0.000005, 0.001), 1, "a fringe hit never beats an exact hit");
 
-const fractionalRing: [number, number][] = [[1.234567891, -2.567890123], [64.99999, 3], [-7.54, 0.16]];
-const roundedRing = "M1.2 -2.6L65.0 3.0L-7.5 0.2Z";
-assert.equal(worldRingPath(fractionalRing), roundedRing);
-assert.equal(worldRingPath(fractionalRing.map(([x, y]) => [x, y])), roundedRing);
+assert.equal(worldRingPath(rectangle([-0.012345, 0.123456, 0.000655, 0.234567])),
+  "M-0.012345 0.123456L0.000655 0.123456L0.000655 0.234567L-0.012345 0.234567Z",
+  "world paths preserve narrow parcel edges at every zoom");
 
 const reservedBoxes: LabelBox[] = [[-16, -8, 80, 16], [0, 640, 1600, 200], [0, 96, 320, 24]];
 const labelBoxes: LabelBox[] = [
@@ -239,10 +238,10 @@ assert.deepEqual([...scheduleSymbolCards({ ...readyDemand, compact: true }, cent
   [[0, { files: [3], depth: "top" }]], "compact waits for its one active batch");
 assert.deepEqual([...scheduleSymbolCards(readyDemand, new Map(), entries, failures)],
   [[0, { files: [3], depth: "top" }], [1, { files: [7], depth: "top" }]], "desktop starts two batches in center-first order");
-const arrived = receiveDistrictSymbols(partial, { ...firstCard, files: [3] }, [3]);
+const arrivedCard = receiveDistrictSymbols(partial, { ...firstCard, files: [3] }, [3]);
 assert.deepEqual([...scheduleSymbolCards({
   ...readyDemand, compact: true, districts: new Map([[0, byFile(0, 2, 3, 4)], [1, byFile(7)]]),
-}, new Map(), new Map([[0, arrived]]), failures)], [[0, { files: [4], depth: "top" }]], "new files follow a settled batch");
+}, new Map(), new Map([[0, arrivedCard]]), failures)], [[0, { files: [4], depth: "top" }]], "new files follow a settled batch");
 assert.deepEqual(scheduleSymbolCards({
   ...readyDemand, districts: new Map([[0, [cardFile(0, 0, "full"), cardFile(2, 1, "full")]]]),
 }, new Map(), new Map([[0, top]]), failures).get(0), { files: [0, 2], depth: "full" },

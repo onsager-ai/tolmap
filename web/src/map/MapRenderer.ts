@@ -130,10 +130,11 @@ type DistrictIndex = {
 };
 
 export function worldRingPath(ring: readonly [number, number][]): string {
+  // The camera scales these coordinates, and hit testing uses the original ring.
   let path = "";
   for (let i = 0; i < ring.length; i++) {
     const [x, y] = ring[i];
-    path += `${i === 0 ? "M" : "L"}${x.toFixed(1)} ${y.toFixed(1)}`;
+    path += `${i === 0 ? "M" : "L"}${x} ${y}`;
   }
   return path + "Z";
 }
