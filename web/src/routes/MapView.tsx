@@ -4,7 +4,7 @@ import { cutRoads, isDebtLens } from "@/lens/debt";
 import { LensWalkthrough, walkthroughHop, walkthroughStep } from "@/lens/LensWalkthrough";
 import type { LensTarget } from "@bindings/LensTarget";
 import { ComparisonPanel, useComparison } from "@/comparison/ComparisonPanel";
-import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Component, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useNavigate, useParams, useRouter, useSearch } from "@tanstack/react-router";
 import { useCatalogue, useMapDocument, useDistrictSymbolsMap } from "@/data/queries";
 import { usePersonalMap, usePersonalOverview } from "@/data/mapPieces";
@@ -169,6 +169,10 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
 
   // Use the registration for display and keep the route's exact snapshot for reads.
   const routeSlug = `${owner}/${repo}`;
+  const canvasKey = mapKey ?? routeSlug;
+  const mapReady = !isLoading && !isError && !!doc && !!overviewDoc;
+  const [paintedMapKey, setPaintedMapKey] = useState<string>();
+  useLayoutEffect(() => setPaintedMapKey(undefined), [canvasKey, mapReady]);
   const mapContext = (personalWeb ? snapshot : mapSha256 ?? resolvedCommit) ?? routeSlug;
   const repoSlug = repositoryId && owner === "snapshot" ? `personal/${repositoryId}` : routeSlug;
   const repositoryLabel = owner === "personal" || owner === "snapshot"
@@ -1117,7 +1121,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   if (isLoading) {
     return (
       <div role="status" data-map-progress className="flex h-full items-center justify-center bg-[var(--chrome)] text-small text-[var(--dim)]">
-        <LoadProgressIndicator progressKey={`map:${owner}/${repo}`} label={`${owner}/${repo}`} />
+        <LoadProgressIndicator progressKey={`map:${routeSlug}`} label={routeSlug} />
       </div>
     );
   }
@@ -1130,6 +1134,13 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       </div>
     );
   }
+
+  // Keep the label centered over the shell until MapCanvas paints the opening frame.
+  const startupProgress = paintedMapKey !== canvasKey && (
+    <div role="status" data-map-progress className="absolute inset-0 z-[80] flex items-center justify-center bg-[var(--chrome)] text-small text-[var(--dim)]">
+      <LoadProgressIndicator progressKey={`map:${routeSlug}`} label={routeSlug} />
+    </div>
+  );
 
   const packageDepth = Math.max(
     packageLayout.minDepth,
@@ -1261,7 +1272,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     : desktopPanelCrumbs(desktopViews, doc, repoLabel)[desktopViews.length - 1]?.label ?? "Map details";
   const mapCanvas = (
     <MapCanvas
-      key={mapKey ?? `${owner}/${repo}`}
+      key={canvasKey}
       doc={doc}
       pieces={pieces}
       impactFiles={!comparison.isFetching && !comparison.error ? comparison.data?.report.files.map(f => f.base_path ?? f.path) : undefined}
@@ -1292,6 +1303,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
         sel, selD, quality, structure?.key, activeDirectory, search.dir, search.lens, search.path, route, pathPick,
       ])}
       callbacks={{ ...rendererCallbacks, onSelectLensStop: pickLensStop }}
+      onFirstPaint={() => setPaintedMapKey(canvasKey)}
       handleRef={canvasRef}
     />
   );
@@ -1420,6 +1432,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
           onBreadcrumbRepo={clearAll}
           onBreadcrumbFile={(i) => updateSearch({ file: doc.F[i], sym: undefined, hsym: undefined, d: undefined, dir: undefined })}
         />
+        {startupProgress}
       </div>
     );
   }
@@ -1558,6 +1571,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
         packageAuto={search.depth == null}
         cardProps={cardProps}
       />
+      {startupProgress}
     </div>
   );
 }

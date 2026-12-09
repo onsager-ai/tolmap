@@ -4704,16 +4704,21 @@ async function checkClassExpandsAtShortSide(browser, base) {
   const multiplier = await pickSyntheticMultiplier(page, base, path, bigFile.file);
   const { json, classGlobal, childGlobal, className, childName } = buildSyntheticClassResponse(mapDoc, bigFile.file, multiplier);
   let routeHit = 0;
-  await page.route("**/maps/langgenius/dify.symbols/0.json", (route) => {
+  const cards = Promise.withResolvers();
+  await page.route("**/maps/langgenius/dify.symbols/0.json", async (route) => {
     routeHit++;
-    route.fulfill({ json });
+    await cards.promise;
+    await route.fulfill({ json });
   });
   await page.goto(`${base}/langgenius/dify?file=${encodeURIComponent(path)}`, { waitUntil: "domcontentloaded" });
-  await page.waitForSelector("svg.map-svg path.hit");
-  await page.waitForTimeout(900);
+  const outline = await page.waitForSelector("svg.map-svg [data-district-outlines] path.hit");
+  const footprint = await page.waitForSelector(`svg.map-svg path.hit[data-k="f:${bigFile.file}"]`);
+  cards.resolve();
   const classKey = `hs:${classGlobal}`;
   const childKey = `hs:${childGlobal}`;
   const classBoxAtFit = await page.locator(`svg.map-svg [data-k="${classKey}"]`).first().boundingBox({ timeout: 2000 }).catch(() => null);
+  const retainedGeometry = await outline.evaluate(node => node.isConnected) && await footprint.evaluate(node => node.isConnected);
+  report(classBoxAtFit != null && retainedGeometry, `${label}: symbol arrival keeps the district outline and file footprint nodes`, `routeHit=${routeHit}`);
   const initiallyCollapsed = (await page.locator(`svg.map-svg [data-k="${childKey}"]`).count()) === 0;
   console.log(`  (info) multiplier=${multiplier.toFixed(2)} routeHit=${routeHit} classBoxAtFit=${classBoxAtFit ? `${Math.round(classBoxAtFit.width)}x${Math.round(classBoxAtFit.height)}` : "MISSING"} consoleErrors=${consoleErrors.length ? JSON.stringify(consoleErrors.slice(0, 5)) : "none"}`);
   report(initiallyCollapsed, `${label}: the class starts collapsed (no member card) before zooming in`, `class=${className} member=${childName}`);
@@ -7299,6 +7304,71 @@ async function checkFullscreenFallback(browser, base, profile) {
 }
 
 
+async function checkStartupProgress(browser, base, profile) {
+  const context = await browser.newContext(profile);
+  try {
+    const page = await context.newPage();
+    await page.route("**/api/healthz", route => route.fulfill({ status: 503 }));
+    const map = Promise.withResolvers();
+    await page.route("**/maps/django/django.json", async route => {
+      await map.promise;
+      await route.continue();
+    });
+    await page.addInitScript(() => {
+      const probes = { appended: 0, measured: 0, allSides: true };
+      const isInsetProbe = node => node instanceof HTMLDivElement && node.style.position === "fixed" &&
+        node.style.visibility === "hidden" && node.style.cssText.includes("safe-area-inset-");
+      new MutationObserver(records => {
+        for (const record of records) {
+          if (record.target === document.body) for (const node of record.addedNodes) {
+            if (isInsetProbe(node)) probes.appended++;
+          }
+        }
+      }).observe(document, { childList: true, subtree: true });
+      const getStyle = window.getComputedStyle;
+      window.getComputedStyle = (element, pseudo) => {
+        if (isInsetProbe(element)) {
+          probes.measured++;
+          probes.allSides &&= ["top", "right", "bottom", "left"].every(side =>
+            element.style.padding.includes(`safe-area-inset-${side}`));
+        }
+        return getStyle.call(window, element, pseudo);
+      };
+      const startup = { firstY: null, maxShift: 0, gapFrames: 0, painted: false, probes };
+      window.startup = startup;
+      const sample = () => {
+        if (document.querySelector("svg.map-svg path.hit[data-k^='d:']")) {
+          startup.painted = true;
+          return;
+        }
+        const progress = document.querySelector("[data-map-progress]:not([data-map-progress='boot']) p");
+        if (progress?.textContent.trim() && progress.checkVisibility({ checkVisibilityCSS: true })) {
+          const y = progress.getBoundingClientRect().y;
+          startup.firstY ??= y;
+          startup.maxShift = Math.max(startup.maxShift, Math.abs(y - startup.firstY));
+        } else if (startup.firstY != null) {
+          startup.gapFrames++;
+        }
+        requestAnimationFrame(sample);
+      };
+      requestAnimationFrame(sample);
+    });
+    await page.goto(`${base}/django/django`, { waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => window.startup.firstY != null);
+    map.resolve();
+    await page.waitForFunction(() => window.startup.painted);
+    await page.locator("[data-map-progress]:not([data-map-progress='boot'])").waitFor({ state: "detached" });
+    const { gapFrames, maxShift, probes } = await page.evaluate(() => window.startup);
+    const label = `startup progress (Django) / ${profile.name}`;
+    report(gapFrames === 0 && maxShift === 0, `${label}: loader stays in place through first paint`,
+      `gapFrames=${gapFrames} Δy=${maxShift}`);
+    report(probes.allSides && probes.measured > 0 && probes.appended === probes.measured,
+      `${label}: each safe-area measurement uses one probe for all four insets`, JSON.stringify(probes));
+  } finally {
+    await context.close();
+  }
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   PROFILES = args.profile == null ? ALL_PROFILES : ALL_PROFILES.filter((profile) => profile.name === args.profile);
@@ -7313,6 +7383,7 @@ async function main() {
       for (const profile of PROFILES) await checkFolderLabelsAndUnconnected(browser, args.base, args.beforeBase, profile);
       return;
     }
+    for (const profile of PROFILES) await checkStartupProgress(browser, args.base, profile);
     for (const slug of MAPS) {
       for (const profile of PROFILES) {
         await checkFitFraming(browser, args.base, slug, profile);
