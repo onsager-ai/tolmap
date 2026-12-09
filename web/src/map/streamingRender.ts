@@ -12,20 +12,23 @@ export function isStreamingUpdate(before: MapRenderState, after: MapRenderState)
       before[key] === after[key]);
 }
 
-/** Paint the first arrival on the next frame and merge the rest of the burst
- * into one pending frame. Incoming batches never restart the timer. */
+/** Coalesce each burst into one paint. Incoming batches never restart the
+ * timer. Optional preparation can give that paint its own animation frame. */
 export class StreamingRender {
   private lastRender = -Infinity;
   private pending: (() => void) | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private frame: number | undefined;
 
-  schedule(render: () => void, settling = false) {
+  schedule(render: () => void, settling = false, prepare?: () => boolean) {
     this.pending = render;
     if (this.timer !== undefined || this.frame !== undefined) return;
     const nextFrame = () => {
       this.timer = undefined;
-      this.frame = requestAnimationFrame(() => this.flush());
+      this.frame = requestAnimationFrame(() => {
+        if (prepare?.()) this.frame = requestAnimationFrame(() => this.flush());
+        else this.flush();
+      });
     };
     const delay = STREAM_INTERVAL_MS - (performance.now() - this.lastRender);
     if (delay > 0 && !settling) this.timer = setTimeout(nextFrame, delay);
