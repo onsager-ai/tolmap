@@ -1,6 +1,6 @@
 import type { MapRenderState } from "./MapRenderer";
 
-const STREAM_INTERVAL_MS = 200;
+const STREAM_INTERVAL_MS = 80;
 
 export function isStreamingUpdate(before: MapRenderState, after: MapRenderState): boolean {
   const piecesChanged = before.pieces !== after.pieces;
