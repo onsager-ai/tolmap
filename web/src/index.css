@@ -488,7 +488,7 @@ body {
   cursor: grab;
   touch-action: none;
 }
-.map-surface:has(.map-svg.dragging) {
+.map-surface.dragging {
   cursor: grabbing;
 }
 
@@ -525,6 +525,13 @@ body {
   overflow: hidden;
   contain: strict;
   transform-origin: 0 0;
+}
+.map-layer.compositing {
+  will-change: transform;
+}
+.map-layer.compositing.previewing .map-svg {
+  shape-rendering: optimizeSpeed;
+  text-rendering: optimizeSpeed;
 }
 
 /* Desktop hover (readable-overview PR, scope item 4): MapRenderer toggles

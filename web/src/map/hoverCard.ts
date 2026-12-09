@@ -195,6 +195,7 @@ export function hoverContent(key: string, context: HoverContentContext): HoverCa
 
 export class HoverCard {
   private hoverCard: HTMLDivElement | null = null;
+  private visible = false;
 
   private readonly svg: SVGSVGElement;
   private readonly HOVER: boolean;
@@ -210,6 +211,7 @@ export class HoverCard {
   destroy() {
     this.hoverCard?.remove();
     this.hoverCard = null;
+    this.visible = false;
   }
 
   private ensureCard(): HTMLDivElement {
@@ -260,14 +262,21 @@ export class HoverCard {
       }),
     );
     card.style.display = "block";
+    this.visible = true;
+  }
+
+  isVisible(): boolean {
+    return this.visible;
   }
 
   hideCard() {
-    if (this.hoverCard) this.hoverCard.style.display = "none";
+    if (!this.visible || !this.hoverCard) return;
+    this.hoverCard.style.display = "none";
+    this.visible = false;
   }
 
   positionCard(clientX: number, clientY: number, target: Element, keyElements: ReadonlyMap<string, Element[]>) {
-    if (!this.hoverCard || this.hoverCard.style.display === "none") return;
+    if (!this.visible || !this.hoverCard) return;
     const host = this.host;
     const origin = host ? host.getBoundingClientRect() : this.svg.getBoundingClientRect();
     const width = host?.clientWidth ?? origin.width;

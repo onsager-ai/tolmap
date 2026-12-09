@@ -531,12 +531,15 @@ export class MapRenderer {
   private svgRect: DOMRect | null = null;
   private reservedChromeBoxes: Array<[number, number, number, number]> | null = null;
   private previewing = false;
+  private compositing = false;
+  private compositingTimer: ReturnType<typeof setTimeout> | null = null;
   private overviewFastSelected = false;
   private labelledDistricts = new Set<number>();
   private visibleDistricts: ReadonlySet<number> = new Set();
   private lastDistrictViewport: string | undefined;
   private lastDistrictCamera: string | undefined;
   private static readonly SETTLE_MS = 140;
+  private static readonly COMPOSITING_COOLDOWN_MS = 500;
 
   // Issue #63: island districts fade in with zoom instead of being visible
   // (or nearly so) at the opening fit view. zf0 (= k/fitScale(), computed
@@ -658,6 +661,8 @@ export class MapRenderer {
     if (this.animId != null) cancelAnimationFrame(this.animId);
     this.cancelPendingGestureWork();
     this.clearPreview();
+    this.clearDesktopLayerPromotion();
+    if (this.gestures.active) this.surface.classList.remove("dragging");
     if (this.drawMeasures) performance.clearMeasures("tolmap:draw");
     if (this.quietTimer != null) clearTimeout(this.quietTimer);
     this.quietTimer = null;
@@ -688,13 +693,14 @@ export class MapRenderer {
     this.discardStreaming();
     this.cancelCameraMotion();
     this.clearPreview();
+    this.clearDesktopLayerPromotion();
     this.renderGate.release();
     if (this.quietTimer != null) clearTimeout(this.quietTimer);
     this.quietTimer = null;
     this.pendingLensStep = null;
     this.clickAllowed = false;
     this.pinch = null;
-    if (this.gestures.active) this.svg.classList.remove("dragging");
+    if (this.gestures.active) this.surface.classList.remove("dragging");
     this.gestures = new GestureRecognizer();
     this.invalidateChromeBounds();
     this.overviewDistricts = null;
@@ -1081,7 +1087,9 @@ export class MapRenderer {
     this.invalidateChromeBounds();
     this.mapBoxW = Math.round(vw);
     this.mapBoxH = Math.round(vh);
-    const compactChanged = compactMap(this.mapBoxW, this.mapBoxH) !== wasCompact;
+    const compact = compactMap(this.mapBoxW, this.mapBoxH);
+    const compactChanged = compact !== wasCompact;
+    if (compact && compactChanged) this.clearDesktopLayerPromotion();
     this.cssW = vw;
     this.cssH = vh;
     // The viewBox keeps its 360 x 300 floor, but scales BOTH axes by the
@@ -1289,6 +1297,7 @@ export class MapRenderer {
   }
 
   private finishOverviewFit(k = this.k) {
+    this.clearDesktopLayerPromotion();
     if (!this.isOverviewTarget(k)) return;
     this.resetOverviewRequests();
     terminateJsonWorker();
@@ -1311,6 +1320,7 @@ export class MapRenderer {
       this.tx = ntx;
       this.ty = nty;
       if (overview) this.finishOverviewFit();
+      else if (fitting) this.clearDesktopLayerPromotion();
       if (!this.gestures.active && !this.releaseRenders("immediate")) this.draw();
       return;
     }
@@ -1350,6 +1360,7 @@ export class MapRenderer {
         this.animId = null;
         this.overviewGlide = null;
         if (overview) this.finishOverviewFit();
+        else if (fitting) this.clearDesktopLayerPromotion();
         this.cancelPendingGestureWork();
         if (!this.gestures.active && !this.wheelActive && !this.releaseRenders("immediate")) this.draw();
       }
@@ -5046,7 +5057,15 @@ export class MapRenderer {
     const r = this.k / this.drawnK;
     const tx = (this.tx - this.drawnTx * r) * (this.cssW / this.VW);
     const ty = (this.ty - this.drawnTy * r) * (this.cssH / this.VH);
-    this.mapLayer.style.transform = `translate(${tx}px, ${ty}px) scale(${r})`;
+    if (compactMap(this.mapBoxW, this.mapBoxH)) {
+      this.mapLayer.style.transform = `translate(${tx}px, ${ty}px) scale(${r})`;
+    } else {
+      this.promoteDesktopLayer();
+      // Move a pure pan by whole CSS pixels so the browser can reuse its raster.
+      this.mapLayer.style.transform = Math.abs(r - 1) < 1e-6
+        ? `translate3d(${Math.round(tx)}px, ${Math.round(ty)}px, 0)`
+        : `translate3d(${tx}px, ${ty}px, 0) scale(${r})`;
+    }
   }
 
   private clearPreview() {
@@ -5055,6 +5074,39 @@ export class MapRenderer {
     this.mapLayer.style.transform = "";
     this.mapLayer.classList.remove("previewing");
     this.svg.ownerDocument.documentElement.removeAttribute("data-map-previewing");
+    this.scheduleDesktopLayerDemotion();
+  }
+
+  private promoteDesktopLayer() {
+    if (compactMap(this.mapBoxW, this.mapBoxH)) {
+      this.clearDesktopLayerPromotion();
+      return;
+    }
+    if (this.compositingTimer != null) {
+      clearTimeout(this.compositingTimer);
+      this.compositingTimer = null;
+    }
+    if (!this.compositing) {
+      this.compositing = true;
+      this.mapLayer.classList.add("compositing");
+    }
+  }
+
+  private scheduleDesktopLayerDemotion() {
+    if (!this.compositing) return;
+    if (this.compositingTimer != null) clearTimeout(this.compositingTimer);
+    this.compositingTimer = setTimeout(() => this.clearDesktopLayerPromotion(), MapRenderer.COMPOSITING_COOLDOWN_MS);
+  }
+
+  private clearDesktopLayerPromotion() {
+    if (this.compositingTimer != null) {
+      clearTimeout(this.compositingTimer);
+      this.compositingTimer = null;
+    }
+    if (this.compositing) {
+      this.compositing = false;
+      this.mapLayer.classList.remove("compositing");
+    }
   }
 
   /** #51's drift redraw used to reveal content outside the last cull.
@@ -5276,7 +5328,10 @@ export class MapRenderer {
     }
     for (const e of this.hoverEls) e.classList.add("hovered");
     this.hoverImportG = null;
-    if (this.hoverImportTimer != null) clearTimeout(this.hoverImportTimer);
+    if (this.hoverImportTimer != null) {
+      clearTimeout(this.hoverImportTimer);
+      this.hoverImportTimer = null;
+    }
     if (this.hoverKey.startsWith("f:")) {
       const i = +this.hoverKey.slice(2);
       if (!this.isSelectionLinksTarget(i)) {
@@ -5287,6 +5342,10 @@ export class MapRenderer {
   }
 
   private clearHover() {
+    // Overview row highlights are independent of pointer hover. Reapply
+    // them only when clearing pointer state could remove a shared class.
+    if (this.hoverKey == null && this.hoverEls.length === 0 && this.hoverImportTimer == null &&
+        this.hoverImportG == null && !this.hoverCard.isVisible()) return;
     if (this.hoverKey?.startsWith("dir:")) this.callbacks.onPreviewDirectory(undefined);
     const wasSymbol = this.hoverKey?.startsWith("hs:");
     this.hoverSymbolDocument = undefined;
@@ -5366,6 +5425,7 @@ export class MapRenderer {
    * reapplyHover) is what keeps this from ever running for the file that's
    * ALREADY drawing this same set persistently. */
   private drawImportPreview(i: number) {
+    this.hoverImportTimer = null;
     if (this.hoverKey !== "f:" + i) return; // stale timer: hover moved on before it fired
     const { shown } = rankedNeighbours(this.state!.doc, this.outAdj, this.inAdj, i, LINK_PREVIEW_MAX);
     if (shown.length === 0) return;
@@ -5478,7 +5538,7 @@ export class MapRenderer {
       switch (it.kind) {
         case "pan": {
           if (it.start) {
-            this.svg.classList.add("dragging");
+            this.surface.classList.add("dragging");
             this.callbacks.onDragStart?.();
             this.capture(it.id);
             this.panTravel = 0;
@@ -5531,7 +5591,7 @@ export class MapRenderer {
         case "cancel":
         case "end":
           this.pinch = null;
-          this.svg.classList.remove("dragging");
+          this.surface.classList.remove("dragging");
           // Bug fix #2: no draw() call here. Redrawing on pointerup would
           // delete the very SVG element the upcoming click event is about to
           // be dispatched to, so the click's `data-k` walk (below) would find

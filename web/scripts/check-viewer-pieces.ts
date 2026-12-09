@@ -7,6 +7,7 @@ import { buildPiecePackageLayout } from "../src/map/packageLayout";
 import { rankViewportDistricts, retainDistricts, viewportRequests, type Bounds, type DistrictViewport } from "../src/map/districtViewport";
 import { buildFootprintIndex, hitTestFootprint, MAX_CELLS_PER_POLY, type FootprintIndex } from "../src/map/footprints";
 import { buildAdj, buildPieceAdjacency } from "../src/map/graph";
+import type { GestureIntent } from "../src/map/gestures";
 import { MapRenderer, worldRingPath, type MapRenderState } from "../src/map/MapRenderer";
 import { LabelCollisionGrid, type LabelBox } from "../src/map/labelCollisionGrid";
 import { openMapInFrames } from "../src/map/openMapInFrames";
@@ -572,6 +573,7 @@ try {
 const reportedViewports: DistrictViewport[] = [];
 const previewAttributes = new Map<string, string>();
 const previewClasses = new Set<string>();
+const surfaceClasses = new Set<string>();
 const fakeLayer = {
   style: { transform: "" },
   classList: { add: (name: string) => previewClasses.add(name), remove: (name: string) => previewClasses.delete(name) },
@@ -589,11 +591,16 @@ const fakeSvg = {
   getBoundingClientRect: () => ({ left: 0, top: 0, width: 600, height: 400 }),
 };
 const svg = fakeSvg as unknown as SVGSVGElement;
+const surface = {
+  addEventListener: noop, removeEventListener: noop, setPointerCapture: noop,
+  getBoundingClientRect: fakeSvg.getBoundingClientRect,
+  classList: { add: (name: string) => surfaceClasses.add(name), remove: (name: string) => surfaceClasses.delete(name) },
+} as unknown as SVGSVGElement;
 const renderer = new MapRenderer(svg, {
   onSelectDistrict: noop, onSelectFile: noop, onSelectSymbol: noop, onSelectHierSymbol: noop,
   onClearSelection: noop, onSelectDirectory: noop, onPreviewDirectory: noop, onNeedSymbols: noop,
   onDistrictViewport: (view) => reportedViewports.push(view),
-}, svg, fakeLayer as unknown as HTMLElement);
+}, surface, fakeLayer as unknown as HTMLElement);
 const caches = renderer as unknown as {
   state: MapRenderState;
   draw(): void;
@@ -621,7 +628,13 @@ const caches = renderer as unknown as {
   symFullAsked: Set<number>;
   symFilesAsked: Map<number, SymbolCardDepth>;
   fitScale(): number;
+  applyPreview(): void;
   clearPreview(): void;
+  finishOverviewFit(k: number): void;
+  applyGestureIntents(intents: GestureIntent[]): void;
+  clearHover(): void;
+  keyElements: Map<string, Element[]>;
+  hoverEls: Element[];
   detailLayer: SVGGElement | null;
   symbolCardOrder: number[];
   k: number;
@@ -943,6 +956,101 @@ renderer.fit(false, withA);
 assert.equal(painted.at(-1), withA);
 assert.notEqual(painted.at(-1), previousDocument);
 
-renderer.destroy();
+const districtClasses = new Set<string>();
+const districtClassWrites: string[] = [];
+const districtOutline = {
+  classList: {
+    add(name: string) { districtClassWrites.push(name); districtClasses.add(name); },
+    remove(name: string) { districtClassWrites.push(name); districtClasses.delete(name); },
+  },
+} as unknown as Element;
+caches.keyElements.set("d:0", [districtOutline]);
+renderer.highlightDistricts([0]);
+districtClassWrites.length = 0;
+caches.clearHover();
+assert.deepEqual(districtClassWrites, [], "idle pointer cleanup leaves the index highlight alone");
+caches.hoverEls = [districtOutline];
+caches.clearHover();
+assert.ok(districtClassWrites.length > 0, "active pointer hover is cleared");
+assert.ok(districtClasses.has("hovered"), "the shared index highlight survives pointer cleanup");
+renderer.highlightDistricts(null);
 
-console.log("viewer piece caches, viewport requests, symbol card batches, eviction, references and wheel interruptions passed");
+const previewTimers = new Map<number, { run: () => void; delay: number }>();
+let nextPreviewTimer = 0;
+try {
+  globalThis.setTimeout = ((run: () => void, delay: number) => {
+    previewTimers.set(++nextPreviewTimer, { run, delay });
+    return nextPreviewTimer;
+  }) as unknown as typeof setTimeout;
+  globalThis.clearTimeout = ((id: number) => { previewTimers.delete(id); }) as typeof clearTimeout;
+
+  renderer.resize(1000, 700);
+  fakeSvg.firstChild = {};
+  caches.k = 1;
+  caches.tx = 0;
+  caches.ty = 0;
+  caches.applyGestureIntents([{ kind: "pan", id: 1, dx: 12.6, dy: -8.4, start: true }]);
+  assert.ok(surfaceClasses.has("dragging"), "pan start marks the stationary surface");
+  runFrame();
+  assert.ok(previewClasses.has("compositing"));
+  assert.equal(fakeLayer.style.transform, "translate3d(13px, -8px, 0)");
+  assert.equal(previewAttributes.get("data-map-previewing"), "1");
+  caches.applyGestureIntents([{ kind: "end" }]);
+  assert.ok(!surfaceClasses.has("dragging"), "pan end clears the surface class");
+  const [[settleId, settle]] = previewTimers;
+  previewTimers.delete(settleId);
+  settle.run();
+  assert.ok(previewClasses.has("compositing"), "settle retains the layer briefly");
+  assert.ok(!previewClasses.has("previewing"));
+  assert.ok(!previewAttributes.has("data-map-previewing"));
+  assert.equal(fakeLayer.style.transform, "");
+
+  caches.k = 2;
+  caches.applyPreview();
+  assert.equal(fakeLayer.style.transform, "translate3d(12.6px, -8.4px, 0) scale(2)");
+  assert.equal(previewTimers.size, 0, "a new preview cancels the previous cooldown");
+  caches.clearPreview();
+  assert.equal(previewTimers.size, 1);
+  const [[cooldownId, cooldown]] = previewTimers;
+  assert.equal(cooldown.delay, 500);
+  previewTimers.delete(cooldownId);
+  cooldown.run();
+  assert.ok(!previewClasses.has("compositing"), "the layer is demoted after the cooldown");
+
+  caches.applyPreview();
+  caches.finishOverviewFit(caches.fitScale());
+  assert.ok(!previewClasses.has("compositing"), "overview fit demotes the layer immediately");
+  caches.clearPreview();
+  assert.equal(previewTimers.size, 0);
+
+  caches.applyPreview();
+  renderer.resize(390, 700);
+  assert.ok(!previewClasses.has("compositing"), "resizing to a compact box demotes the layer immediately");
+  caches.k = 1;
+  caches.tx = 12.6;
+  caches.ty = -8.4;
+  caches.applyPreview();
+  assert.ok(!previewClasses.has("compositing"));
+  assert.equal(fakeLayer.style.transform, "translate(12.6px, -8.4px) scale(1)");
+  caches.clearPreview();
+  assert.equal(previewTimers.size, 0, "phone previews never schedule a demotion");
+
+  renderer.resize(1000, 700);
+  caches.applyPreview();
+  renderer.loadDocument(withA.doc, withA.pieces);
+  assert.ok(!previewClasses.has("compositing"), "a replacement document demotes the old layer");
+  assert.equal(previewTimers.size, 0);
+
+  fakeSvg.firstChild = {};
+  caches.applyPreview();
+  caches.clearPreview();
+  assert.equal(previewTimers.size, 1);
+  renderer.destroy();
+  assert.ok(!previewClasses.has("compositing"), "destroy demotes the layer immediately");
+  assert.equal(previewTimers.size, 0, "destroy cancels the cooldown");
+} finally {
+  globalThis.setTimeout = nativeSetTimeout;
+  globalThis.clearTimeout = nativeClearTimeout;
+}
+
+console.log("viewer piece caches, viewports, symbol cards, camera previews and hover cleanup passed");
