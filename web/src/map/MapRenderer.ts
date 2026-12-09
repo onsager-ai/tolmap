@@ -515,7 +515,6 @@ export class MapRenderer {
   private renderGate = new RenderGate<MapRenderState>();
   private streaming = new StreamingRender();
   private streamedState: MapRenderState | null = null;
-  private preparedDistricts = new Map<MapDistrictDetail, DistrictIndex>();
   private quietTimer: ReturnType<typeof setTimeout> | null = null;
   private animId: number | null = null;
   /** Issue #248: a symbol step framed before its district symbols arrived. */
@@ -820,9 +819,7 @@ export class MapRenderer {
       const prefix = `${d}\0`;
       for (const key of this.repeatedBasenames) if (key.startsWith(prefix)) this.repeatedBasenames.delete(key);
       const piece = next.districts.get(d);
-      if (piece) {
-        this.installDistrictIndex(d, this.preparedDistricts.get(piece) ?? this.indexPiece(doc, piece));
-      }
+      if (piece) this.installDistrictIndex(d, this.indexPiece(doc, piece));
     }
     this.updateDocumentGraph(next.adjacency);
   }
@@ -1131,23 +1128,11 @@ export class MapRenderer {
     // docs/UX.md §7.1 rule 4: held while a gesture (or its quiet window) is
     // in progress, applied once when it ends -- see renderGate.ts.
     if (!this.renderGate.offer(state)) return;
-    if (streamingOnly) this.scheduleStreaming(state);
+    if (streamingOnly) this.scheduleStreaming();
     else this.applyRender(state);
   }
 
-  private scheduleStreaming(state: MapRenderState, settling = false) {
-    const previous = this.state?.pieces;
-    const next = state.pieces;
-    if (next && previous && previous.base === next.base && previous.districts !== next.districts) {
-      // Build indices now and install them with the next SVG paint. Hit
-      // testing continues to read the indices matching the displayed map.
-      const prepared = new Map<MapDistrictDetail, DistrictIndex>();
-      for (const d of changedDistricts(previous.districts, next.districts)) {
-        const piece = next.districts.get(d);
-        if (piece) prepared.set(piece, this.preparedDistricts.get(piece) ?? this.indexPiece(state.doc, piece));
-      }
-      this.preparedDistricts = prepared;
-    }
+  private scheduleStreaming(settling = false) {
     this.streaming.schedule(() => this.flushStreaming(), settling);
   }
 
@@ -1162,7 +1147,6 @@ export class MapRenderer {
   private discardStreaming() {
     this.streaming.cancel();
     this.streamedState = null;
-    this.preparedDistricts.clear();
   }
 
   private applyRender(state: MapRenderState) {
@@ -1174,7 +1158,6 @@ export class MapRenderer {
         this.loadDocument(state.doc, state.pieces);
       }
     }
-    this.preparedDistricts.clear();
     this.state = state;
     // Issue #51: a real state change (selection, layer, geo, a route...)
     // gets a settled frame, never a transform -- preview() only ever
@@ -5606,7 +5589,7 @@ export class MapRenderer {
     if (held && held === this.streamedState) {
       // The final glide frame must consume the queued update in its own paint.
       if (streaming === "immediate") this.flushStreaming();
-      else this.scheduleStreaming(held, true);
+      else this.scheduleStreaming(true);
     } else if (held) this.applyRender(held);
     return held != null;
   }
