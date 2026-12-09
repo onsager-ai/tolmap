@@ -1328,7 +1328,7 @@ export class MapRenderer {
       this.tx = ntx;
       this.ty = nty;
       if (overview) this.finishOverviewFit();
-      if (!this.gestures.active && !this.releaseRenders()) this.draw();
+      if (!this.gestures.active && !this.releaseRenders("immediate")) this.draw();
       return;
     }
     if (this.quietTimer != null) clearTimeout(this.quietTimer);
@@ -1368,7 +1368,7 @@ export class MapRenderer {
         this.overviewGlide = null;
         if (overview) this.finishOverviewFit();
         this.cancelPendingGestureWork();
-        if (!this.gestures.active && !this.wheelActive && !this.releaseRenders()) this.draw();
+        if (!this.gestures.active && !this.wheelActive && !this.releaseRenders("immediate")) this.draw();
       }
     };
     this.animId = requestAnimationFrame(step);
@@ -5599,12 +5599,15 @@ export class MapRenderer {
     }
   }
 
-  private releaseRenders(): boolean {
+  private releaseRenders(streaming: "immediate" | "deferred" = "deferred"): boolean {
     if (this.quietTimer != null) clearTimeout(this.quietTimer);
     this.quietTimer = null;
     const held = this.renderGate.release();
-    if (held && held === this.streamedState) this.scheduleStreaming(held, true);
-    else if (held) this.applyRender(held);
+    if (held && held === this.streamedState) {
+      // The final glide frame must consume the queued update in its own paint.
+      if (streaming === "immediate") this.flushStreaming();
+      else this.scheduleStreaming(held, true);
+    } else if (held) this.applyRender(held);
     return held != null;
   }
 

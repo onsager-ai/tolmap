@@ -488,11 +488,11 @@ assert.ok(!isStreamingUpdate(beforeStreaming, { ...afterStreaming, pieces: { ...
 
 const streaming = new StreamingRender();
 const streamed: string[] = [];
-function runFrame() {
+function runFrame(now = performance.now()) {
   assert.equal(frames.size, 1);
   const [id, callback] = [...frames][0];
   frames.delete(id);
-  callback(performance.now());
+  callback(now);
 }
 
 let openingDocument = "first";
@@ -801,6 +801,47 @@ const heldForReducedGlide = queueRenderAfterWheel();
 caches.glide(2, 10, 10);
 assertResumed(heldForReducedGlide);
 reducedMotion = false;
+
+const drawBeforeStreamingGlide = caches.draw;
+caches.draw = () => {
+  drawBeforeStreamingGlide();
+  caches.clearPreview();
+};
+fakeSvg.firstChild = {};
+try {
+  Object.defineProperty(globalThis, "performance", { value: { now: () => 0 }, configurable: true });
+  for (const reduce of [false, true]) {
+    reducedMotion = reduce;
+    const targetK = caches.k * 1.6;
+    if (reduce) {
+      caches.wheel(wheelEvent);
+      runFrame();
+    } else {
+      caches.glide(targetK, 10, 10);
+      runFrame(260);
+    }
+    assert.ok(fakeLayer.style.transform, "the old SVG is still shown through a camera preview");
+    const beforeGlide = caches.state;
+    const latestSymbols = { ...beforeGlide, districtSymbols: new Map([[0, raw]]) };
+    renderer.render({ ...beforeGlide, districtSymbols: new Map([[0, firstCard]]) }, true);
+    renderer.render(latestSymbols, true);
+    assert.equal(caches.renderGate.latest, latestSymbols);
+    assert.equal(caches.state, beforeGlide, "streaming arrivals wait for the final camera");
+    const paintsBeforeSettle = painted.length;
+    if (reduce) caches.glide(targetK, 10, 10);
+    else runFrame(520);
+    assert.equal(painted.length, paintsBeforeSettle + 1, "glide completion paints exactly once");
+    assert.equal(painted.at(-1), latestSymbols, "the final camera paint includes the latest streaming state");
+    assert.equal(caches.k, targetK);
+    assert.equal(fakeLayer.style.transform, "", "the final camera replaces the prior preview");
+    assert.equal(frames.size, 0, "no streaming paint waits for another frame");
+  }
+} finally {
+  Object.defineProperty(globalThis, "performance", performanceDescriptor);
+  reducedMotion = false;
+  fakeSvg.firstChild = null;
+  caches.draw = drawBeforeStreamingGlide;
+}
 
 const heldForFit = queueRenderAfterWheel();
 renderer.fit(false);
