@@ -6,10 +6,23 @@ import type { MapFileDetail } from "@bindings/MapFileDetail";
 import type { DistrictSymbols, MapDocument } from "@/types";
 import { getMapPiece, getServiceMapSnapshot } from "@/api/client";
 import { personalWeb } from "@/host";
-import { buildAdj } from "@/map/graph";
+import { buildPieceAdjacency } from "@/map/graph";
 import { useEvictUnobservedMapQueries } from "./queries";
 
+let nextPieceId = 0;
+const pieceRows = new WeakMap<MapDistrictDetail, { identity: number; files: [number, MapFileDetail][] }>();
+
+function rowsForPiece(piece: MapDistrictDetail) {
+  let rows = pieceRows.get(piece);
+  if (!rows) {
+    rows = { identity: nextPieceId++, files: Object.entries(piece.files).map(([id, file]) => [Number(id), file]) };
+    pieceRows.set(piece, rows);
+  }
+  return rows;
+}
+
 function assemble(overview: MapOverview, districts: readonly MapDistrictDetail[]): MapDocument {
+  let documentEdges: MapDocument["E"] | undefined;
   const doc: MapDocument = {
     repo: overview.repo,
     q: overview.q,
@@ -29,7 +42,20 @@ function assemble(overview: MapOverview, districts: readonly MapDistrictDetail[]
     footprint_centroids: [],
     file_neighbourhoods: [],
     neighbourhoods: {},
-    E: [], S: {}, U: {},
+    // Streets and routes still read the flat list. Ordinary streaming only
+    // needs individual adjacency lookups, so merge edges at first use.
+    get E() {
+      if (!documentEdges) {
+        const edges = new Map<number, [number, number]>();
+        for (const district of districts) {
+          // File IDs are below file_count; the pair stays exact at the 100,000-file cap.
+          for (const edge of district.edges) edges.set(edge[0] * overview.file_count + edge[1], edge);
+        }
+        documentEdges = [...edges.values()];
+      }
+      return documentEdges;
+    },
+    S: {}, U: {},
   };
   const tests = new Set<number>();
   function add(id: number, row: MapFileDetail) {
@@ -43,15 +69,11 @@ function assemble(overview: MapOverview, districts: readonly MapDistrictDetail[]
     if (row.symbols.length) doc.S[id] = row.symbols;
   }
   for (const [id, row] of Object.entries(overview.files)) add(Number(id), row);
-  const edges = new Map<number, [number, number]>();
   for (const district of districts) {
-    for (const [id, row] of Object.entries(district.files)) add(Number(id), row);
-    // File IDs are below file_count; the pair stays exact at the 100,000-file cap.
-    for (const edge of district.edges) edges.set(edge[0] * overview.file_count + edge[1], edge);
+    for (const [id, row] of rowsForPiece(district).files) add(id, row);
     Object.assign(doc.U, district.uses);
     Object.assign(doc.neighbourhoods!, district.neighbourhoods);
   }
-  doc.E = [...edges.values()];
   if (tests.size) doc.test_files = [...tests];
   return doc;
 }
@@ -124,7 +146,7 @@ export function usePersonalMap(
   });
   useEvictUnobservedMapQueries(keys);
   const documents = details.flatMap(detail => detail.data ? [detail.data.data] : []).sort((a, b) => a.district - b.district);
-  const key = documents.map(detail => detail.district).join(",");
+  const key = documents.map(detail => rowsForPiece(detail).identity).join(",");
   const base = useMemo(() => overview.data && assemble(overview.data.data, []), [overview.data]);
   const pieces = useMemo(() => {
     if (!base || !overview.data) return undefined;
@@ -135,8 +157,8 @@ export function usePersonalMap(
       districts.set(detail.district, detail);
       if (detail.symbols) symbols.set(detail.district, detail.symbols);
     }
-    return { base, document, adjacency: buildAdj(document), symbols, districts, loaded: new Set(districts.keys()) };
-    // A loaded district is immutable within its snapshot.
+    return { base, document, adjacency: buildPieceAdjacency(documents), symbols, districts, loaded: new Set(districts.keys()) };
+    // The key tracks the ordered identities of the immutable piece objects.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [base, key]);
   const detail = detailId == null ? undefined : details[orderedIds.indexOf(detailId)];

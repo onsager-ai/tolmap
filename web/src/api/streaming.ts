@@ -39,7 +39,7 @@ async function readBodyText(response: Response, onProgress?: (progress: StreamPr
 }
 
 const WORKER_MIN_BYTES = 400 * 1024;
-const WORKER_IDLE_MS = 200;
+const WORKER_IDLE_MS = 15_000;
 let worker: Worker | undefined;
 let idleTimer: ReturnType<typeof setTimeout> | undefined;
 let releaseWhenIdle = false;
@@ -108,7 +108,6 @@ function parseJsonInWorker<T>(text: string, signal?: AbortSignal): Promise<T> {
   const parser = getWorker();
   if (idleTimer !== undefined) clearTimeout(idleTimer);
   idleTimer = undefined;
-  releaseWhenIdle = false;
   return new Promise<T>((resolve, reject) => {
     const cleanup = () => {
       pending.delete(id);
@@ -141,6 +140,7 @@ export async function fetchJsonTracked<T>(
   progressKey: string,
   onResponse?: (response: Response) => void | Promise<void>,
   signal?: AbortSignal,
+  minWorkerBytes = WORKER_MIN_BYTES,
 ): Promise<T> {
   try {
     const response = await fetch(url, { signal });
@@ -151,7 +151,7 @@ export async function fetchJsonTracked<T>(
     );
     setLoadProgress(progressKey, { phase: "parsing", receivedBytes, totalBytes: receivedBytes });
     signal?.throwIfAborted();
-    return receivedBytes < WORKER_MIN_BYTES
+    return receivedBytes < minWorkerBytes
       ? JSON.parse(text) as T
       : await parseJsonInWorker<T>(text, signal);
   } finally {
