@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
+import { ModalBottomSheetDialog } from "@/components/ModalBottomSheetDialog";
 import { hostProfile } from "@/host";
 import { hostRequest, HostRequestError } from "@/api/onboarding";
 import { HostActionLink } from "@/components/HostActions";
@@ -11,13 +12,11 @@ import type { BatchIndexResponse } from "@bindings/BatchIndexResponse";
 export function AddRepositorySheet({ onClose }: { onClose: () => void }) {
   const onboarding = hostProfile!.onboarding!;
   const navigate = useNavigate();
-  const dialog = useRef<HTMLDialogElement>(null);
   const [search, setSearch] = useState("");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [pending, setPending] = useState(false);
   const [submitError, setSubmitError] = useState<string>();
   const offered = useQuery({ queryKey: ["offered-repositories", onboarding.offered_repositories_path], queryFn: () => hostRequest<OfferedRepository[]>(onboarding.offered_repositories_path), retry: false, staleTime: 0, refetchOnMount: "always" });
-  useEffect(() => { dialog.current?.showModal(); }, []);
   const repositories = offered.data ?? [];
   const selectedRepositories = repositories.filter(repo => !repo.connected_repository_id && selected.has(repo.provider_id));
   const visible = repositories.filter(repo => repo.full_name.toLowerCase().includes(search.trim().toLowerCase()));
@@ -38,8 +37,8 @@ export function AddRepositorySheet({ onClose }: { onClose: () => void }) {
     } catch (error) { setSubmitError(error instanceof Error ? error.message : "Repositories could not be mapped."); }
     finally { setPending(false); }
   }
-  return <dialog ref={dialog} data-add-repository data-add-state={state} className="add-repository-dialog" aria-labelledby="add-repository-title" onCancel={onClose} onClose={onClose} onClick={event => { if (event.target === event.currentTarget) { const rect = event.currentTarget.getBoundingClientRect(); if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) onClose(); } }}>
-    <div className="flex items-center justify-between gap-3"><h2 id="add-repository-title" className="text-section-title">Add repository</h2><button type="button" className="repo-control repo-control-ghost repo-control-icon" onClick={onClose} aria-label="Close add repository">×</button></div>
+  return <ModalBottomSheetDialog data-add-repository data-add-state={state} aria-labelledby="add-repository-title" pending={pending} onClose={onClose}>
+    <div data-ui-sheet-header className="flex items-center justify-between gap-3"><h2 id="add-repository-title" className="text-section-title">Add repository</h2><button type="button" className="repo-control repo-control-ghost repo-control-icon" disabled={pending} onClick={onClose} aria-label="Close add repository">×</button></div>
     <label className="text-small" htmlFor="offered-search">Search repositories</label>
     <input id="offered-search" type="search" value={search} onChange={event => setSearch(event.target.value)} className="offered-search" placeholder="owner/repository" />
     <div className="offered-repositories" aria-live="polite">
@@ -54,6 +53,6 @@ export function AddRepositorySheet({ onClose }: { onClose: () => void }) {
     </div>
     {onboarding.manage_access && <HostActionLink action={onboarding.manage_access} className="text-small text-[var(--dim)] underline underline-offset-2">Don't see it? Manage GitHub access ↗</HostActionLink>}
     {submitError && <p role="alert" className="text-small text-[var(--link-out)]">{submitError}</p>}
-    <div className="flex justify-end gap-3 py-1"><button type="button" className="repo-control" onClick={onClose}>Cancel</button><button type="button" className="repo-control repo-control-primary" disabled={pending || selectedRepositories.length === 0 || offered.isError || offered.isLoading} onClick={() => void submit()}>{pending ? "Starting…" : `Map ${selectedRepositories.length} ${selectedRepositories.length === 1 ? "repository" : "repositories"}`}</button></div>
-  </dialog>;
+    <div className="flex justify-end gap-3 py-1"><button type="button" className="repo-control" disabled={pending} onClick={onClose}>Cancel</button><button type="button" className="repo-control repo-control-primary" disabled={pending || selectedRepositories.length === 0 || offered.isError || offered.isLoading} onClick={() => void submit()}>{pending ? "Starting…" : `Map ${selectedRepositories.length} ${selectedRepositories.length === 1 ? "repository" : "repositories"}`}</button></div>
+  </ModalBottomSheetDialog>;
 }

@@ -1443,6 +1443,7 @@ jobs:
       # compiler erases before this would matter.
       - run: TSX_TSCONFIG_PATH=tsconfig.app.json npx --yes tsx@4.23.15 scripts/check-repo-input.ts
       - run: TSX_TSCONFIG_PATH=tsconfig.app.json npx --yes tsx@4.23.15 scripts/check-comparison.tsx
+      - run: TSX_TSCONFIG_PATH=tsconfig.app.json npx --yes tsx@4.23.15 scripts/check-viewer-pieces.ts
       - run: pnpm build
 
   full-fixtures:

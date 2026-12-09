@@ -17,6 +17,7 @@ pub mod indexers;
 pub mod lens;
 pub mod lens_comparison;
 pub mod lens_suggest;
+pub mod map_pieces;
 pub mod naming;
 pub mod neighbourhoods;
 pub mod org;

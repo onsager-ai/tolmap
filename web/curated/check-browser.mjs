@@ -146,7 +146,7 @@ try {
       await mapSvg.dispatchEvent("wheel", {
         clientX: anchor.x, clientY: anchor.y, deltaY: -450, ctrlKey: true,
       });
-      await page.locator("svg.map-svg.previewing").waitFor({ state: "detached" });
+      await page.locator(".map-layer.previewing, svg.map-svg.previewing").waitFor({ state: "detached" });
       await tap(await hit(page, width, solveCard));
       const symbolDetails = page.getByRole("article", { name: "Symbol details" });
       await symbolDetails.getByRole("heading", { name: "solve", exact: true }).waitFor({ state: "attached" });

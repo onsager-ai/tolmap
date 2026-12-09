@@ -2,11 +2,14 @@
 // Run the same routes and fixtures against the exact base and head checkouts.
 import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
-import { chromium } from "playwright";
+import { chromium, webkit } from "playwright";
 import { settleCamera } from "./camera-settle.mjs";
 
 const [base, revision, sha] = process.argv.slice(2);
+const sheetChecker = process.env.TOLMAP_BOTTOM_SHEET_CHECK;
+if (revision === "head") assert.ok(sheetChecker, "TOLMAP_BOTTOM_SHEET_CHECK is required for UI-28");
 const safeTop = 47;
 const out = "shots/app-chrome";
 const now = "2026-12-05T12:00:00Z";
@@ -58,6 +61,15 @@ const commit = "1".repeat(40);
 const snapshot = { id: "snapshot", commit, indexed_at: indexedAt, files: 42, districts: 5, core_revision: null };
 const open = { method: "GET", path: "/acme/platform?commit=" + commit };
 const mapFixture = JSON.parse(gunzipSync(await readFile(new URL("../check-fixtures/django__django.json.gz", import.meta.url))));
+const personalHeaders = {
+  "x-tolmap-snapshot": "snapshot", "x-tolmap-commit": commit,
+  "x-tolmap-repository-id": "chrome-repo",
+};
+const fileDetails = Object.fromEntries(mapFixture.F.map((path, i) => [i, {
+  path, node: mapFixture.N[i], code_lines: mapFixture.C?.[i], is_test: false,
+  parcel: mapFixture.P?.[i], symbols: mapFixture.S?.[i] ?? [],
+  centroid: mapFixture.footprint_centroids?.[i], neighbourhood: mapFixture.file_neighbourhoods?.[i],
+}]));
 const mapView = "svg.map-svg path.hit[data-k^='d:']";
 const mapPath = host => host === "personal" ? "/snapshot/snapshot" : "/acme/platform";
 
@@ -97,7 +109,30 @@ async function installFixtures(context, host, mapResponse) {
   };
   if (batchApi) responses[batchApi] = { batch_id: "chrome-batch", jobs: [job, failed] };
   await context.route("**/*", async route => {
-    const path = new URL(route.request().url()).pathname;
+    const { pathname: path, searchParams } = new URL(route.request().url());
+    if (host === "personal" && path === "/api/maps/snapshot/snapshot/query") {
+      const kind = searchParams.get("kind");
+      if (kind === "overview") {
+        await mapResponse.pending;
+        const { q, lang, names, districts, roads, coverage } = mapFixture;
+        const landmarks = mapFixture.L;
+        const files = Object.fromEntries(landmarks.map(([file]) => [file, { ...fileDetails[file], parcel: null, symbols: [] }]));
+        const data = {
+          repo, q, lang, names, districts, roads, coverage, landmarks, files,
+          file_count: mapFixture.F.length, has_parcels: !!mapFixture.P,
+          map_sha256: "app-chrome-fixture", flows: [], summaries: {},
+        };
+        return route.fulfill({ json: { kind, data }, headers: personalHeaders });
+      }
+      if (kind === "district") {
+        const data = {
+          district: Number(searchParams.get("district")), files: fileDetails,
+          edges: mapFixture.E, uses: mapFixture.U, neighbourhoods: mapFixture.neighbourhoods ?? {},
+          symbols: null,
+        };
+        return route.fulfill({ json: { kind, data }, headers: personalHeaders });
+      }
+    }
     if (path === "/api/maps" + mapPath(host)) {
       await mapResponse.pending;
       return route.fulfill({
@@ -148,6 +183,164 @@ async function assertEmbeddedChrome(page) {
   assert.equal(await page.getByRole("main").count(), 1, "the host owns the main landmark");
 }
 
+async function checkSheet(page, assertModalBottomSheet, {
+  sheet, trigger, closeLabel, scrollBody, prepareContent, scrim,
+}) {
+  const panel = page.locator(sheet);
+  const open = async () => {
+    await trigger.click();
+    await panel.waitFor();
+  };
+  const close = () => panel.getByRole("button", { name: closeLabel }).click();
+  const tapBackdrop = async () => {
+    const box = await panel.boundingBox();
+    const top = scrim ? (await scrim.boundingBox()).y : 0;
+    assert.ok(box && box.y > top + 4, "the sheet must leave a tappable backdrop");
+    const x = box.x + box.width / 2;
+    const y = (top + box.y) / 2;
+    if (scrim) {
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 12, y);
+      await page.mouse.up();
+      assert.ok(await panel.isVisible(), "releasing a scrim drag must leave the sheet open");
+    }
+    await page.touchscreen.tap(x, y);
+  };
+  const { width, height } = page.viewportSize();
+  const engine = page.context().browser().browserType().name();
+  const name = `${sheet} ${width}x${height} ${engine}`;
+  const handle = panel.locator("[data-ui-sheet-handle]");
+  // The shared check covers slow drags. A synchronous pointer probe gives
+  // the sub-threshold flick a reproducible velocity on both engines.
+  const drag = distance => handle.evaluate((element, dy) => {
+    const panel = element.closest('[role="dialog"], dialog');
+    const { x, y, width, height } = element.getBoundingClientRect();
+    const clientX = x + width / 2;
+    const startY = y + height / 2;
+    const dispatch = (type, clientY, buttons) => element.dispatchEvent(new PointerEvent(type, {
+      bubbles: true, pointerType: "touch", pointerId: 7, isPrimary: true, buttons, clientX, clientY,
+    }));
+    dispatch("pointerdown", startY, 1);
+    dispatch("pointermove", startY + dy, 1);
+    const translation = panel.style.transform;
+    dispatch("pointerup", startY + dy, 0);
+    return { translation, snapDuration: parseFloat(getComputedStyle(panel).transitionDuration) };
+  }, distance);
+
+  for (const reducedMotion of ["no-preference", "reduce"]) {
+    await page.emulateMedia({ reducedMotion });
+    for (const dismiss of [close, () => page.keyboard.press("Escape"), tapBackdrop]) {
+      await open();
+      await dismiss();
+      await panel.waitFor({ state: "detached" });
+    }
+
+    await open();
+    const short = await drag(28);
+    assert.equal(short.translation, "translateY(28px)", `${name} must follow the pointer`);
+    assert.equal(short.snapDuration, reducedMotion === "reduce" ? 0 : 0.16, `${name} snap-back (${reducedMotion})`);
+    assert.ok(await panel.isVisible(), `${name} short drag must snap back`);
+    const flick = await drag(48);
+    assert.equal(flick.translation, "translateY(48px)", `${name} must follow a pointer flick`);
+    await panel.waitFor({ state: "detached" });
+
+    await assertModalBottomSheet(page, {
+      name: `${name} (${reducedMotion})`,
+      sheet,
+      scrollBody,
+      backgroundScrollTarget: "[data-ui-shell] > main",
+      close,
+      open: async () => {
+        await open();
+        await prepareContent?.();
+        assert.ok(await panel.locator(scrollBody).evaluate(
+          body => body.scrollHeight - body.clientHeight > 24,
+        ), `${name} fixture must exercise internal scrolling`);
+      },
+    });
+  }
+  console.log(`PASS: UI-28 ${name}`);
+}
+
+async function checkRepositorySheet(page, assertModalBottomSheet, host) {
+  const personal = host === "personal";
+  const sheet = personal ? "dialog[data-personal-add]" : "dialog[data-add-repository]";
+  const panel = page.locator(sheet);
+  const offered = Array.from({ length: 15 }, (_, index) => ({
+    provider_id: `ui28-${index}`,
+    full_name: personal ? `/fixture/checkouts/repo-${index}` : `acme/offered-${index}`,
+    visibility: "private",
+    connected_repository_id: null,
+  }));
+  const fixturePath = url => url.pathname === profiles[host].onboarding.offered_repositories_path;
+  const fixture = route => route.fulfill({ json: offered });
+  await page.route(fixturePath, fixture);
+  try {
+    await checkSheet(page, assertModalBottomSheet, {
+      sheet,
+      trigger: page.locator("[data-app-shell]").getByRole("button", { name: "Add repository", exact: true }),
+      closeLabel: "Close add repository",
+      scrollBody: ".offered-repositories",
+      prepareContent: async () => {
+        if (personal) {
+          await panel.getByRole("textbox").fill("/fixture/checkouts");
+          await panel.getByRole("button", { name: "Scan folder" }).click();
+        }
+        await panel.getByText(offered.at(-1).full_name, { exact: true }).waitFor();
+      },
+    });
+  } finally {
+    await page.unroute(fixturePath, fixture);
+  }
+}
+
+async function checkPhoneMapSheets(page, assertModalBottomSheet) {
+  await page.goto(base + mapPath("hosted"));
+  await page.locator(mapView).first().waitFor();
+  // Keep the map in view while the checker injects scroll range into main.
+  // Let the unlock probe's wheel reach main past the renderer's zoom handler.
+  await page.addStyleTag({ content: `
+    [data-ui-shell] > main { overflow-y: auto; }
+    [data-phone-shell] { position: sticky; top: 0; }
+    [data-phone-shell] .map-surface, [data-phone-shell] .map-surface * { pointer-events: none !important; }
+    [data-layers-sheet] [data-ui-sheet-scroll]::after { content: ""; display: block; height: 64vh; }
+  ` });
+  await checkSheet(page, assertModalBottomSheet, {
+    sheet: "[data-layers-sheet]",
+    trigger: page.getByRole("button", { name: "Map layers", exact: true }),
+    closeLabel: "Close layers",
+    scrollBody: "[data-ui-sheet-scroll]",
+    scrim: page.locator("[data-layers-scrim]"),
+  });
+  await checkSheet(page, assertModalBottomSheet, {
+    sheet: "[data-repo-sheet]",
+    trigger: page.locator("[data-switch-repo]"),
+    closeLabel: "Close repositories",
+    scrollBody: "[data-ui-sheet-scroll]",
+    scrim: page.locator("[data-repo-scrim]"),
+    prepareContent: () => page.locator("[data-repo-row]").nth(24).waitFor(),
+  });
+}
+
+async function checkPhoneSheets(browser, assertModalBottomSheet) {
+  for (const viewport of [{ width: 360, height: 800 }, viewports.phone.viewport]) {
+    for (const host of ["hosted", "personal"]) {
+      const context = await browser.newContext({ ...viewports.phone, viewport, locale: "en-US", timezoneId: "UTC" });
+      try {
+        await installFixtures(context, host, {});
+        const page = await context.newPage();
+        await page.goto(base + "/");
+        await page.locator("[data-catalogue-row]").nth(26).waitFor();
+        await checkRepositorySheet(page, assertModalBottomSheet, host);
+        if (host === "hosted") await checkPhoneMapSheets(page, assertModalBottomSheet);
+      } finally {
+        await context.close();
+      }
+    }
+  }
+}
+
 async function checkEmbeddedMap(page, viewport) {
   await page.getByRole("link", { name: "Open latest map for " + repo, exact: true }).click();
   await page.waitForURL(url => url.pathname === mapPath("embedded"));
@@ -184,7 +377,10 @@ async function checkMapNavigation(page, host, viewport, mapResponse, topInset) {
   await main.locator(mapView).first().waitFor();
   await canvas.evaluate(element => element.setAttribute("data-navigation-probe", ""));
   const probe = main.locator("svg.map-svg[data-navigation-probe]");
-  const geometry = () => probe.locator("path.hit[data-k^='d:']").evaluateAll(paths => paths.map(path => path.getAttribute("d")));
+  const geometry = () => probe.locator("path.hit[data-k^='d:']").evaluateAll(paths => paths.map(path => {
+    const { x, y, width, height } = path.getBoundingClientRect();
+    return [x, y, width, height].map(Math.round);
+  }));
   const fitted = await geometry();
   await main.getByRole("button", { name: "Zoom in", exact: true }).click();
   await settleCamera(page);
@@ -368,6 +564,16 @@ try {
         }
         await context.close();
       }
+    }
+  }
+  if (revision === "head") {
+    const { assertModalBottomSheet } = await import(pathToFileURL(sheetChecker).href);
+    await checkPhoneSheets(browser, assertModalBottomSheet);
+    const webkitBrowser = await webkit.launch();
+    try {
+      await checkPhoneSheets(webkitBrowser, assertModalBottomSheet);
+    } finally {
+      await webkitBrowser.close();
     }
   }
 } finally {

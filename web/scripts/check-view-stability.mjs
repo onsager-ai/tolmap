@@ -40,6 +40,7 @@
 import { chromium } from "playwright";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 import { runJobPageChecks } from "./check-view-jobs.mjs";
 import { cameraBoxes, settleCamera, zoomInSettled } from "./camera-settle.mjs";
 
@@ -296,10 +297,10 @@ async function readDot(page, dataK) {
     // down. A district polygon's first point is a perfectly good fixed world
     // point for a k/pan measurement; it just isn't a "centre" of anything.
     if (Number.isNaN(cx) || Number.isNaN(cy)) {
-      const m = el.getAttribute("d")?.match(/-?\d+(?:\.\d+)?/g);
-      if (m && m.length >= 2) {
-        cx = Number(m[0]);
-        cy = Number(m[1]);
+      if (el instanceof SVGPathElement) {
+        const point = el.getPointAtLength(0).matrixTransform(el.getCTM());
+        cx = point.x;
+        cy = point.y;
       }
     }
     return { cx, cy, r: el.hasAttribute("r") ? parseFloat(el.getAttribute("r")) : null };
@@ -1961,12 +1962,13 @@ async function fitFraming(page, doc) {
     const centreY = (rect[1] + rect[3]) / 2;
     const ty = centreY - (b[1] + b[3]) * scale / 2;
     const d = Object.keys(map.districts).find(mainland);
-    const actual = document.querySelector(`svg.map-svg path.hit[data-k="d:${d}"]`).getAttribute("d").match(/-?\d+(?:\.\d+)?/g).map(Number);
+    const outline = document.querySelector(`svg.map-svg path.hit[data-k="d:${d}"]`);
+    const actual = outline.getPointAtLength(0).matrixTransform(outline.getCTM());
     const first = map.districts[d].blob[0][0];
     const sx = first[0] * scale + tx, sy = first[1] * scale + ty;
     const islandsAtFit = [...document.querySelectorAll('svg.map-svg path.hit[data-k^="d:"]')]
       .filter((el) => map.districts[el.getAttribute("data-k").slice(2)].class === "island").length;
-    return { expectedWidth: (b[2] - b[0]) * scale, scale, pointError: Math.hypot(actual[0] - sx, actual[1] - sy), islandsAtFit,
+    return { expectedWidth: (b[2] - b[0]) * scale, scale, pointError: Math.hypot(actual.x - sx, actual.y - sy), islandsAtFit,
       viewport: [vw, vh], rect };
   }, doc);
 }
@@ -2855,13 +2857,15 @@ async function checkDistrictHueAdjacency(browser, base) {
     for (const p of paths) {
       const key = p.getAttribute("data-k");
       const fill = p.getAttribute("fill");
-      // paint() builds `d` as "M<x> <y>L<x> <y>L...Z" (MapRenderer.ts's
-      // district-polygon block) -- strip the command letters, split on
-      // whitespace, pair consecutive numbers back into [x, y] points.
+      // Read the cached world vertices and apply the SVG camera transform.
       const raw = (p.getAttribute("d") || "").replace(/[MLZ]/g, " ");
       const nums = raw.trim().split(/\s+/).filter(Boolean).map(Number);
       const points = [];
-      for (let i = 0; i + 1 < nums.length; i += 2) points.push([nums[i], nums[i + 1]]);
+      const matrix = p.getCTM();
+      for (let i = 0; i + 1 < nums.length; i += 2) {
+        const point = new DOMPoint(nums[i], nums[i + 1]).matrixTransform(matrix);
+        points.push([point.x, point.y]);
+      }
       if (!byDistrict.has(key)) byDistrict.set(key, { fill, points: [] });
       byDistrict.get(key).points.push(...points);
     }
@@ -3790,14 +3794,16 @@ async function checkDesktopLabelRules(browser, base) {
     const priorityViolations = () => page.evaluate(({ names, sizes }) => {
       const svg = document.querySelector("svg.map-svg");
       if (!svg) return null;
-      // District polygons exactly as drawn: "M x yL x y ... Z" in the SVG's
-      // own user space, one path per blob polygon.
+      // Project each cached blob polygon into the labels' viewport space.
       const polys = new Map();
       for (const path of svg.querySelectorAll('path.hit[data-k^="d:"]')) {
         const id = path.getAttribute("data-k").slice(2);
+        const matrix = path.getCTM();
         const points = (path.getAttribute("d") ?? "").replace(/[MZ]/g, "").split("L")
           .map((pair) => pair.trim().split(/[ ,]+/).map(Number))
-          .filter((point) => point.length === 2 && point.every(Number.isFinite));
+          .filter((point) => point.length === 2 && point.every(Number.isFinite))
+          .map(([x, y]) => new DOMPoint(x, y).matrixTransform(matrix))
+          .map(({ x, y }) => [x, y]);
         if (points.length < 3) continue;
         if (!polys.has(id)) polys.set(id, []);
         polys.get(id).push(points);
@@ -4698,16 +4704,21 @@ async function checkClassExpandsAtShortSide(browser, base) {
   const multiplier = await pickSyntheticMultiplier(page, base, path, bigFile.file);
   const { json, classGlobal, childGlobal, className, childName } = buildSyntheticClassResponse(mapDoc, bigFile.file, multiplier);
   let routeHit = 0;
-  await page.route("**/maps/langgenius/dify.symbols/0.json", (route) => {
+  const cards = Promise.withResolvers();
+  await page.route("**/maps/langgenius/dify.symbols/0.json", async (route) => {
     routeHit++;
-    route.fulfill({ json });
+    await cards.promise;
+    await route.fulfill({ json });
   });
   await page.goto(`${base}/langgenius/dify?file=${encodeURIComponent(path)}`, { waitUntil: "domcontentloaded" });
-  await page.waitForSelector("svg.map-svg path.hit");
-  await page.waitForTimeout(900);
+  const outline = await page.waitForSelector("svg.map-svg [data-district-outlines] path.hit");
+  const footprint = await page.waitForSelector(`svg.map-svg path.hit[data-k="f:${bigFile.file}"]`);
+  cards.resolve();
   const classKey = `hs:${classGlobal}`;
   const childKey = `hs:${childGlobal}`;
   const classBoxAtFit = await page.locator(`svg.map-svg [data-k="${classKey}"]`).first().boundingBox({ timeout: 2000 }).catch(() => null);
+  const retainedGeometry = await outline.evaluate(node => node.isConnected) && await footprint.evaluate(node => node.isConnected);
+  report(classBoxAtFit != null && retainedGeometry, `${label}: symbol arrival keeps the district outline and file footprint nodes`, `routeHit=${routeHit}`);
   const initiallyCollapsed = (await page.locator(`svg.map-svg [data-k="${childKey}"]`).count()) === 0;
   console.log(`  (info) multiplier=${multiplier.toFixed(2)} routeHit=${routeHit} classBoxAtFit=${classBoxAtFit ? `${Math.round(classBoxAtFit.width)}x${Math.round(classBoxAtFit.height)}` : "MISSING"} consoleErrors=${consoleErrors.length ? JSON.stringify(consoleErrors.slice(0, 5)) : "none"}`);
   report(initiallyCollapsed, `${label}: the class starts collapsed (no member card) before zooming in`, `class=${className} member=${childName}`);
@@ -6259,6 +6270,12 @@ async function checkPhonePathMode(browser, base, profile) {
 // check-legacy-terrain.mjs and checkDistrictRefinement already use.
 // ---------------------------------------------------------------------------
 
+async function reportHomeInformation(page, label, bindings) {
+  const { checkBlockInformation } = await import(pathToFileURL(process.env.TOLMAP_BLOCK_CHECK).href);
+  const information = await checkBlockInformation(page, bindings);
+  report(information.findings.length === 0, label, JSON.stringify(information));
+}
+
 async function checkHomeLoaded(browser, base) {
   const label = "Home: loaded catalogue (mock API + bundled maps)";
   console.log(`\n${label}`);
@@ -6283,6 +6300,13 @@ async function checkHomeLoaded(browser, base) {
     `${label}: the row shows files, districts (singular for a count of 1) and language, straight from the API`,
     rowText,
   );
+  await reportHomeInformation(page, `${label}: repository counts appear once`, {
+    metrics: [{
+      key: "files-and-districts/mockorg-already-indexed/current-map",
+      selector: '[data-catalogue-row]:has-text("mockorg/already-indexed")',
+      required: true,
+    }],
+  });
 
   await context.close();
 }
@@ -6307,6 +6331,10 @@ async function checkHomeEmptyCatalogue(browser, base) {
   report(/no repositories mapped/i.test(await page.locator("[data-catalogue-empty]").innerText()), `${label}: plain empty-state copy, not a raw "0 results"`);
   report((await page.locator("[data-catalogue-error]").count()) === 0, `${label}: not shown as an error -- an empty list is not a failure`);
   report(!(await page.locator('[data-repo-field]').isDisabled()), `${label}: the service is reachable -- the submit field stays enabled`);
+  await reportHomeInformation(page, `${label}: empty catalogue stays compact`, {
+    states: [{ id: "empty-catalogue", selector: "[data-catalogue-empty]", state: "empty",
+      maxHeight: 44, fullCard: '[data-catalogue-empty]:has(h1, h2)', required: true }],
+  });
   await context.close();
 
   // A Docker image can omit the generated index altogether. A missing static
@@ -7276,6 +7304,71 @@ async function checkFullscreenFallback(browser, base, profile) {
 }
 
 
+async function checkStartupProgress(browser, base, profile) {
+  const context = await browser.newContext(profile);
+  try {
+    const page = await context.newPage();
+    await page.route("**/api/healthz", route => route.fulfill({ status: 503 }));
+    const map = Promise.withResolvers();
+    await page.route("**/maps/django/django.json", async route => {
+      await map.promise;
+      await route.continue();
+    });
+    await page.addInitScript(() => {
+      const probes = { appended: 0, measured: 0, allSides: true };
+      const isInsetProbe = node => node instanceof HTMLDivElement && node.style.position === "fixed" &&
+        node.style.visibility === "hidden" && node.style.cssText.includes("safe-area-inset-");
+      new MutationObserver(records => {
+        for (const record of records) {
+          if (record.target === document.body) for (const node of record.addedNodes) {
+            if (isInsetProbe(node)) probes.appended++;
+          }
+        }
+      }).observe(document, { childList: true, subtree: true });
+      const getStyle = window.getComputedStyle;
+      window.getComputedStyle = (element, pseudo) => {
+        if (isInsetProbe(element)) {
+          probes.measured++;
+          probes.allSides &&= ["top", "right", "bottom", "left"].every(side =>
+            element.style.padding.includes(`safe-area-inset-${side}`));
+        }
+        return getStyle.call(window, element, pseudo);
+      };
+      const startup = { firstY: null, maxShift: 0, gapFrames: 0, painted: false, probes };
+      window.startup = startup;
+      const sample = () => {
+        if (document.querySelector("svg.map-svg path.hit[data-k^='d:']")) {
+          startup.painted = true;
+          return;
+        }
+        const progress = document.querySelector("[data-map-progress]:not([data-map-progress='boot']) p");
+        if (progress?.textContent.trim() && progress.checkVisibility({ checkVisibilityCSS: true })) {
+          const y = progress.getBoundingClientRect().y;
+          startup.firstY ??= y;
+          startup.maxShift = Math.max(startup.maxShift, Math.abs(y - startup.firstY));
+        } else if (startup.firstY != null) {
+          startup.gapFrames++;
+        }
+        requestAnimationFrame(sample);
+      };
+      requestAnimationFrame(sample);
+    });
+    await page.goto(`${base}/django/django`, { waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => window.startup.firstY != null);
+    map.resolve();
+    await page.waitForFunction(() => window.startup.painted);
+    await page.locator("[data-map-progress]:not([data-map-progress='boot'])").waitFor({ state: "detached" });
+    const { gapFrames, maxShift, probes } = await page.evaluate(() => window.startup);
+    const label = `startup progress (Django) / ${profile.name}`;
+    report(gapFrames === 0 && maxShift === 0, `${label}: loader stays in place through first paint`,
+      `gapFrames=${gapFrames} Δy=${maxShift}`);
+    report(probes.allSides && probes.measured > 0 && probes.appended === probes.measured,
+      `${label}: each safe-area measurement uses one probe for all four insets`, JSON.stringify(probes));
+  } finally {
+    await context.close();
+  }
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   PROFILES = args.profile == null ? ALL_PROFILES : ALL_PROFILES.filter((profile) => profile.name === args.profile);
@@ -7290,6 +7383,7 @@ async function main() {
       for (const profile of PROFILES) await checkFolderLabelsAndUnconnected(browser, args.base, args.beforeBase, profile);
       return;
     }
+    for (const profile of PROFILES) await checkStartupProgress(browser, args.base, profile);
     for (const slug of MAPS) {
       for (const profile of PROFILES) {
         await checkFitFraming(browser, args.base, slug, profile);

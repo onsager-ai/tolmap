@@ -1,6 +1,7 @@
+import type { DistrictSummary } from "@bindings/DistrictSummary";
 import { useAddRepository } from "@/components/AppShell";
 import { hostProfile } from "@/host";
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import type { CatalogueEntry, DistrictSymbols, MapDocument } from "@/types";
 import type { Layer } from "@/map/constants";
@@ -13,6 +14,7 @@ import { SearchBox } from "@/components/SearchBox";
 import { useVisualViewportBox } from "@/hooks/useVisualViewportBox";
 import { PackageLegend } from "@/components/PackageLegend";
 import { ThemeSegmented } from "@/components/ThemeToggle";
+import { bindModalSheetGestures, lockModalSheetBackground } from "@/components/modalSheetInteractions";
 import { SIDE_SHEET_WIDTH_PX } from "@/map/layoutProfile";
 import { BottomSheet, SideSheet } from "./BottomSheet";
 import { ChevronDownIcon, ChevronIcon, CloseIcon, FitIcon, HomeIcon, LayersIcon, MinusIcon, PanelIcon, PlusIcon, SearchIcon } from "./icons";
@@ -26,6 +28,13 @@ export interface PhoneChromeProps {
   activeLens?: ReactNode;
   comparison?: ReactNode;
   doc: MapDocument;
+  overviewDoc?: MapDocument;
+  mapPath?: string;
+  detailStatus?: ReactNode;
+  pendingFile?: string;
+  districtDetailStatus?: ReactNode;
+  onRequestDistrictDetail?(district: number): void;
+  summaries?: Record<number, DistrictSummary>;
   packageLayout: PackageLayout;
   packageGrouping: PackageGrouping;
   catalogue: CatalogueEntry[] | undefined;
@@ -140,6 +149,11 @@ export function PhoneChrome(p: PhoneChromeProps) {
   const content = (
     <SelectionCard
       doc={p.doc}
+      detailStatus={p.detailStatus}
+      pendingFile={p.pendingFile}
+      districtDetailStatus={p.districtDetailStatus}
+      districtSummary={p.selD == null ? undefined : p.summaries?.[p.selD]}
+      onRequestDistrictDetail={p.onRequestDistrictDetail}
       repositoryLabel={p.registeredRepository ? p.repoLabel : undefined}
       packageLayout={p.packageLayout}
       sel={p.sel}
@@ -177,7 +191,8 @@ export function PhoneChrome(p: PhoneChromeProps) {
   );
   const overview = (
     <OverviewCard
-      doc={p.doc}
+      doc={p.overviewDoc ?? p.doc}
+      summaries={p.summaries}
       slug={p.repoLabel}
       layer={p.layer}
       packageLayout={p.packageLayout}
@@ -192,7 +207,7 @@ export function PhoneChrome(p: PhoneChromeProps) {
       onSelectDirectory={p.onSelectDirectory}
     />
   );
-  const somethingShown = !!p.pathPick || !!p.structure || p.quality || p.sel != null || p.selD != null;
+  const somethingShown = !!p.pathPick || !!p.structure || p.quality || p.sel != null || p.selD != null || !!p.detailStatus;
   const sheetContent = p.comparison && !somethingShown ? p.comparison : <>{p.comparison && <button className="min-h-11 py-2 underline" onClick={p.onClearSelection}>Back to comparison</button>}{!p.structure && !p.quality && !p.pathPick && p.walkthrough}{p.sourceAction && <div className={p.landscape ? "pb-3" : "pt-4 pb-3"}>{p.sourceAction}</div>}{somethingShown ? content : p.activeLens ?? overview}</>;
   // §9: in landscape the pill and the control column float over the map
   // beside the side sheet (the sheet's width plus the left safe inset when
@@ -378,7 +393,7 @@ export function PhoneChrome(p: PhoneChromeProps) {
           className="fixed inset-x-0 top-0 z-50 h-full bg-[var(--chrome)] text-[var(--on)]"
           style={searchBox ? { top: searchBox.top, height: searchBox.height } : undefined}
         >
-          <SearchBox doc={p.doc} variant="overlay" onPick={p.onSearchPick} onClose={p.onCloseSearch} />
+          <SearchBox doc={p.doc} mapPath={p.mapPath} variant="overlay" onPick={p.onSearchPick} onClose={p.onCloseSearch} />
         </section>
       )}
     </>
@@ -406,31 +421,80 @@ function ModalSheet({
   onClose(): void;
   children: ReactNode;
 }) {
+  const panel = useRef<HTMLElement>(null);
+  const scrim = useRef<HTMLDivElement>(null);
+  const scrimPress = useRef<{ x: number; y: number } | null>(null);
+  const close = useRef(onClose);
+  useLayoutEffect(() => {
+    close.current = onClose;
+  }, [onClose]);
+
+  useLayoutEffect(() => {
+    const unlock = lockModalSheetBackground();
+    const unbind = bindModalSheetGestures(panel.current!, {
+      scrollBodySelector: "[data-ui-sheet-scroll]",
+      canDrag: () => !landscape,
+      onClose: () => close.current(),
+      scrim: scrim.current!,
+    });
+    function escape(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.defaultPrevented ||
+          (event.target instanceof Element && event.target.closest("dialog[open]"))) return;
+      event.preventDefault();
+      close.current();
+    }
+    window.addEventListener("keydown", escape);
+    return () => {
+      window.removeEventListener("keydown", escape);
+      unbind();
+      unlock();
+    };
+  }, [landscape]);
+
+  const bottomPadding = "calc(20px + env(safe-area-inset-bottom, 0px))";
   return (
     <>
-      <div {...{ [`data-${kind}-scrim`]: "" }} className="absolute inset-0 z-40 bg-[rgba(4,8,10,.55)]" onClick={onClose} />
-      <section
-        aria-label={label}
-        {...{ [`data-${kind}-sheet`]: "" }}
-        className={`absolute z-40 overflow-y-auto border-[var(--rule)] bg-[var(--chrome)] px-5 text-[var(--on)] ${
-          landscape ? "inset-y-0 left-0 border-r shadow-[8px_0_24px_rgba(0,0,0,.3)]" : "inset-x-0 bottom-0 max-h-[88%] rounded-t-[20px] border-t shadow-[0_-8px_24px_rgba(0,0,0,.3)]"
-        }`}
-        style={{
-          paddingBottom: "calc(20px + env(safe-area-inset-bottom, 0px))",
-          overscrollBehavior: "contain",
-          ...(landscape
-            ? {
-                width: `calc(${SIDE_SHEET_WIDTH_PX}px + env(safe-area-inset-left, 0px))`,
-                paddingLeft: "calc(20px + env(safe-area-inset-left, 0px))",
-                paddingTop: "var(--map-safe-top, env(safe-area-inset-top, 0px))",
-              }
-            : {}),
+      <div
+        ref={scrim}
+        {...{ [`data-${kind}-scrim`]: "" }}
+        className="absolute inset-0 z-40 touch-none bg-[rgba(4,8,10,.55)]"
+        onPointerDown={event => { scrimPress.current = { x: event.clientX, y: event.clientY }; }}
+        onPointerCancel={() => { scrimPress.current = null; }}
+        onClick={event => {
+          const start = scrimPress.current;
+          scrimPress.current = null;
+          if (event.detail && start &&
+              Math.hypot(event.clientX - start.x, event.clientY - start.y) >= 4) return;
+          onClose();
         }}
+      />
+      <section
+        ref={panel}
+        role="dialog"
+        aria-modal="true"
+        aria-label={label}
+        data-ui-sheet-scroll={landscape ? "" : undefined}
+        {...{ [`data-${kind}-sheet`]: "" }}
+        className={`absolute z-40 border-[var(--rule)] bg-[var(--chrome)] px-5 text-[var(--on)] ${
+          landscape ? "inset-y-0 left-0 touch-pan-y overflow-y-auto overscroll-contain border-r shadow-[8px_0_24px_rgba(0,0,0,.3)]" : "inset-x-0 bottom-0 flex max-h-[88%] flex-col rounded-t-[20px] border-t shadow-[0_-8px_24px_rgba(0,0,0,.3)]"
+        }`}
+        style={landscape ? {
+          width: `calc(${SIDE_SHEET_WIDTH_PX}px + env(safe-area-inset-left, 0px))`,
+          paddingLeft: "calc(20px + env(safe-area-inset-left, 0px))",
+          paddingTop: "var(--map-safe-top, env(safe-area-inset-top, 0px))",
+          paddingBottom: bottomPadding,
+        } : undefined}
       >
-        <div className="flex justify-center">
-          <span className="mb-3 mt-[11px] block h-[5px] w-9 rounded-[3px] bg-[var(--grabber)]" />
-        </div>
-        <div className="flex items-start gap-2">
+        {landscape ? (
+          <div className="flex justify-center" aria-hidden="true">
+            <span className="mb-3 mt-[11px] block h-[5px] w-9 rounded-[3px] bg-[var(--grabber)]" />
+          </div>
+        ) : (
+          <div data-ui-sheet-handle className="grid h-7 w-[72px] shrink-0 touch-none place-items-center self-center" aria-hidden="true">
+            <span className="h-1 w-9 rounded-full bg-[var(--grabber)]" />
+          </div>
+        )}
+        <div data-ui-sheet-header className={`flex shrink-0 items-start gap-2 ${landscape ? "" : "touch-none"}`}>
           <h2 className="min-w-0 flex-1 text-sheet-title">{title}</h2>
           <button
             type="button"
@@ -441,7 +505,11 @@ function ModalSheet({
             <CloseIcon />
           </button>
         </div>
-        {children}
+        {landscape ? children : (
+          <div data-ui-sheet-scroll className="min-h-0 touch-pan-y overflow-y-auto overscroll-contain" style={{ paddingBottom: bottomPadding }}>
+            {children}
+          </div>
+        )}
       </section>
     </>
   );

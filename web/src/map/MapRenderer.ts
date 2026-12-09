@@ -1,7 +1,10 @@
+import type { MapDistrictDetail } from "@bindings/MapDistrictDetail";
+import type { DistrictSummary } from "@bindings/DistrictSummary";
 import type { LensComparison } from "@bindings/LensComparison";
 import type { LensReport } from "@bindings/LensReport";
 import type { LensTarget } from "@bindings/LensTarget";
 import type { CutRoad } from "@/lens/debt";
+import { terminateJsonWorker } from "@/api/streaming";
 // Imperative SVG renderer, ported from the <script> block of
 // viewer/template.html. This is the ONE piece of the app that is not React:
 // see docs/ARCHITECTURE.md, "Rendering: do not put nodes in the React tree".
@@ -10,6 +13,7 @@ import type { CutRoad } from "@/lens/debt";
 // the constructor. React owns selection/geo/layer state and the URL; this
 // class only draws and reports gestures.
 import type { DistrictSymbols, MapDocument, Neighbourhood } from "@/types";
+import { compareSymbolCardFiles, type SymbolCardDepth, type SymbolCardFile, type SymbolCardRequest } from "@/data/symbolCardRequests";
 import {
   BUILD_ZOOM,
   CARD_HARD_FLOOR_PX,
@@ -53,9 +57,11 @@ import {
   worldBounds,
   type Insets,
 } from "./geometry";
-import { buildFootprintIndex, districtMedianFootprintArea, hitTestFootprint, type FootprintIndex } from "./footprints";
+import { buildFootprintIndex, hitTestFootprint, type FootprintIndex } from "./footprints";
+import { changedDistricts, rankViewportDistricts, viewportOverlap, type Bounds, type DistrictViewport } from "./districtViewport";
 import { buildAdj, computeBlast, rankedNeighbours, type AdjMap, type RankedEdge, type Route } from "./graph";
 import { computeHubs, hubRingRadius, type HubSet } from "./hubs";
+import { LabelCollisionGrid } from "./labelCollisionGrid";
 import { archivoLabelWidth, MAP_LABEL_FONT } from "./labelMetrics";
 import { assignNeighbourhoodShades, neighbourhoodCentroids } from "./neighbourhoods";
 import type { FolderLabel, PackageGrouping } from "./packageLayout";
@@ -63,13 +69,13 @@ import { HoverCard, cardLines, hoverContent, type HoverCardContent } from "./hov
 import { GestureRecognizer, PAN_DISMISS_PX, QUIET_AFTER_GESTURE_MS, type GestureEvent, type GestureEventType, type GestureIntent } from "./gestures";
 import { pinchTransform, type PinchAnchor } from "./pinch";
 import { RenderGate } from "./renderGate";
-import { aggregateDistrictFlows, buildRoadGeom, buildRoadPlan, districtRadius, planRoad, type DistrictFlow, type RoadPlan } from "./roads";
+import { StreamingRender } from "./streamingRender";
+import { aggregateDistrictFlows, buildRoadGeom, buildRoadPlan, districtRadius, planRoad, roadEnds, type DistrictFlow, type RoadEnds, type RoadPlan } from "./roads";
 import { aggregateCrossDistrictFlows, aggregateIntraDistrictFlows, selectCrossDistrictPairs, selectStreetPairs, type CrossFlow, type StreetFlow } from "./streets";
 import { compactMap, hasDesktopMapLabels, layoutProfile } from "./layoutProfile";
 import {
   ancestorsOf,
   cardFillRatio,
-  computeFileFootprintAreas,
   contoursBounds,
   decodeDistrictSymbols,
   fileCrossesSymbolGate,
@@ -94,13 +100,44 @@ import {
 declare global {
   interface Window {
     /** Issue #51: set by web/scripts/perf-bench.mjs via page.addInitScript,
-     * before the app boots. Gates the performance.mark/measure pair in
-     * draw() below -- see its comment for why that can't be unconditional. */
+     * before the app boots. Enables the draw-duration measurements. */
     __TOLMAP_PERF__?: boolean;
   }
 }
 
 const NS = "http://www.w3.org/2000/svg";
+
+type FootprintBatch = {
+  shade: number | null;
+  path: string;
+  // Offsets let a mixed batch omit individually drawn files without
+  // retaining a second copy of every polygon string.
+  parts: { file: number; end: number }[];
+};
+
+type DistrictIndex = {
+  files: number[];
+  neighbourhoods: string[];
+  basenames: string[];
+  repeated: string[];
+  footprints: { file: number; area: number; box: Bounds }[];
+  bounds: Bounds | undefined;
+  medianArea: number | undefined;
+  maxima: [number, number, number];
+  shades: Map<string, number>;
+  centroids: Map<string, [number, number]>;
+  order: number[];
+};
+
+export function worldRingPath(ring: readonly [number, number][]): string {
+  // The camera scales these coordinates, and hit testing uses the original ring.
+  let path = "";
+  for (let i = 0; i < ring.length; i++) {
+    const [x, y] = ring[i];
+    path += `${i === 0 ? "M" : "L"}${x} ${y}`;
+  }
+  return path + "Z";
+}
 type HubRingCandidate = { hub: HubSet["hubs"][number]; cx: number; cy: number; r: number };
 // docs/UX.md §8.1: the smallest size the map's Archivo labels (district and
 // neighbourhood names and their subtitles) are drawn at.
@@ -171,6 +208,14 @@ function hollowTriangleGlyph(parent: [number, number], child: [number, number], 
 }
 
 export interface MapRenderState {
+  pieces?: {
+    base: MapDocument;
+    flows: readonly DistrictFlow[];
+    loaded: ReadonlySet<number>;
+    districts: ReadonlyMap<number, MapDistrictDetail>;
+    adjacency: ReturnType<typeof buildAdj>;
+    summaries?: Record<number, DistrictSummary>;
+  };
   lens?: LensReport;
   /** Issue #348: the debt lens's suggested cuts by directed district pair
    * (`cutRoads`). drawRoads paints those roads red, stronger with more cut
@@ -196,9 +241,10 @@ export interface MapRenderState {
    * hand (TanStack Query cache, fetched lazily -- see data/queries.ts's
    * useDistrictSymbolsMap). A district not yet fetched (or a document with
    * no symbols sibling at all) is simply absent here; the renderer requests
-   * a missing one via `onNeedSymbols` and degrades silently until it
+   * missing files via `onNeedSymbolCards` and degrades silently until data
    * arrives (scope item 1's "must degrade silently"). */
   districtSymbols: ReadonlyMap<number, DistrictSymbols>;
+  unavailableCenterDistrict?: number;
   /** A GLOBAL hierarchical-symbol index (docs/API.md's `symbol_indices`
    * space) -- MapSearch's new `hsym` param, distinct from `selSym` (the
    * map's own parity-constrained `S` list, untouched by this feature). */
@@ -219,14 +265,10 @@ export interface MapRendererCallbacks {
   onClearSelection(): void;
   onSelectDirectory(path: string): void;
   onPreviewDirectory(path?: string): void;
-  /** Issue #82 C2 scope item 1: a file just crossed the symbol gate (or is
-   * newly selected) and its district's symbols aren't loaded yet. MapView
-   * debounces these into its `wantedDistricts` state, which flows back down
-   * as `MapRenderState.districtSymbols` once the fetch resolves. Calling
-   * this repeatedly for the same district is cheap and expected (idempotent
-   * Set add on the caller's side) -- the renderer has no notion of "already
-   * asked" beyond a per-document dedupe against redundant same-paint calls. */
+  /** Full district detail for selection and symbol references. */
   onNeedSymbols(district: number): void;
+  onNeedSymbolCards?(requests: SymbolCardRequest[]): void;
+  onDistrictViewport?(view: DistrictViewport): void;
   /** Fired once a drag has actually moved the map, so React can dismiss
    * transient chrome (the mobile drawer, a suggestion list) the way a real
    * map app does. */
@@ -258,8 +300,19 @@ export interface FrameInsets {
   centreInSafe: boolean;
 }
 
+// HTML and SVG surfaces both support these DOM event types.
+type MapSurface = Element & {
+  addEventListener<K extends keyof GlobalEventHandlersEventMap>(
+    type: K, listener: (event: GlobalEventHandlersEventMap[K]) => void, options?: boolean | AddEventListenerOptions,
+  ): void;
+  removeEventListener<K extends keyof GlobalEventHandlersEventMap>(
+    type: K, listener: (event: GlobalEventHandlersEventMap[K]) => void, options?: boolean | EventListenerOptions,
+  ): void;
+};
+
 export class MapRenderer {
   private svg: SVGSVGElement;
+  private surface: MapSurface;
   private callbacks: MapRendererCallbacks;
   private state: MapRenderState | null = null;
 
@@ -275,15 +328,23 @@ export class MapRenderer {
   // (fileRank, districtArea) plus a multiply by k² per file; see dotFactor.
   private districtOrder = new Map<number, number[]>();
   private districtArea = new Map<number, number>();
-  private districtWorldBounds = new Map<number, [number, number, number, number]>();
+  private districtBlobPaths = new Map<number, readonly string[]>();
+  private districtPaths = new Map<number, SVGPathElement[]>();
+  private detailLayer: SVGGElement | null = null;
+  private redrawSymbolDetail: (() => boolean) | null = null;
+  private overviewGlide: "hidden" | "released" | null = null;
+  private districtWorldBounds = new Map<number, Bounds>();
   private fileRank = new Map<number, number>();
-  // Classify once with the other document indices. The dot loop reads one
-  // byte per file instead of resolving a district and class every paint.
-  private unconnectedFile = new Uint8Array(0);
+  // Look up district membership without resolving classes per file.
+  private unconnectedDistricts = new Set<number>();
+  private districtFiles = new Map<number, number[]>();
+  private landmarkFiles = new Set<number>();
+  private districtNeighbourhoods = new Map<number, string[]>();
+  private districtMaxima = new Map<number, [number, number, number]>();
+  private baseMaxima: [number, number, number] = [1, 1, 1];
   private drawableDistrictIds: string[] = [];
   private labelDistrictIds: string[] = [];
   private desktopLabelDistrictIds: string[] = [];
-  private fileLabelOrder: number[] = [];
   private fileBasenames: string[] = [];
   private repeatedBasenames = new Set<string>();
   // A3 (import roads, issue #82): which district pairs get a road and their
@@ -294,6 +355,7 @@ export class MapRenderer {
   // denominator for the width formula (1.5 + 6*sqrt(flow/max)) -- computed
   // once here rather than per road per paint.
   private roadPlan: RoadPlan[] = [];
+  private extraRoadPlans = new Map<string, RoadPlan>();
   private roadMaxTotal = 1;
   // Issue #348: every mainland pair's flow, so a debt-lens cycle pair the
   // road selection left out still gets its road; `drawnRoads` is what the
@@ -319,29 +381,34 @@ export class MapRenderer {
   private hasFootprints = false;
   private neighbourhoodShade: Map<string, number> = new Map();
   private neighbourhoodCentroid: Map<string, [number, number]> = new Map();
-  private streetCache: { d: number; intra: StreetFlow[]; cross: CrossFlow[] } | null = null;
+  private streetCache: {
+    d: number;
+    intra: (StreetFlow & { ends: RoadEnds })[];
+    cross: (CrossFlow & { ends: RoadEnds })[];
+  } | null = null;
   // Perf follow-up (issue #82, owner review of the first B4 PR): per-district
   // median file footprint area (world units^2, districtFootprintsLarge's own
   // input) and the world-space spatial index resolveKey()'s JS point-in-
-  // polygon fallback queries -- both computed once per document, like every
-  // other cache above and in loadDocument() below.
+  // polygon fallback queries. The median is computed when a piece arrives,
+  // and the spatial index is built on the district's first hit test.
   private districtMedianArea: Map<number, number> = new Map();
-  private footprintIndex: FootprintIndex | null = null;
+  private footprintBatches = new Map<number, FootprintBatch[]>();
+  private neighbourhoodGutters = new Map<number, string>();
+  private footprintIndexes = new Map<number, FootprintIndex>();
+  private fileFootprintBounds = new Map<number, Bounds>();
+  private districtFootprintBounds = new Map<number, Bounds>();
 
-  // Issue #82 C2 (symbol cards): per-file world-space footprint area, like
-  // districtMedianArea above but per FILE rather than per district's
-  // median -- the 40px symbol gate (symbolCards.ts's fileCrossesSymbolGate)
-  // needs one file's own area, not its district's typical one. Computed once
-  // per document in loadDocument(); `symDecoded` caches decodeDistrictSymbols
-  // by the `DistrictSymbols` object's own identity (stable per successful
-  // fetch -- React/TanStack Query never mutates a cached response in place),
-  // so a district already decoded this session is never re-walked. `symAsked`
-  // is this document's own dedupe against calling `onNeedSymbols` for a
-  // district already requested (the CALLER also dedupes via a Set, but that
-  // doesn't stop this renderer from asking again every paint otherwise).
+  // The 40px gate uses each file's footprint area. Raw and decoded symbol
+  // documents share a weak cache in symbolCards.ts. The renderer keeps
+  // lookups for the symbols React currently holds and dedupes missing requests.
   private fileFootprintArea: Map<number, number> = new Map();
-  private symDecoded = new Map<DistrictSymbols, DecodedDistrictSymbols>();
-  private symAsked = new Set<number>();
+  private symbolSource: ReadonlyMap<number, DistrictSymbols> | null = null;
+  private loadedFilesByDistrict = new Map<number, Set<number>>();
+  private symFilesAsked = new Map<number, SymbolCardDepth>();
+  private symFullAsked = new Set<number>();
+  private symbolCardOrder: number[] = [];
+  private centerDistrict: number | null = null;
+  private centerSettled = false;
   // Rebuilt every paint by drawSymbolCardsPass: every symbol that actually
   // got a card drawn this frame (VIS, in the prototype's own terms) plus
   // its screen-space anchor -- rollReferences' "roll up to what's on
@@ -446,50 +513,35 @@ export class MapRenderer {
   // that sequence's click has been handled, whichever is first -- see
   // click()). renderGate.ts has the why.
   private renderGate = new RenderGate<MapRenderState>();
+  private streaming = new StreamingRender();
+  private streamedState: MapRenderState | null = null;
+  private preparedStreaming: {
+    doc: MapDocument;
+    districts: ReadonlyMap<number, MapDistrictDetail>;
+    indexes: ReadonlyMap<number, DistrictIndex>;
+  } | null = null;
   private quietTimer: ReturnType<typeof setTimeout> | null = null;
   private animId: number | null = null;
   /** Issue #248: a symbol step framed before its district symbols arrived. */
   private pendingLensStep: { target: LensTarget; hop: readonly LensTarget[]; camera: [number, number, number] } | null = null;
 
-  // Issue #51: transform-during-gesture state -- what preview()/
-  // driftExceeded()/gestureFrame() further down actually read and write;
-  // see those methods for why. rootG/drawnK/drawnTx/drawnTy are the <g>
-  // paint() last drew and the (k, tx, ty) it drew it at. previewRaf/
-  // settleTimer are a gesture's outstanding work; lastDriftRedraw
-  // rate-limits the mid-gesture forced paint().
-  private rootG: SVGGElement | null = null;
+  // Issue #51: scale the last painted strokes and labels during motion,
+  // then rebuild visible detail when the camera settles.
   private drawnK = 1;
   private drawnTx = 0;
   private drawnTy = 0;
   private previewRaf: number | null = null;
   private settleTimer: ReturnType<typeof setTimeout> | null = null;
-  private lastDriftRedraw = 0;
-  // Tuned against web/scripts/perf-bench.mjs on the corpus maps (numbers in
-  // the PR description). SETTLE_MS=140: short enough that a pause mid-drag
-  // reads as "the map is live," not "the map is stuck," long enough that a
-  // 40-step scripted drag (one pointermove roughly every frame) never fires
-  // it between two moves -- and see pointerDown and the "end" intent for why it also
-  // has to be short enough that an unrelated LATER tap's own click always
-  // beats a timer re-armed from it.
-  //
-  // DRIFT_PAN_FRACTION/DRIFT_ZOOM_LO/DRIFT_ZOOM_HI are this renderer's own
-  // choice, tuned on the bench -- the issue gave "panned > 1/3 viewport or r
-  // outside [0.67, 1.5]" as an example ("e.g."), not a spec. They're
-  // deliberately asymmetric on zoom: paint() only ever draws what's near the
-  // viewport at paint time (#49's culling), so panning OR zooming OUT
-  // (r < DRIFT_ZOOM_LO) can both reveal genuinely blank map beyond what was
-  // drawn -- that has to stay tight. Zooming IN (r > 1) can't reveal blank
-  // map; it only magnifies a SUBSET of what's already painted, at a dot
-  // density (#48) that goes stale-sparse rather than stale-blank until the
-  // next real paint() catches up -- an acceptable transient, so
-  // DRIFT_ZOOM_HI is set far looser than DRIFT_ZOOM_LO instead of mirroring
-  // it. (Re-benched with DRIFT_ZOOM_HI=4 on dify/n8n/aws-sdk-go-v2: see the
-  // PR description for the zoom numbers.)
+  private wheelActive = false;
+  private svgRect: DOMRect | null = null;
+  private reservedChromeBoxes: Array<[number, number, number, number]> | null = null;
+  private previewing = false;
+  private overviewFastSelected = false;
+  private labelledDistricts = new Set<number>();
+  private visibleDistricts: ReadonlySet<number> = new Set();
+  private lastDistrictViewport: string | undefined;
+  private lastDistrictCamera: string | undefined;
   private static readonly SETTLE_MS = 140;
-  private static readonly DRIFT_PAN_FRACTION = 1 / 3;
-  private static readonly DRIFT_ZOOM_LO = 0.67;
-  private static readonly DRIFT_ZOOM_HI = 4;
-  private static readonly DRIFT_REDRAW_MS = 250;
 
   // Issue #63: island districts fade in with zoom instead of being visible
   // (or nearly so) at the opening fit view. zf0 (= k/fitScale(), computed
@@ -542,6 +594,7 @@ export class MapRenderer {
   private readonly onHoverMove = (e: PointerEvent) => this.hoverMove(e);
   private readonly onHoverLeave = () => this.clearHover();
   private hoverKey: string | null = null;
+  private hoverSymbolDocument: DistrictSymbols | undefined;
   // A Package overview row can span several districts. Keep it in this same
   // renderer-owned hover path so map paint and pointer hover never need a
   // second React-side highlighting model.
@@ -584,38 +637,45 @@ export class MapRenderer {
   // outAdj/inAdj too, which this is derived from).
   private linkCache: { sel: number; result: { shown: RankedEdge[]; total: number } } | null = null;
 
-  constructor(svg: SVGSVGElement, callbacks: MapRendererCallbacks) {
+  private readonly mapLayer: HTMLElement;
+
+  constructor(svg: SVGSVGElement, callbacks: MapRendererCallbacks, surface: MapSurface, mapLayer: HTMLElement) {
     this.svg = svg;
-    this.hoverCard = new HoverCard(svg, this.HOVER);
+    this.surface = surface;
+    this.mapLayer = mapLayer;
+    this.hoverCard = new HoverCard(svg, this.HOVER, surface);
     this.callbacks = callbacks;
-    svg.addEventListener("pointerdown", this.onPointerDown);
-    svg.addEventListener("pointermove", this.onPointerMove);
-    svg.addEventListener("pointerup", this.onPointerUp);
-    svg.addEventListener("pointercancel", this.onPointerCancel);
-    svg.addEventListener("lostpointercapture", this.onLostCapture);
-    svg.addEventListener("wheel", this.onWheel, { passive: false });
-    svg.addEventListener("click", this.onClick);
+    surface.addEventListener("pointerdown", this.onPointerDown);
+    surface.addEventListener("pointermove", this.onPointerMove);
+    surface.addEventListener("pointerup", this.onPointerUp);
+    surface.addEventListener("pointercancel", this.onPointerCancel);
+    surface.addEventListener("lostpointercapture", this.onLostCapture);
+    surface.addEventListener("wheel", this.onWheel, { passive: false });
+    surface.addEventListener("click", this.onClick);
     if (this.HOVER) {
-      svg.addEventListener("pointermove", this.onHoverMove);
-      svg.addEventListener("pointerleave", this.onHoverLeave);
+      surface.addEventListener("pointermove", this.onHoverMove);
+      surface.addEventListener("pointerleave", this.onHoverLeave);
     }
   }
 
   destroy() {
+    this.discardStreaming();
     if (this.animId != null) cancelAnimationFrame(this.animId);
     this.cancelPendingGestureWork();
+    this.clearPreview();
+    if (this.drawMeasures) performance.clearMeasures("tolmap:draw");
     if (this.quietTimer != null) clearTimeout(this.quietTimer);
     this.quietTimer = null;
-    this.svg.removeEventListener("pointerdown", this.onPointerDown);
-    this.svg.removeEventListener("pointermove", this.onPointerMove);
-    this.svg.removeEventListener("pointerup", this.onPointerUp);
-    this.svg.removeEventListener("pointercancel", this.onPointerCancel);
-    this.svg.removeEventListener("lostpointercapture", this.onLostCapture);
-    this.svg.removeEventListener("wheel", this.onWheel);
-    this.svg.removeEventListener("click", this.onClick);
+    this.surface.removeEventListener("pointerdown", this.onPointerDown);
+    this.surface.removeEventListener("pointermove", this.onPointerMove);
+    this.surface.removeEventListener("pointerup", this.onPointerUp);
+    this.surface.removeEventListener("pointercancel", this.onPointerCancel);
+    this.surface.removeEventListener("lostpointercapture", this.onLostCapture);
+    this.surface.removeEventListener("wheel", this.onWheel);
+    this.surface.removeEventListener("click", this.onClick);
     if (this.HOVER) {
-      this.svg.removeEventListener("pointermove", this.onHoverMove);
-      this.svg.removeEventListener("pointerleave", this.onHoverLeave);
+      this.surface.removeEventListener("pointermove", this.onHoverMove);
+      this.surface.removeEventListener("pointerleave", this.onHoverLeave);
       this.clearHover();
       this.hoverCard.destroy();
     }
@@ -626,47 +686,51 @@ export class MapRenderer {
    * ramps. Route-finding (BFS over the import graph) lives in map/graph.ts
    * and is called from React (MapView), not here — the renderer only draws
    * whatever Route object it's handed in render(state). */
-  loadDocument(doc: MapDocument) {
-    // A render() still held from the previous document must never be
-    // applied over this one (see renderGate.ts); fit(false, state) paints
-    // the new document's state directly.
-    this.renderGate.drop();
+  loadDocument(doc: MapDocument, pieces?: MapRenderState["pieces"]) {
+    // Resize and pointer events can arrive before the first fit. Drop old
+    // state and queued work before replacing the document's indices.
+    this.state = null;
+    this.discardStreaming();
+    this.cancelCameraMotion();
+    this.clearPreview();
+    this.renderGate.release();
+    if (this.quietTimer != null) clearTimeout(this.quietTimer);
+    this.quietTimer = null;
+    this.pendingLensStep = null;
+    this.clickAllowed = false;
+    this.pinch = null;
+    if (this.gestures.active) this.svg.classList.remove("dragging");
+    this.gestures = new GestureRecognizer();
+    this.invalidateChromeBounds();
     this.overviewDistricts = null;
     this.clearOverviewDistrictHighlight();
-    this.maxLoc = Math.max(1, ...doc.N.map((r) => r[3]));
-    this.maxCh = Math.max(1, ...doc.N.map((r) => r[5]));
-    this.maxCx = Math.max(1, ...doc.N.map((r) => r[4]));
-    // Desktop hover's import-link preview (scope item 4): built once here,
-    // not per-hover -- see the HOVER fields' doc comment above.
-    const { adj, radj } = buildAdj(doc);
-    this.outAdj = adj;
-    this.inAdj = radj;
-    this.linkCache = null;
-
-    // Prominence order per district (issue #48): landmark files first (the
-    // map already treats them as a district's headline files), then the
-    // same FI + LOC/50 score drawLabels uses to decide which file labels
-    // earn the budget at low zoom -- so a district's first dots to reveal
-    // are the same files that would earn a label, not an unrelated ranking.
-    // Ties are broken by file index explicitly: two files can tie on every
-    // ranking term (zero fan-in, zero loc), and CLAUDE.md's determinism
-    // rule means that has to be spelled out rather than left to whatever
-    // order doc.N happens to iterate in (stable-sort would preserve that
-    // order today, but "today's iteration order" is not a rule).
+    if (this.HOVER) this.clearHover();
+    this.keyElements.clear();
+    this.svg.textContent = "";
+    this.detailLayer = null;
+    this.redrawSymbolDetail = null;
+    this.lastDistrictViewport = undefined;
+    this.lastDistrictCamera = undefined;
+    const base = pieces?.base ?? doc;
+    this.landmarkFiles = new Set(doc.L.map(([i]) => i));
+    this.baseMaxima = [1, 1, 1];
+    base.N.forEach(row => {
+      this.baseMaxima[0] = Math.max(this.baseMaxima[0], row[3]);
+      this.baseMaxima[1] = Math.max(this.baseMaxima[1], row[5]);
+      this.baseMaxima[2] = Math.max(this.baseMaxima[2], row[4]);
+    });
+    this.districtFiles.clear();
+    this.districtNeighbourhoods.clear();
+    this.districtMaxima.clear();
     this.districtOrder.clear();
     this.districtArea.clear();
     this.districtWorldBounds.clear();
+    this.districtBlobPaths.clear();
     this.fileRank.clear();
-    this.fileBasenames = doc.F.map((path) => path.split("/").pop()!);
-    this.fileLabelOrder = [...doc.N.keys()].sort((a, b) =>
-      (FI(doc, b) + LOC(doc, b) / 50) - (FI(doc, a) + LOC(doc, a) / 50) || a - b);
-    const basenameCounts = new Map<string, number>();
-    for (let i = 0; i < doc.N.length; i++) {
-      const key = `${D_(doc, i)}\0${this.fileBasenames[i]}`;
-      basenameCounts.set(key, (basenameCounts.get(key) ?? 0) + 1);
-    }
-    this.repeatedBasenames = new Set([...basenameCounts].filter(([, count]) => count >= 3).map(([key]) => key));
-    this.unconnectedFile = new Uint8Array(doc.N.length);
+    this.fileBasenames = [];
+    this.repeatedBasenames.clear();
+    this.unconnectedDistricts = new Set(Object.keys(doc.districts).map(Number)
+      .filter(d => districtClass(doc.districts[d]) === "unconnected"));
     this.drawableDistrictIds = Object.keys(doc.districts)
       .filter((d) => districtClass(doc.districts[d]) !== "unconnected");
     // A5 (district labels always on, issue #82): phone keeps its
@@ -679,70 +743,180 @@ export class MapRenderer {
       doc.districts[b].size - doc.districts[a].size || +a - +b);
     this.desktopLabelDistrictIds = [...this.drawableDistrictIds].sort((a, b) =>
       doc.districts[b].size - doc.districts[a].size || +a - +b);
-    this.roadFlows = aggregateDistrictFlows(doc);
-    this.roadPlan = buildRoadPlan(doc, this.roadFlows);
+    this.roadFlows = pieces ? new Map(pieces.flows.map(flow => [`${flow.a}-${flow.b}`, flow])) : aggregateDistrictFlows(doc);
+    this.roadPlan = buildRoadPlan(base, this.roadFlows);
+    this.extraRoadPlans.clear();
     this.roadMaxTotal = Math.max(1, ...this.roadPlan.map((r) => r.total));
-    this.hubSet = computeHubs(doc);
-    // B4: footprint mode, and its neighbourhood shade/centroid caches --
-    // see this class's own field comment above for why streetCache is NOT
-    // reset to a fresh value here (it's invalidated lazily, by district id,
-    // in getStreetPlan()) while these two are eager like every other
-    // per-document cache in this method.
+    this.hubSet = computeHubs(base);
     this.hasFootprints = !!doc.P;
-    this.neighbourhoodShade = doc.neighbourhoods ? assignNeighbourhoodShades(doc) : new Map();
-    this.neighbourhoodCentroid = doc.neighbourhoods ? neighbourhoodCentroids(doc) : new Map();
-    this.streetCache = null;
-    this.districtMedianArea = this.hasFootprints ? districtMedianFootprintArea(doc) : new Map();
-    this.footprintIndex = this.hasFootprints ? buildFootprintIndex(doc) : null;
-    // Issue #82 C2: a new document invalidates every symbol-card cache --
-    // decoded documents, the "already asked" dedupe, and the per-file area
-    // the 40px gate reads. Symbols themselves are NOT part of MapDocument
-    // (finding 30: a separate sibling, fetched lazily) so there's nothing to
-    // read out of `doc` here beyond the footprint areas.
-    this.fileFootprintArea = this.hasFootprints ? computeFileFootprintAreas(doc) : new Map();
-    this.symDecoded = new Map();
-    this.symAsked = new Set();
-    this.symVisible = new Set();
-    this.symScreenAnchor = new Map();
-    this.symDecodedByDistrict = new Map();
-    this.symLocalByGlobal = new Map();
+    this.neighbourhoodShade.clear();
+    this.neighbourhoodCentroid.clear();
+    this.districtMedianArea.clear();
+    this.footprintBatches.clear();
+    this.neighbourhoodGutters.clear();
+    this.footprintIndexes.clear();
+    this.fileFootprintBounds.clear();
+    this.districtFootprintBounds.clear();
+    this.fileFootprintArea.clear();
+    this.symbolSource = null;
+    this.loadedFilesByDistrict.clear();
+    this.symFilesAsked.clear();
+    this.symFullAsked.clear();
+    this.symbolCardOrder = [];
+    this.centerDistrict = null;
+    this.symVisible.clear();
+    this.symScreenAnchor.clear();
+    this.symDecodedByDistrict.clear();
+    this.symLocalByGlobal.clear();
     this.gSymRefs = null;
     this.gRoadsFade = null;
-    const isLandmark = new Set(doc.L.map(([i]) => i));
-    const byDistrict = new Map<number, number[]>();
-    for (let i = 0; i < doc.N.length; i++) {
-      const d = D_(doc, i);
-      this.unconnectedFile[i] = districtClass(doc.districts[String(d)]) === "unconnected" ? 1 : 0;
-      if (!byDistrict.has(d)) byDistrict.set(d, []);
-      byDistrict.get(d)!.push(i);
-    }
-    for (const [d, members] of byDistrict) {
-      members.sort((a, b) => {
-        const la = isLandmark.has(a) ? 1 : 0;
-        const lb = isLandmark.has(b) ? 1 : 0;
-        if (la !== lb) return lb - la;
-        const sa = FI(doc, a) + LOC(doc, a) / 50;
-        const sb = FI(doc, b) + LOC(doc, b) / 50;
-        if (sa !== sb) return sb - sa;
-        return a - b;
+    if (pieces) {
+      this.syncDocumentPieces(doc, undefined, pieces);
+    } else {
+      const members = new Map<number, number[]>();
+      doc.N.forEach((_, i) => {
+        const d = D_(doc, i);
+        if (!members.has(d)) members.set(d, []);
+        members.get(d)!.push(i);
       });
-      this.districtOrder.set(d, members);
-      members.forEach((i, rank) => this.fileRank.set(i, rank));
+      const neighbourhoods = new Map<number, string[]>();
+      for (const [id, row] of Object.entries(doc.neighbourhoods ?? {})) {
+        if (!neighbourhoods.has(row.d)) neighbourhoods.set(row.d, []);
+        neighbourhoods.get(row.d)!.push(id);
+      }
+      for (const [d, files] of members) {
+        this.installDistrictIndex(d, this.buildDistrictIndex(doc, files, neighbourhoods.get(d) ?? []));
+      }
+      this.updateDocumentGraph(buildAdj(doc));
     }
     for (const key in doc.districts) {
       const district = doc.districts[key];
       this.districtArea.set(+key, districtWorldArea(district));
-      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-      for (const poly of district.blob) for (const point of poly) {
-        x0 = Math.min(x0, point[0]); y0 = Math.min(y0, point[1]);
-        x1 = Math.max(x1, point[0]); y1 = Math.max(y1, point[1]);
+      // The bounds cover every polygon, including disjoint parts used for
+      // viewport culling and desktop district label placement.
+      const bounds = blobBox(district.blob);
+      if (bounds.every(Number.isFinite)) this.districtWorldBounds.set(+key, bounds);
+    }
+  }
+
+  private syncDocumentPieces(
+    doc: MapDocument,
+    previous: MapRenderState["pieces"],
+    next: NonNullable<MapRenderState["pieces"]>,
+    indexes?: ReadonlyMap<number, DistrictIndex>,
+  ) {
+    for (const d of changedDistricts(previous?.districts ?? new Map(), next.districts)) {
+      for (const i of this.districtFiles.get(d) ?? []) {
+        this.fileRank.delete(i);
+        delete this.fileBasenames[i];
+        this.fileFootprintArea.delete(i);
+        this.fileFootprintBounds.delete(i);
       }
-      // World bounding box of the district's polygons: the frame
-      // desktopDistrictLabelSpot lays its candidate rows and columns over.
-      if (Number.isFinite(x0) && Number.isFinite(y0) && Number.isFinite(x1) && Number.isFinite(y1)) {
-        this.districtWorldBounds.set(+key, [x0, y0, x1, y1]);
+      for (const id of this.districtNeighbourhoods.get(d) ?? []) {
+        this.neighbourhoodShade.delete(id);
+        this.neighbourhoodCentroid.delete(id);
+      }
+      if (previous?.districts.has(d) && !next.districts.has(d)) this.clearSymbolRequests(d);
+      this.districtFiles.delete(d);
+      this.districtOrder.delete(d);
+      this.districtNeighbourhoods.delete(d);
+      this.districtMedianArea.delete(d);
+      this.footprintBatches.delete(d);
+      this.neighbourhoodGutters.delete(d);
+      this.districtMaxima.delete(d);
+      this.footprintIndexes.delete(d);
+      this.districtFootprintBounds.delete(d);
+      const prefix = `${d}\0`;
+      for (const key of this.repeatedBasenames) if (key.startsWith(prefix)) this.repeatedBasenames.delete(key);
+      const piece = next.districts.get(d);
+      if (piece) this.installDistrictIndex(d, indexes?.get(d) ?? this.indexPiece(doc, piece));
+    }
+    this.updateDocumentGraph(next.adjacency);
+  }
+
+  private updateDocumentGraph({ adj, radj }: ReturnType<typeof buildAdj>) {
+    this.outAdj = adj;
+    this.inAdj = radj;
+    this.linkCache = null;
+    this.streetCache = null;
+    [this.maxLoc, this.maxCh, this.maxCx] = this.baseMaxima;
+    for (const [loc, churn, complexity] of this.districtMaxima.values()) {
+      this.maxLoc = Math.max(this.maxLoc, loc);
+      this.maxCh = Math.max(this.maxCh, churn);
+      this.maxCx = Math.max(this.maxCx, complexity);
+    }
+  }
+
+  private indexPiece(doc: MapDocument, piece: MapDistrictDetail): DistrictIndex {
+    // A piece includes remote endpoints for links. Its own files have the
+    // parcel geometry that belongs in this district's draw caches.
+    const files = Object.keys(piece.files).map(Number).filter(i => D_(doc, i) === piece.district);
+    return this.buildDistrictIndex(doc, files, Object.keys(piece.neighbourhoods));
+  }
+
+  private buildDistrictIndex(doc: MapDocument, files: number[], neighbourhoods: string[]): DistrictIndex {
+    const basenames: string[] = [];
+    const basenameCounts = new Map<string, number>();
+    const footprints: DistrictIndex["footprints"] = [];
+    let bounds: Bounds | undefined;
+    let loc = 1, churn = 1, complexity = 1;
+    for (const i of files) {
+      const basename = doc.F[i].split("/").pop()!;
+      basenames.push(basename);
+      basenameCounts.set(basename, (basenameCounts.get(basename) ?? 0) + 1);
+      loc = Math.max(loc, LOC(doc, i));
+      churn = Math.max(churn, CH(doc, i));
+      complexity = Math.max(complexity, CX_(doc, i));
+      const poly = doc.P?.[i];
+      if (poly && poly.length >= 3) {
+        const area = polygonArea(poly);
+        const box = ringBounds(poly);
+        footprints.push({ file: i, area, box });
+        bounds = bounds ? [
+          Math.min(bounds[0], box[0]), Math.min(bounds[1], box[1]),
+          Math.max(bounds[2], box[2]), Math.max(bounds[3], box[3]),
+        ] : box;
       }
     }
+    // A single large landmark should not prevent batching many small files.
+    const areas = footprints.map(({ area }) => area);
+    areas.sort((a, b) => a - b);
+
+    // Issue #48: landmark files first, then the same FI + LOC/50 score as
+    // labels. Break ties by file index so overlapping elements stay stable.
+    const order = [...files].sort((a, b) =>
+      Number(this.landmarkFiles.has(b)) - Number(this.landmarkFiles.has(a)) || this.compareFileProminence(doc, a, b));
+    const repeated: string[] = [];
+    for (const [basename, count] of basenameCounts) if (count >= 3) repeated.push(basename);
+    return {
+      files, neighbourhoods, basenames, repeated, footprints, bounds, order,
+      medianArea: areas[areas.length >> 1],
+      maxima: [loc, churn, complexity],
+      shades: assignNeighbourhoodShades(doc, neighbourhoods),
+      centroids: neighbourhoodCentroids(doc, files),
+    };
+  }
+
+  private installDistrictIndex(d: number, index: DistrictIndex) {
+    if (index.bounds) this.districtFootprintBounds.set(d, index.bounds);
+    if (index.medianArea !== undefined) this.districtMedianArea.set(d, index.medianArea);
+    this.districtFiles.set(d, index.files);
+    this.districtNeighbourhoods.set(d, index.neighbourhoods);
+    this.districtMaxima.set(d, index.maxima);
+    this.districtOrder.set(d, index.order);
+    index.order.forEach((i, rank) => this.fileRank.set(i, rank));
+    index.files.forEach((i, offset) => { this.fileBasenames[i] = index.basenames[offset]; });
+    for (const basename of index.repeated) this.repeatedBasenames.add(`${d}\0${basename}`);
+    for (const [id, shade] of index.shades) this.neighbourhoodShade.set(id, shade);
+    for (const [id, point] of index.centroids) this.neighbourhoodCentroid.set(id, point);
+    for (const { file, area, box } of index.footprints) {
+      this.fileFootprintArea.set(file, area);
+      this.fileFootprintBounds.set(file, box);
+    }
+  }
+
+  private compareFileProminence(doc: MapDocument, a: number, b: number): number {
+    return (FI(doc, b) + LOC(doc, b) / 50) - (FI(doc, a) + LOC(doc, a) / 50) || a - b;
   }
 
   /** issue #48: how much of file `i`'s dot to draw this frame, from 0 (skip
@@ -914,8 +1088,9 @@ export class MapRenderer {
     // floor below; otherwise a short landscape map is treated as desktop
     // after clamping (docs/UX.md §9, issue #180).
     const wasCompact = compactMap(this.mapBoxW, this.mapBoxH);
-    this.mapBoxW = this.svg.clientWidth;
-    this.mapBoxH = this.svg.clientHeight;
+    this.invalidateChromeBounds();
+    this.mapBoxW = Math.round(vw);
+    this.mapBoxH = Math.round(vh);
     const compactChanged = compactMap(this.mapBoxW, this.mapBoxH) !== wasCompact;
     this.cssW = vw;
     this.cssH = vh;
@@ -941,36 +1116,88 @@ export class MapRenderer {
     // one, the same as fit()'s non-anim path and render() do — otherwise a
     // leftover settle timer could fire a redundant repaint a moment later, or
     // a leftover preview transform could still be mid-flight when draw()
-    // below replaces rootG out from under it. draw() then re-establishes
+    // below replaces the frame. draw() then re-establishes
     // drawnK/drawnTx/drawnTy from the (k, tx, ty) computed here, so nothing
     // stale is left for a later gestureFrame() to compare against.
-    this.cancelPendingGestureWork();
+    if (!this.gestures.active && !this.wheelActive) this.cancelPendingGestureWork();
     const worldX = (prevVW / 2 - this.tx) / this.k;
     const worldY = (prevVH / 2 - this.ty) / this.k;
     this.k = this.clampK(this.k);
     this.tx = this.VW / 2 - worldX * this.k;
     this.ty = this.VH / 2 - worldY * this.k;
-    this.draw();
+    if (this.gestures.active || this.wheelActive) this.gestureFrame();
+    else this.draw();
   }
 
-  render(state: MapRenderState) {
+  render(state: MapRenderState, streamingOnly = false) {
+    if (streamingOnly) this.streamedState = state;
+    else this.discardStreaming();
     // docs/UX.md §7.1 rule 4: held while a gesture (or its quiet window) is
     // in progress, applied once when it ends -- see renderGate.ts.
     if (!this.renderGate.offer(state)) return;
-    this.applyRender(state);
+    if (streamingOnly) this.scheduleStreaming();
+    else this.applyRender(state);
   }
 
-  private applyRender(state: MapRenderState) {
+  private scheduleStreaming(settling = false) {
+    this.streaming.schedule(() => this.flushStreaming(), settling, () => this.prepareStreaming());
+  }
+
+  private prepareStreaming(): boolean {
+    const state = this.streamedState;
+    const previous = this.state?.pieces;
+    if (!state?.pieces || !previous || previous.base !== state.pieces.base) return false;
+    const next = state.pieces;
+    if (previous.districts === next.districts || !compactMap(this.mapBoxW, this.mapBoxH)) return false;
+    // Phone zoom traces put district indexing and the SVG paint in one long
+    // task. Prepare off the displayed state so hit testing stays in sync
+    // with the SVG, then install the prepared indices in the paint frame.
+    const indexes = new Map<number, DistrictIndex>();
+    for (const d of changedDistricts(previous.districts, next.districts)) {
+      const piece = next.districts.get(d);
+      if (piece) indexes.set(d, this.indexPiece(state.doc, piece));
+    }
+    if (!indexes.size) return false;
+    this.preparedStreaming = { doc: state.doc, districts: next.districts, indexes };
+    return true;
+  }
+
+  flushStreaming() {
+    const state = this.streamedState;
+    if (!state || this.renderGate.held) return;
+    const prepared = this.preparedStreaming;
+    const indexes = prepared?.doc === state.doc && prepared.districts === state.pieces?.districts
+      ? prepared.indexes
+      : undefined;
+    this.discardStreaming();
+    this.applyRender(state, indexes);
+  }
+
+  private discardStreaming() {
+    this.streaming.cancel();
+    this.streamedState = null;
+    this.preparedStreaming = null;
+  }
+
+  private applyRender(state: MapRenderState, indexes?: ReadonlyMap<number, DistrictIndex>) {
+    const previous = this.state;
+    if (previous?.doc !== state.doc || previous?.pieces !== state.pieces) {
+      if (state.pieces && previous?.pieces?.base === state.pieces.base) {
+        this.syncDocumentPieces(state.doc, previous?.pieces, state.pieces, indexes);
+      } else {
+        this.loadDocument(state.doc, state.pieces);
+      }
+    }
     this.state = state;
     // Issue #51: a real state change (selection, layer, geo, a route...)
-    // always gets a full paint(), never a transform -- preview() only ever
+    // gets a settled frame, never a transform -- preview() only ever
     // moves geometry that's still valid for the CURRENT state. Cancel
     // whatever gesture-settling work was pending so it can't fire moments
     // later against a state this paint() has already superseded.
     this.cancelPendingGestureWork();
-    this.draw();
+    if (!this.updateSymbolDetail(previous, state) && !this.updateOverviewSelection(previous, state)) this.draw();
     const pending = this.pendingLensStep;
-    if (pending && state.districtSymbols.has(pending.target.district)) {
+    if (pending && state.districtSymbols.get(pending.target.district)?.files.includes(pending.target.file)) {
       this.pendingLensStep = null;
       const [k, tx, ty] = pending.camera;
       // Refine the step only while its own camera move stands.
@@ -986,7 +1213,8 @@ export class MapRenderer {
    * `boundsCache`'s comment for the profile numbers this fixes and the
    * invalidation argument. */
   private bounds() {
-    const { doc, geo } = this.state!;
+    const { doc: document, geo, pieces } = this.state!;
+    const doc = pieces?.base ?? document;
     const c = this.boundsCache;
     const frame = this.viewInsets(this.insets.frame);
     const frameKey = `${frame.left},${frame.top},${frame.right},${frame.bottom}`;
@@ -1049,6 +1277,7 @@ export class MapRenderer {
    * `state` and gets exactly today's behaviour. */
   fit(anim: boolean, state?: MapRenderState) {
     if (state) {
+      this.discardStreaming();
       this.state = state;
       this.renderGate.drop();
     }
@@ -1061,31 +1290,77 @@ export class MapRenderer {
     const s = scaleToFit(b, this.VW, this.VH, safe);
     const nx = left + ((right - left) - (b[2] - b[0]) * s) / 2 - b[0] * s;
     const ny = fitCentreY(this.VW, this.VH, (b[3] - b[1]) * s, safe) - ((b[1] + b[3]) / 2) * s;
-    if (anim) this.glide(s, nx, ny);
+    if (anim) this.glide(s, nx, ny, 520, true);
     else {
-      this.cancelPendingGestureWork();
+      this.cancelCameraMotion();
       this.k = s;
       this.tx = nx;
       this.ty = ny;
-      this.draw();
+      this.finishOverviewFit();
+      if (!this.gestures.active && !this.releaseRenders()) this.draw();
     }
   }
-  private glide(nk: number, ntx: number, nty: number, ms = 520) {
+
+  private isOverviewTarget(k: number): boolean {
+    const target = this.renderGate.latest ?? this.state;
+    return !!target && k / this.fitScale() <= 1.2 && target.sel == null && target.selD == null &&
+      !target.route && !target.folderFiles && !target.lens && !target.lensComparison &&
+      !target.impactDistricts?.length && !target.impactFiles?.length;
+  }
+
+  private resetOverviewRequests() {
+    this.symFilesAsked.clear();
+    this.symFullAsked.clear();
+    this.symbolCardOrder = [];
+    this.centerDistrict = null;
+    this.centerSettled = false;
+    this.lastDistrictViewport = undefined;
+    this.lastDistrictCamera = undefined;
+  }
+
+  private finishOverviewFit(k = this.k) {
+    if (!this.isOverviewTarget(k)) return;
+    this.resetOverviewRequests();
+    terminateJsonWorker();
+    // draw() emits the settled overview viewport.
+  }
+
+  private glide(nk: number, ntx: number, nty: number, ms = 520, fitting = false) {
     const k0 = this.k;
     const x0 = this.tx;
     const y0 = this.ty;
     const t0 = performance.now();
     const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
     const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    this.cancelCameraMotion();
+    const zoomingOut = k0 / nk > 1.2;
+    const overview = (fitting || zoomingOut) && this.isOverviewTarget(nk);
+    const hideDetail = zoomingOut && nk / this.fitScale() <= 1.2;
     if (reduce) {
-      this.cancelPendingGestureWork();
       this.k = nk;
       this.tx = ntx;
       this.ty = nty;
-      this.draw();
+      if (overview) this.finishOverviewFit();
+      if (!this.gestures.active && !this.releaseRenders("immediate")) this.draw();
       return;
     }
-    if (this.animId != null) cancelAnimationFrame(this.animId);
+    if (this.quietTimer != null) clearTimeout(this.quietTimer);
+    this.quietTimer = null;
+    this.holdRenders();
+    const releaseDetail = overview && zoomingOut;
+    this.overviewGlide = releaseDetail ? "released" : hideDetail ? "hidden" : null;
+    if (hideDetail) this.detailLayer?.setAttribute("display", "none");
+    if (releaseDetail) {
+      this.gSymRefs = null;
+      if (this.HOVER) this.clearHover();
+      if (this.gRoadsFade) this.gRoadsFade.style.opacity = "";
+      this.clearOverviewDistrictHighlight();
+      if (this.detailLayer) this.detailLayer.textContent = "";
+      this.keyElements.clear();
+      this.redrawSymbolDetail = null;
+      this.finishOverviewFit(nk);
+      this.reportGlideViewport(nk, ntx, nty);
+    }
     const step = (now: number) => {
       const u = Math.min(1, (now - t0) / ms);
       const e = ease(u);
@@ -1093,20 +1368,20 @@ export class MapRenderer {
       this.tx = x0 + (ntx - x0) * e;
       this.ty = y0 + (nty - y0) * e;
       if (u < 1) {
-        // Issue #51: glide()'s intermediate frames are a gesture too -- move
-        // the drawn <g> with a transform (or force a real paint() if the
-        // drift bound says the culled content is going stale), the same as
-        // a drag/pinch/wheel frame, rather than rebuilding the SVG on every
-        // one of glide's ~30 animation frames.
-        this.gestureFrame();
+        // Issue #51: glide()'s intermediate frames use the same transform
+        // as drag and pinch, with one paint at the final camera position.
+        if (this.HOVER) this.clearHover();
+        this.applyPreview();
         this.animId = requestAnimationFrame(step);
       } else {
         // Animation complete: always a real paint(), not a transform left
         // to the settle timer, so the view is exactly right the instant the
         // glide visibly stops rather than up to SETTLE_MS later.
         this.animId = null;
+        this.overviewGlide = null;
+        if (overview) this.finishOverviewFit();
         this.cancelPendingGestureWork();
-        this.draw();
+        if (!this.gestures.active && !this.wheelActive && !this.releaseRenders("immediate")) this.draw();
       }
     };
     this.animId = requestAnimationFrame(step);
@@ -1135,10 +1410,10 @@ export class MapRenderer {
     const ny = cy - wy * this.k;
     if (anim) this.glide(this.k, nx, ny);
     else {
-      this.cancelPendingGestureWork();
+      this.cancelCameraMotion();
       this.tx = nx;
       this.ty = ny;
-      this.draw();
+      if (!this.gestures.active && !this.releaseRenders()) this.draw();
     }
   }
   /** Pan-only selection of a file (or, since the map stops at the file, a
@@ -1176,6 +1451,7 @@ export class MapRenderer {
     };
     if (geo === "t") {
       for (let file = 0; file < doc.N.length; file++) {
+        if (!doc.N[file]) continue;
         if (!wanted.has(D_(doc, file))) continue;
         const [x, y, w, h] = RECT(doc, file);
         put(x, y);
@@ -1236,14 +1512,17 @@ export class MapRenderer {
     const sy = this.VH / (this.cssH || this.VH);
     return { left: i.left * sx, top: i.top * sy, right: i.right * sx, bottom: i.bottom * sy };
   }
-  /** Read the live floating chrome boxes so variable-width controls,
-   * responsive panels and phone sheets reserve their visible rectangles in
-   * the SVG's current coordinate system. */
+  invalidateChromeBounds() {
+    this.svgRect = null;
+    this.reservedChromeBoxes = null;
+  }
+
+  /** The visible floating controls and panels in viewBox coordinates. */
   private chromeBoxes(): Array<[number, number, number, number]> {
-    const matrix = this.svg.getScreenCTM();
-    if (!matrix) return [];
-    const inverse = matrix.inverse();
-    const map = this.svg.getBoundingClientRect();
+    if (this.reservedChromeBoxes) return this.reservedChromeBoxes;
+    const map = this.svgRect ??= this.surface.getBoundingClientRect();
+    const sx = this.VW / (map.width || 1);
+    const sy = this.VH / (map.height || 1);
     const selectors = [
       "[data-command-bar]",
       "[data-desktop-actions]",
@@ -1256,13 +1535,6 @@ export class MapRenderer {
       "[data-phone-sheet]",
       "[data-side-sheet]",
     ].join(",");
-    const point = this.svg.createSVGPoint();
-    const toLocal = (x: number, y: number): [number, number] => {
-      point.x = x;
-      point.y = y;
-      const transformed = point.matrixTransform(inverse);
-      return [transformed.x, transformed.y];
-    };
     const boxes: Array<[number, number, number, number]> = [];
     const moving: Animation[] = [];
     this.svg.ownerDocument.querySelectorAll<HTMLElement>(selectors).forEach((chrome) => {
@@ -1273,34 +1545,27 @@ export class MapRenderer {
       // rect reads as the position the transition STARTS from. That is not
       // where the sheet will sit, so a repaint is owed once it has settled.
       if (typeof chrome.getAnimations === "function") {
-        for (const a of chrome.getAnimations()) if ("transitionProperty" in a && a.playState !== "finished") moving.push(a);
+        for (const animation of chrome.getAnimations()) {
+          if (animation.playState === "running" && Number.isFinite(animation.effect?.getComputedTiming().endTime)) moving.push(animation);
+        }
       }
       if (r.width <= 0 || r.height <= 0 || r.right <= map.left || r.left >= map.right || r.bottom <= map.top || r.top >= map.bottom) return;
-      const corners = [
-        toLocal(r.left, r.top),
-        toLocal(r.right, r.top),
-        toLocal(r.left, r.bottom),
-        toLocal(r.right, r.bottom),
-      ];
-      const xs = corners.map(([x]) => x);
-      const ys = corners.map(([, y]) => y);
-      const x = Math.min(...xs);
-      const y = Math.min(...ys);
-      boxes.push([x, y, Math.max(...xs) - x, Math.max(...ys) - y]);
+      boxes.push([(r.left - map.left) * sx, (r.top - map.top) * sy, r.width * sx, r.height * sy]);
     });
     if (moving.length) this.repaintWhenChromeSettles(moving);
+    this.reservedChromeBoxes = boxes;
     return boxes;
   }
   private chromeSettlePending = false;
-  /** Repaint once, when the chrome transitions read by `chromeBoxes` have
-   * ended, so labels are placed against the sheet's resting box. The repaint
-   * reads settled chrome (nothing left to wait for), so this cannot loop. */
+  /** Refresh placement against the resting boxes once the chrome settles. */
   private repaintWhenChromeSettles(animations: Animation[]) {
     if (this.chromeSettlePending) return;
     this.chromeSettlePending = true;
     void Promise.allSettled(animations.map((a) => a.finished)).then(() => {
       this.chromeSettlePending = false;
-      if (this.state && this.svg.isConnected && !this.gestures.active) this.draw();
+      this.invalidateChromeBounds();
+      if (this.state && this.svg.isConnected && !this.gestures.active && !this.wheelActive && this.animId == null &&
+          !this.redrawSymbolDetail?.()) this.draw();
     });
   }
   /** docs/UX.md §3.3: the chrome's real extent, from MapCanvas. A new
@@ -1309,10 +1574,11 @@ export class MapRenderer {
    * (the sheet changed detent) changes nothing on screen -- it only
    * reframes the NEXT programmatic move. Never moves the camera itself. */
   setInsets(next: FrameInsets) {
+    this.invalidateChromeBounds();
     const same = (a: Insets, b: Insets) => a.left === b.left && a.top === b.top && a.right === b.right && a.bottom === b.bottom;
     const frameChanged = !same(next.frame, this.insets.frame);
     this.insets = next;
-    if (frameChanged && this.state && !this.gestures.active) {
+    if (frameChanged && this.state && !this.gestures.active && !this.wheelActive && this.animId == null) {
       this.cancelPendingGestureWork();
       this.k = this.clampK(this.k);
       this.draw();
@@ -1423,7 +1689,7 @@ export class MapRenderer {
     const decoded = this.symDecodedByDistrict.get(target.district);
     if (!decoded) return false;
     for (const ancestor of ancestorsOf(decoded, local)) {
-      const rings = decoded.cardRings[ancestor];
+      const rings = decoded.cardContours(ancestor);
       if (!rings?.length) return false;
       const [x0, y0, x1, y1] = ringBounds(rings[0]);
       if (Math.min(Math.abs(x1 - x0), Math.abs(y1 - y0)) * this.k < 110) return false;
@@ -1469,15 +1735,13 @@ export class MapRenderer {
     const [cx, cy] = fitsHop ? [(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2] : geometry.point;
     const nx = (left + right) / 2 - cx * nk;
     const ny = (top + bottom) / 2 - cy * nk;
+    if (geometry.pending) this.pendingLensStep = { target, hop, camera: [nk, nx, ny] };
     if (anim) this.glide(nk, nx, ny);
     else {
-      this.cancelPendingGestureWork();
-      if (this.animId != null) cancelAnimationFrame(this.animId);
-      this.animId = null;
+      this.cancelCameraMotion();
       this.k = nk; this.tx = nx; this.ty = ny;
-      this.draw();
+      if (!this.gestures.active && !this.releaseRenders()) this.draw();
     }
-    if (geometry.pending) this.pendingLensStep = { target, hop, camera: [nk, nx, ny] };
   }
 
   /** World point and containing class-card short sides of a lens target. */
@@ -1485,15 +1749,14 @@ export class MapRenderer {
     const file = this.anchor(target.file);
     if (!target.symbol) return { point: file, sides: [], pending: false };
     const raw = this.state!.districtSymbols.get(target.district);
-    if (!raw) return { point: file, sides: [], pending: true };
-    const decoded = this.symDecoded.get(raw) ?? decodeDistrictSymbols(raw);
-    this.symDecoded.set(raw, decoded);
+    if (!raw || !raw.files.includes(target.file)) return { point: file, sides: [], pending: true };
+    const decoded = decodeDistrictSymbols(raw);
     const local = raw.symbols.findIndex(row => row[0] === target.file && (row[1] === target.symbol!.name || target.symbol!.name.endsWith(`.${row[1]}`)) && row[3] === target.symbol!.start);
-    const rings = local >= 0 ? decoded.cardRings[local] : null;
+    const rings = local >= 0 ? decoded.cardContours(local) : null;
     if (!rings?.length) return { point: file, sides: [], pending: false };
     const [x0, y0, x1, y1] = ringBounds(rings[0]);
     const sides = ancestorsOf(decoded, local).map(ancestor => {
-      const ring = decoded.cardRings[ancestor]?.[0];
+      const ring = decoded.cardContours(ancestor)?.[0];
       if (!ring) return 0;
       const [a0, b0, a1, b1] = ringBounds(ring);
       return Math.min(Math.abs(a1 - a0), Math.abs(b1 - b0));
@@ -1645,44 +1908,44 @@ export class MapRenderer {
   // "tolmap:draw" measure per frame for the life of a real session -- a
   // slow, silent memory leak in every visitor's tab for a number only the
   // bench ever reads.
+  private drawMeasures = 0;
   private draw() {
     if (!window.__TOLMAP_PERF__) {
       this.paint();
       return;
     }
-    performance.mark("tolmap:draw:start");
+    const start = performance.now();
     this.paint();
-    performance.mark("tolmap:draw:end");
-    performance.measure("tolmap:draw", "tolmap:draw:start", "tolmap:draw:end");
+    // The bench slices this timeline by index between snapshots. The cap
+    // leaves room for a full run without retaining timing data indefinitely.
+    if (this.drawMeasures === 1024) {
+      performance.clearMeasures("tolmap:draw");
+      this.drawMeasures = 0;
+    }
+    performance.measure("tolmap:draw", { start, duration: performance.now() - start });
+    this.drawMeasures++;
   }
 
   private paint() {
     const state = this.state;
     const svg = this.svg;
-    svg.setAttribute("viewBox", `0 0 ${this.VW} ${this.VH}`);
-    svg.textContent = "";
-    // A real paint() bakes fresh geometry at the CURRENT (k, tx, ty), so any
-    // in-flight preview transform is now stale by definition -- clear the
-    // class that scopes the non-scaling-stroke rule (see index.css) and
-    // forget the previous root, rather than leaving a removed <g> referenced.
-    svg.classList.remove("previewing");
-    this.rootG = null;
     if (!state) return;
-    const { doc, geo, layer, sel, selSym, selD, route, folderFiles, folderOnlyIslands } = state;
+    this.overviewFastSelected = false;
+    this.redrawSymbolDetail = null;
+    const { doc, geo, layer, sel, selSym, selD, selHSym, route, folderFiles, folderOnlyIslands } = state;
     const profile = layoutProfile(this.mapBoxW, this.mapBoxH);
     const desktopLabels = hasDesktopMapLabels(profile);
-    // 7d's placement rules apply to every shell; only desktop styling stays
-    // profile-gated. Always true; kept as a named constant only because the
-    // placement helpers take it as a parameter (dropping it is a wide cleanup).
+    this.clearPreview();
     const reserveMarkers = true;
-    const reservedChromeBoxes = reserveMarkers ? this.chromeBoxes() : [];
+    const reservedChromeBoxes = this.chromeBoxes();
+    const viewBox = `0 0 ${this.VW} ${this.VH}`;
+    if (svg.getAttribute("viewBox") !== viewBox) svg.setAttribute("viewBox", viewBox);
+    svg.textContent = "";
     const g = el("g", {});
     svg.appendChild(g);
     // Issue #51: remember exactly what this paint() drew at, so a later
-    // gesture frame can move `g` with a transform (preview()) instead of
-    // rebuilding it, and so settle()/driftExceeded() know how far the
-    // transform has stretched from the geometry actually baked into the DOM.
-    this.rootG = g;
+    // gesture frame can move the SVG with a transform (preview()) using the
+    // geometry baked into the DOM at this camera position.
     this.drawnK = this.k;
     this.drawnTx = this.tx;
     this.drawnTy = this.ty;
@@ -1693,6 +1956,7 @@ export class MapRenderer {
     // each re-call it when one value serves the whole frame.
     const fs = this.fitScale();
     const zf0 = this.k / fs;
+    const outlinesOnly = this.outlinesOnly(zf0);
     // Issue #63: the zoom-out anchor for islandFadeOpacity's V curve -- see
     // that method's own comment. `fullScale()` is bounds()-cached the same
     // way `fitScale()` is (issue #64), so this is one more O(1) division,
@@ -1719,7 +1983,7 @@ export class MapRenderer {
     // does; the separately RANKED, CAPPED subset (getSelLinks(), further
     // down) only decides which lines get drawn and never narrows this set.
     const blast = computeBlast(doc, sel, selSym);
-    const selNeighbours = !route && !blast && sel != null && !this.unconnectedFile[sel]
+    const selNeighbours = !route && !blast && sel != null && !this.unconnectedDistricts.has(D_(doc, sel))
       ? { out: this.outAdj.get(sel) ?? [], in: this.inAdj.get(sel) ?? [] } : null;
     const dim: ReadonlySet<number> | null = folderFiles
       ? folderFiles
@@ -1781,47 +2045,46 @@ export class MapRenderer {
     if (dim && (!folderFiles || folderOnlyIslands))
       for (const i of dim) islandExceptionDistricts.add(D_(doc, i));
 
+    const detailView = this.worldViewport(32);
+    const world = `translate(${this.tx} ${this.ty}) scale(${this.k})`;
+    this.districtPaths.clear();
     if (geo !== "t") {
-      for (const d of this.drawableDistrictIds) {
-        const on = selD === +d;
-        // Islands are real places but not the map's subject (issue #34): a
-        // thinner, fainter outline is the de-emphasis mechanism here,
-        // rather than a second colour scheme (districtColor stays the only
-        // source of hue, per spec). Unconnected districts were skipped above.
-        const faint = districtClass(doc.districts[d]) === "island";
-        const districtFaded = dimDistricts != null && !dimDistricts.has(+d);
-        // Issue #63: an island not yet islandFadeVisible() this frame draws
-        // NOTHING here -- the same #49 "don't create the element at all"
-        // rule the file-dot budget already uses, so a tap over its area
-        // falls through to whatever's underneath (nothing, on an island's
-        // own offshore ring) instead of selecting an effectively-invisible
-        // place. Above that bound, `iFade` scales fill/stroke opacity
-        // continuously toward 1, so crossing it is not a visible pop --
-        // islandFadeVisible()'s own comment is why the gate isn't a raw
-        // `iFade <= EPS` compare (this polygon's own rendered opacity is
-        // what has to clear EPS, not the multiplier). Always exactly 1 (a
-        // no-op ×1) for mainland/unconnected, so this never touches their
-        // numbers.
-        const iFade = faint ? this.islandFadeForDistrict(+d, zf0, islandFadeFloorZf, islandExceptionDistricts) : 1;
-        if (faint && !this.islandFadeVisible(iFade)) continue;
-        doc.districts[d].blob.forEach((poly) => {
+      const outlines = el("g", { transform: world, "data-district-outlines": "" });
+      g.appendChild(outlines);
+      for (const key of this.drawableDistrictIds) {
+        const d = +key;
+        const bounds = this.districtWorldBounds.get(d);
+        if (bounds && !viewportOverlap(bounds, detailView)) continue;
+        const district = doc.districts[key];
+        const faint = districtClass(district) === "island";
+        const faded = dimDistricts != null && !dimDistricts.has(d);
+        // Issue #63: skip islands until their own stroke is visibly opaque.
+        // Hidden hit targets otherwise catch taps even on an empty offshore ring.
+        // Above the threshold, the gradual fill/stroke fade avoids a pop.
+        const fade = faint ? this.islandFadeForDistrict(d, zf0, islandFadeFloorZf, islandExceptionDistricts) : 1;
+        if (faint && !this.islandFadeVisible(fade)) continue;
+        const paths: SVGPathElement[] = [];
+        let blobPaths = this.districtBlobPaths.get(d);
+        if (!blobPaths) {
+          blobPaths = district.blob.map(worldRingPath);
+          this.districtBlobPaths.set(d, blobPaths);
+        }
+        for (const data of blobPaths) {
           const path = el("path", {
-            d: "M" + poly.map((q) => this.X(q[0]).toFixed(1) + " " + this.Y(q[1]).toFixed(1)).join("L") + "Z",
-            fill: districtColor(doc, +d),
-            "fill-opacity": (layer === "d" ? (on ? 0.3 : districtFaded ? 0.035 : faint ? 0.07 : 0.14) : on ? 0.16 : districtFaded ? 0.02 : faint ? 0.03 : 0.06) * iFade,
-            stroke: on ? "var(--hot)" : districtColor(doc, +d),
-            "stroke-width": on ? 2.6 : faint ? 0.9 : 1.5,
-            "stroke-opacity": (on ? 1 : districtFaded ? 0.22 : faint ? 0.4 : 0.7) * iFade,
+            d: data,
             "stroke-linejoin": "round",
             class: "hit",
             "pointer-events": "all",
-            "data-k": "d:" + d,
+            "data-k": "d:" + key,
           });
-          const t = el("title", {});
-          t.textContent = `${doc.names[d]} — ${doc.districts[d].size} files`;
-          path.appendChild(t);
-          g.appendChild(path);
-        });
+          this.styleDistrictPath(path, d, selD === d, faint, faded, fade);
+          const title = el("title", {});
+          title.textContent = `${doc.names[key]} — ${district.size} files`;
+          path.appendChild(title);
+          outlines.appendChild(path);
+          paths.push(path);
+        }
+        this.districtPaths.set(d, paths);
       }
       this.drawLensAreas(g);
       // A3 (import roads, issue #82): drawn after every district polygon so
@@ -1837,15 +2100,14 @@ export class MapRenderer {
       g.appendChild(gRoads);
       this.gRoadsFade = gRoads;
       this.drawRoads(gRoads);
-      // B4 (streets, issue #82 scope item 4): only inside a FOCUSED district
-      // -- `selD` is exactly "focused" here (the same flag the district loop
-      // above uses for its own `on` highlight), never every district at
-      // once, which is what keeps this from being a second, redundant road
-      // layer on top of drawRoads() at the overview.
-      if (selD != null) this.drawStreets(g, selD);
     } else {
       this.gRoadsFade = null;
     }
+
+    const detail = el("g", { "data-detail-layer": "" });
+    this.detailLayer = detail;
+    g.appendChild(detail);
+    if (!outlinesOnly && geo !== "t" && selD != null) this.drawStreets(detail, selD);
 
     const CELL = geo === "p" && doc.P && zf0 > PARCEL_ZOOM;
     const ROOMS = geo === "p" && zf0 > BUILD_ZOOM;
@@ -1861,15 +2123,15 @@ export class MapRenderer {
     // today, since footprint mode's own `geo !== "t"` covers "r" and "p"
     // both -- CELL keeps first-match priority defensively, not because a
     // real conflict is expected).
-    const FOOTPRINTS = this.hasFootprints && geo !== "t";
+    const FOOTPRINTS = !outlinesOnly && this.hasFootprints && geo !== "t";
     // Perf follow-up: only the district ("d") layer's fill is a pure
     // function of (district, shade) -- see the per-file loop's own comment
-    // on batchFootprint/footprint for why churn/complexity/package stay
+    // on drawFootprintBatches/footprint for why churn/complexity/package stay
     // per-file-element on every layer.
     const BATCH_LAYER = layer === "d";
-    const footprintBatches = new Map<string, { d: number; shade: number | null; parts: string[] }>();
+    const batchDistricts = new Set<number>();
     const defs = CELL ? el("defs", {}) : null;
-    if (defs) g.appendChild(defs);
+    if (defs) detail.appendChild(defs);
     // Issue #48: files that must never be thinned or culled, whatever their
     // district's dot budget says -- landmarks, the current selection, and
     // anything a route or blast radius is highlighting. `dim`, despite the
@@ -1879,9 +2141,41 @@ export class MapRenderer {
     // treats as important, including a search/panTo landing on `sel` --
     // panTo/panToDistrict don't need their own zoom-reveals-target logic
     // because the file they land on is always in this set.
-    const alwaysDrawn = new Set<number>(doc.L.map(([i]) => i));
+    const alwaysDrawn = new Set(this.landmarkFiles);
     if (sel != null) alwaysDrawn.add(sel);
     if (dim) for (const i of dim) alwaysDrawn.add(i);
+    const view = this.worldViewport();
+    const visibleDistricts = new Set<number>();
+    this.visibleDistricts = visibleDistricts;
+    const detailDistricts = new Set<number>();
+    for (const d of this.drawableDistrictIds.map(Number)) {
+      const bounds = this.districtWorldBounds.get(d);
+      if (bounds && viewportOverlap(bounds, view)) visibleDistricts.add(d);
+      if (!bounds || viewportOverlap(bounds, detailView)) detailDistricts.add(d);
+    }
+    if (FOOTPRINTS && !CELL && BATCH_LAYER) {
+      for (const d of detailDistricts) {
+        if (!this.districtFootprintsLarge(d)) batchDistricts.add(d);
+      }
+    }
+    const protectedDistricts = new Set(islandExceptionDistricts);
+    if (blast) for (const i of blast.set) protectedDistricts.add(D_(doc, i));
+    if (route) for (const i of route.path) protectedDistricts.add(D_(doc, i));
+    for (const d of state.impactDistricts ?? []) protectedDistricts.add(d);
+    const impactPaths = new Set(state.impactFiles ?? []);
+    if (impactPaths.size) doc.F.forEach((file, i) => {
+      if (impactPaths.has(file)) protectedDistricts.add(D_(doc, i));
+    });
+    const paintFiles = new Set<number>();
+    // Treemap tiles have their own coordinate layout, independent of blobs.
+    if (!outlinesOnly) {
+      for (const [d, files] of this.districtFiles) {
+        if (this.unconnectedDistricts.has(d) || (geo !== "t" && !detailDistricts.has(d))) continue;
+        for (const i of files) paintFiles.add(i);
+      }
+      for (const i of alwaysDrawn) if (doc.N[i]) paintFiles.add(i);
+    }
+    const filesInView = [...paintFiles].sort((a, b) => a - b);
     // Issue #82 C2 scope item 2 (D1): every file eligible for symbol cards
     // this paint -- its own on-screen footprint is >= 40px, or it's the
     // current selection (symbolCards.ts's fileCrossesSymbolGate). Computed
@@ -1906,27 +2200,27 @@ export class MapRenderer {
     const symbolGateFiles = FOOTPRINTS
       ? (() => {
           const set = new Set<number>();
-          for (const [i, area] of this.fileFootprintArea) {
-            const selected = i === sel;
-            if (!selected && zf0 <= 1) continue;
-            if (fileCrossesSymbolGate(area, this.k, selected)) set.add(i);
+          for (const i of filesInView) {
+            const area = this.fileFootprintArea.get(i);
+            if (area != null && (i === sel || zf0 > 1) && fileCrossesSymbolGate(area, this.k, i === sel)) set.add(i);
           }
-          if (sel != null && this.fileFootprintArea.has(sel)) set.add(sel);
           return set;
         })()
       : null;
     const filesNeedingCards: number[] = [];
-    for (let i = 0; i < doc.N.length; i++) {
-      if (this.unconnectedFile[i]) continue;
+    for (const i of filesInView) {
+      if (this.unconnectedDistricts.has(D_(doc, i)) || !this.hasFileGeometry(i)) continue;
       if (CELL && doc.P![String(i)]) {
         const p = this.px(i);
         const cx = this.X(p[0]);
         const cy = this.Y(p[1]);
         if (cx < -260 || cx > this.VW + 260 || cy < -260 || cy > this.VH + 260) continue;
-        this.plot(g, defs!, i, dim, ROOMS);
+        this.plot(detail, defs!, i, dim, ROOMS);
         continue;
       }
       if (FOOTPRINTS && doc.P![String(i)]) {
+        const bounds = this.fileFootprintBounds.get(i);
+        if (bounds && !viewportOverlap(bounds, detailView)) continue;
         // Perf follow-up (issue #82, owner review): only files that need
         // their OWN styling this paint (alwaysDrawn -- landmarks, the
         // selection, a route/blast/folder member) or that sit in a district
@@ -1941,14 +2235,11 @@ export class MapRenderer {
         // for the card pass to draw on top of and hit-test against.
         const d = D_(doc, i);
         const inSymbolGate = !!symbolGateFiles?.has(i);
-        if (BATCH_LAYER && !alwaysDrawn.has(i) && !this.districtFootprintsLarge(d) && !inSymbolGate) {
-          this.batchFootprint(footprintBatches, i, d, zf0, islandFadeFloorZf, islandExceptionDistricts);
-        } else {
-          const drawn = this.footprint(g, i, dim, zf0, islandFadeFloorZf, islandExceptionDistricts, folderFiles);
-          // Use the footprint's bounds for card culling too: older maps can
-          // place the file's layout anchor far outside its visible polygon.
-          if (inSymbolGate && drawn) filesNeedingCards.push(i);
-        }
+        if (batchDistricts.has(d) && !alwaysDrawn.has(i) && !inSymbolGate && this.fileFootprintArea.has(i)) continue;
+        const drawn = this.footprint(detail, i, dim, zf0, islandFadeFloorZf, islandExceptionDistricts, folderFiles);
+        // Use footprint bounds for card culling: older maps can place the
+        // file's layout anchor far outside its visible polygon.
+        if (inSymbolGate && drawn) filesNeedingCards.push(i);
         continue;
       }
       // §5's room gate applies to point marks only. District polygons and
@@ -2043,7 +2334,7 @@ export class MapRenderer {
       // stroke on `node` stays intact.
       if (folderFiles?.has(i)) {
         if (node.tagName === "circle") {
-          g.appendChild(
+          detail.appendChild(
             el("circle", {
               cx: node.getAttribute("cx")!,
               cy: node.getAttribute("cy")!,
@@ -2056,7 +2347,7 @@ export class MapRenderer {
             }),
           );
         } else {
-          g.appendChild(
+          detail.appendChild(
             el("rect", {
               x: (Number(node.getAttribute("x")) - 0.8).toFixed(1),
               y: (Number(node.getAttribute("y")) - 0.8).toFixed(1),
@@ -2072,13 +2363,16 @@ export class MapRenderer {
           );
         }
       }
-      g.appendChild(node);
+      detail.appendChild(node);
     }
 
-    const reservedHubCandidates = reserveMarkers ? this.hubCandidates() : null;
+    const reservedHubCandidates = outlinesOnly ? [] : reserveMarkers ? this.hubCandidates() : null;
     const reservedMarkerBoxes = (reservedHubCandidates ?? []).map(
       ({ cx, cy, r }): [number, number, number, number] => [cx - r - 1, cy - r - 1, 2 * (r + 1), 2 * (r + 1)],
     );
+
+    const noSelection = sel == null && selD == null && !route && !folderFiles && !state.lens && !state.lensComparison;
+    this.reportDistrictViewport(view, visibleDistricts, protectedDistricts, zf0, noSelection, filesNeedingCards.length > 0);
 
     // B4 (nested footprints, issue #82 scope item 2; perf follow-up): flush
     // the batched footprint fills, THEN draw neighbourhood gutters -- both
@@ -2087,35 +2381,34 @@ export class MapRenderer {
     // what makes it read as a gap rather than a boundary line) and AFTER
     // drawRoads/drawStreets (already true: those ran earlier in this method,
     // before the per-file loop). Batched fills carry no data-k and are
-    // pointer-events:none by construction (see flushFootprintBatches/
-    // batchFootprint) -- resolveKey()'s JS point-in-polygon fallback is what
+    // pointer-events:none by construction (see drawFootprintBatches) -- resolveKey()'s JS point-in-polygon fallback is what
     // makes those files tappable/hoverable at all now; there is no DOM hit
     // target left to draw "above roads" for them (scope item 6's own small-
     // footprint hit circles are retired for the same reason: a world-space
     // index tests the file's REAL polygon, which is strictly more precise
     // than a synthetic circle ever was, for every batched file at once).
-    if (FOOTPRINTS) {
-      this.flushFootprintBatches(g, footprintBatches, dim, zf0, islandFadeFloorZf, islandExceptionDistricts);
-      this.drawNeighbourhoodGutters(g, zf0, islandFadeFloorZf, islandExceptionDistricts, selD);
+    const symbolCards = FOOTPRINTS ? el("g", { "data-symbol-card-layer": "" }) : null;
+    const drawCards = (group: SVGGElement, chromeBoxes: ReadonlyArray<[number, number, number, number]>) => this.drawSymbolCardsPass(
+      group, filesNeedingCards, selHSym, chromeBoxes, reservedMarkerBoxes, reserveMarkers,
+    );
+    if (FOOTPRINTS && symbolCards) {
+      const fills = el("g", { transform: world });
+      detail.appendChild(fills);
+      this.drawFootprintBatches(fills, batchDistricts, alwaysDrawn, symbolGateFiles!, dim != null, zf0, islandFadeFloorZf, islandExceptionDistricts);
+      this.drawNeighbourhoodGutters(detail, world, zf0, islandFadeFloorZf, islandExceptionDistricts, selD, detailDistricts);
       // Issue #82 C2: symbol cards, drawn on top of every footprint/gutter
       // above. Populates symVisible/symScreenAnchor/symDecodedByDistrict for
       // the reference-line pass at the very end of paint() (below) and for a
       // later hover-only redraw (renderSymbolRefs, called without a full
       // repaint -- see setHover's "hs:" branch).
-      this.drawSymbolCardsPass(
-        g,
-        filesNeedingCards,
-        state.selHSym,
-        reserveMarkers ? reservedChromeBoxes : null,
-        reservedMarkerBoxes,
-        reserveMarkers,
-      );
+      detail.appendChild(symbolCards);
+      drawCards(symbolCards, reservedChromeBoxes);
     } else {
+      this.refreshDecodedSymbols(state.districtSymbols, []);
       this.cardLabelBoxes = [];
+      this.cardedFileBBox.clear();
       this.symVisible = new Set();
       this.symScreenAnchor = new Map();
-      this.symDecodedByDistrict = new Map();
-      this.symLocalByGlobal = new Map();
     }
 
     // blast radius: a thread from every file that names this symbol
@@ -2125,7 +2418,7 @@ export class MapRenderer {
       const oy = this.Y(o[1]);
       blast.files.forEach((j) => {
         const q = this.anchor(j);
-        g.appendChild(
+        detail.appendChild(
           el("line", {
             x1: this.X(q[0]).toFixed(1),
             y1: this.Y(q[1]).toFixed(1),
@@ -2140,7 +2433,7 @@ export class MapRenderer {
       });
       blast.files.forEach((j) => {
         const q = this.anchor(j);
-        g.appendChild(
+        detail.appendChild(
           el("circle", {
             cx: this.X(q[0]).toFixed(1),
             cy: this.Y(q[1]).toFixed(1),
@@ -2160,7 +2453,7 @@ export class MapRenderer {
         const p = this.anchor(i);
         return [this.X(p[0]), this.Y(p[1])];
       });
-      g.appendChild(
+      detail.appendChild(
         el("polyline", {
           points: pts.map((q) => q[0].toFixed(1) + "," + q[1].toFixed(1)).join(" "),
           fill: "none",
@@ -2177,7 +2470,7 @@ export class MapRenderer {
         }),
       );
       pts.forEach((q, n) =>
-        g.appendChild(
+        detail.appendChild(
           el("circle", {
             cx: q[0].toFixed(1),
             cy: q[1].toFixed(1),
@@ -2199,7 +2492,7 @@ export class MapRenderer {
 
     // Selection links: persistent, redrawn by every real paint() (not an
     // ephemeral hover overlay -- this lives inside `g`, so it moves with
-    // rootG's own preview transform during a gesture same as everything
+    // the SVG preview transform during a gesture same as everything
     // else here, and simply gets rebuilt like the rest of `g` on the next
     // real paint()). Ranked/capped the same way hover's own preview is
     // (getSelLinks -> map/graph.ts's rankedNeighbours, LINK_PREVIEW_MAX);
@@ -2215,7 +2508,7 @@ export class MapRenderer {
       const oy = this.Y(o[1]);
       for (const { j, dir } of shown) {
         const p = this.anchor(j);
-        g.appendChild(
+        detail.appendChild(
           el("line", {
             x1: ox.toFixed(1),
             y1: oy.toFixed(1),
@@ -2229,24 +2522,15 @@ export class MapRenderer {
           }),
         );
       }
-      for (const { j, dir } of shown) this.ring(g, j, dir === "out" ? "var(--link-out)" : "var(--link-in)", fs);
+      for (const { j, dir } of shown) this.ring(detail, j, dir === "out" ? "var(--link-out)" : "var(--link-in)", fs);
     }
 
     // Every profile reserves live chrome, hub rings and
     // symbol-card labels before district labels. Phone keeps A5's compact
     // district ordering and label position. Hub, folder, neighbourhood and
     // file labels continue to share the same list.
-    const placed: Array<[number, number, number, number]> = [];
-    if (reserveMarkers) {
-      placed.push(...reservedChromeBoxes, ...reservedMarkerBoxes, ...this.cardLabelBoxes);
-    }
     const districtLabelLayer = el("g", {});
-    this.placeDistrictLabels(districtLabelLayer, alwaysDrawn, islandFadeFloorZf, islandExceptionDistricts, placed, desktopLabels, reserveMarkers);
-    // CI review finding (issue #82 C2): seed the SAME shared list with every
-    // carded file's own screen bbox (recorded by drawSymbolCardsPass, which
-    // already ran above) so that hub, folder and file labels stay clear of
-    // symbol hit targets. See cardedFileBBox's own doc comment.
-    for (const [x0, y0, x1, y1] of this.cardedFileBBox.values()) placed.push([x0, y0, x1 - x0, y1 - y0]);
+    const contentLabels = el("g", { "data-content-label-layer": "" });
     // B4 scope item 5: neighbourhood labels share the SAME collision list
     // ("below district names", spec) but are placed later, inside
     // placeContentLabels (after folder labels and hub labels, before file
@@ -2259,7 +2543,7 @@ export class MapRenderer {
     // before the folder-label pass ever ran, so "workflow folder label
     // appears after zooming in" started failing.
 
-    if (sel != null && !this.unconnectedFile[sel]) this.ring(g, sel, "var(--hot)", fs);
+    if (sel != null && !this.unconnectedDistricts.has(D_(doc, sel))) this.ring(detail, sel, "var(--hot)", fs);
 
     // A4 (hubs, issue #82): rings drawn after roads and the file-dot loop
     // (both earlier in this method), so a hub ring's hit
@@ -2268,27 +2552,38 @@ export class MapRenderer {
     // after folder labels -- folder labels existed before this PR and hubs
     // did not, so a folder label's established placement priority isn't
     // demoted by a brand-new label kind sharing the same collision budget.
-    const hubCandidates = this.drawHubRings(g, reservedHubCandidates ?? undefined);
+    const hubCandidates = this.drawHubRings(detail, reservedHubCandidates ?? undefined);
     // District labels reserve visible ring boxes but may still sit inside the
     // larger transparent touch target. Keep their explicit district hit target
     // above that target so the name remains tappable.
-    g.appendChild(districtLabelLayer);
+    detail.appendChild(districtLabelLayer);
 
     // A5: folder labels, then hub labels, then file labels -- the tail of
     // the old drawLabels(), now reusing the SAME `placed` list rather than a
     // fresh local one (see placeDistrictLabels's own call above for why).
-    this.placeContentLabels(g, placed, alwaysDrawn, zf0, hubCandidates, desktopLabels, reserveMarkers, desktopRoomDistricts, desktopRoomExceptions);
+    const drawLabels = (chromeBoxes: ReadonlyArray<[number, number, number, number]>) => {
+      this.labelledDistricts.clear();
+      const placed = [...chromeBoxes, ...reservedMarkerBoxes, ...this.cardLabelBoxes];
+      this.placeDistrictLabels(districtLabelLayer, alwaysDrawn, islandFadeFloorZf, islandExceptionDistricts, placed, desktopLabels, reserveMarkers);
+      // Keep lower-priority labels clear of symbol hit targets as well as
+      // the card text, while district names only reserve the card text.
+      for (const [x0, y0, x1, y1] of this.cardedFileBBox.values()) placed.push([x0, y0, x1 - x0, y1 - y0]);
+      if (!outlinesOnly) this.placeContentLabels(contentLabels, placed, alwaysDrawn, zf0, hubCandidates, desktopLabels, reserveMarkers, desktopRoomDistricts, desktopRoomExceptions, filesInView, detailDistricts);
+    };
+    detail.appendChild(contentLabels);
+    drawLabels(reservedChromeBoxes);
 
     // Issue #82 C2 scope item 4: reference lines for the selected symbol (if
     // any), topmost so they read over labels and hub rings -- a fresh,
     // persistent group every paint(), repopulated here for the initial
     // draw and later in place (no full repaint) by setHover/hoverSymbol.
-    this.gSymRefs = el("g", {});
-    g.appendChild(this.gSymRefs);
-    this.renderSymbolRefs(state.selHSym);
+    const symbolRefs = el("g", { "data-symbol-ref-layer": "" });
+    this.gSymRefs = symbolRefs;
+    detail.appendChild(symbolRefs);
+    this.renderSymbolRefs(selHSym);
 
-    this.drawLensComparison(g, zf0, districtLabelLayer);
-    this.drawLens(g, zf0, districtLabelLayer);
+    this.drawLensComparison(detail, zf0, districtLabelLayer);
+    this.drawLens(detail, zf0, districtLabelLayer);
 
     // key -> every element carrying it, rebuilt fresh this paint (one
     // querySelectorAll over exactly what was just drawn, one loop -- see
@@ -2300,15 +2595,7 @@ export class MapRenderer {
     // the largest maps.
     if (this.HOVER) {
       this.keyElements.clear();
-      for (const e of Array.from(svg.querySelectorAll("[data-k]"))) {
-        const k = e.getAttribute("data-k")!;
-        let bucket = this.keyElements.get(k);
-        if (!bucket) {
-          bucket = [];
-          this.keyElements.set(k, bucket);
-        }
-        bucket.push(e);
-      }
+      this.indexHoverKeys(svg);
     }
 
     // "Re-apply it after any paint if the pointer is still over the same
@@ -2333,13 +2620,191 @@ export class MapRenderer {
         if (!(kind === "f" && paths.has(doc.F[Number(raw)])) && !(kind === "d" && districts.has(Number(raw)))) continue;
         const copy = node.cloneNode(false) as SVGElement;
         copy.removeAttribute("data-k"); copy.removeAttribute("class");
+        if (kind === "d") copy.setAttribute("transform", world);
         copy.setAttribute("fill", "none"); copy.setAttribute("stroke", "var(--accent)");
-        copy.setAttribute("stroke-width", "2"); copy.setAttribute("stroke-dasharray", kind === "d" ? "6 4" : "none");
+        copy.setAttribute("stroke-width", String(kind === "d" ? 2 / this.k : 2));
+        copy.setAttribute("stroke-dasharray", kind === "d" ? `${6 / this.k} ${4 / this.k}` : "none");
         copy.setAttribute("pointer-events", "none"); copy.setAttribute("data-impact", kind);
         outlines.appendChild(copy);
       }
       g.appendChild(outlines);
     }
+
+    // Labels share the card collision budget. Keep their original slots
+    // around the hub rings, so refreshing cards keeps the full paint's
+    // placement and hit order without touching the stable map geometry.
+    if (symbolCards && filesNeedingCards.length && !state.lens && !state.lensComparison) {
+      const groups = [symbolCards, districtLabelLayer, contentLabels, symbolRefs];
+      this.redrawSymbolDetail = () => {
+        if (this.previewing || this.hoverKey?.startsWith("hs:") ||
+            this.k !== this.drawnK || this.tx !== this.drawnTx || this.ty !== this.drawnTy ||
+            !svg.contains(detail) ||
+            groups.some(group => group.parentNode !== detail)) return false;
+        const chromeBoxes = this.chromeBoxes();
+        for (const group of groups) {
+          if (this.HOVER) this.indexHoverKeys(group, true);
+          group.replaceChildren();
+        }
+        drawCards(symbolCards, chromeBoxes);
+        drawLabels(chromeBoxes);
+        this.renderSymbolRefs(selHSym);
+        if (this.HOVER) {
+          for (const group of groups) this.indexHoverKeys(group);
+          this.clearImportPreview();
+          if (this.hoverKey) this.reapplyHover();
+        }
+        this.applyOverviewDistrictHighlight();
+        return true;
+      };
+    }
+  }
+
+  private indexHoverKeys(root: SVGElement, remove = false) {
+    for (const element of Array.from(root.querySelectorAll("[data-k]"))) {
+      const key = element.getAttribute("data-k")!;
+      const bucket = this.keyElements.get(key);
+      if (!remove) {
+        if (bucket) bucket.push(element);
+        else this.keyElements.set(key, [element]);
+      } else if (bucket) {
+        const index = bucket.indexOf(element);
+        if (index >= 0) bucket.splice(index, 1);
+        if (!bucket.length) this.keyElements.delete(key);
+      }
+    }
+  }
+
+  private updateSymbolDetail(previous: MapRenderState | null, state: MapRenderState): boolean {
+    if (!previous || !this.redrawSymbolDetail ||
+        (previous.districtSymbols === state.districtSymbols && this.reservedChromeBoxes !== null)) return false;
+    const keys = [...Object.keys(previous), ...Object.keys(state)] as (keyof MapRenderState)[];
+    if (keys.some(key => key !== "districtSymbols" && previous[key] !== state[key])) return false;
+    return this.redrawSymbolDetail();
+  }
+
+  private styleDistrictPath(path: SVGPathElement, district: number, selected: boolean, faint: boolean, faded: boolean, fade: number) {
+    const { doc, layer } = this.state!;
+    const color = districtColor(doc, district);
+    const fillOpacity = layer === "d"
+      ? (selected ? 0.3 : faded ? 0.035 : faint ? 0.07 : 0.14)
+      : (selected ? 0.16 : faded ? 0.02 : faint ? 0.03 : 0.06);
+    path.setAttribute("fill", color);
+    path.setAttribute("fill-opacity", String(fillOpacity * fade));
+    path.setAttribute("stroke", selected ? "var(--hot)" : color);
+    path.setAttribute("stroke-width", String((selected ? 2.6 : faint ? 0.9 : 1.5) / this.k));
+    path.setAttribute("stroke-opacity", String((selected ? 1 : faded ? 0.22 : faint ? 0.4 : 0.7) * fade));
+  }
+
+  private updateOverviewSelection(previous: MapRenderState | null, state: MapRenderState): boolean {
+    const zoom = this.k / this.fitScale();
+    if (!previous || previous.selD === state.selD || !this.outlinesOnly(zoom) ||
+        state.geo === "t" || state.lens || state.lensComparison || state.impactFiles?.length ||
+        state.impactDistricts?.length || this.reservedChromeBoxes == null ||
+        this.previewing || this.k !== this.drawnK ||
+        this.tx !== this.drawnTx || this.ty !== this.drawnTy) return false;
+
+    const { selD: before, ...previousState } = previous;
+    const { selD: after, ...nextState } = state;
+    const keys = [...Object.keys(previousState), ...Object.keys(nextState)] as (keyof typeof nextState)[];
+    if (keys.some(key => nextState[key] !== previousState[key])) return false;
+    // A full paint gives the selected label priority over its neighbours.
+    // Repaint to give a hidden name room or restore names it displaced.
+    if ((after != null && !this.labelledDistricts.has(after)) ||
+        (before != null && !this.overviewFastSelected)) return false;
+    const changed = [before, after].filter((id): id is number => id != null);
+    // Selecting a faded island can reveal geometry and labels that were
+    // absent in the previous frame, so it still needs a paint.
+    if (changed.some(d => !this.districtPaths.has(d) || districtClass(state.doc.districts[d]) !== "mainland")) return false;
+    for (const d of changed) for (const path of this.districtPaths.get(d)!) {
+      this.styleDistrictPath(path, d, d === after, false, false, 1);
+    }
+    this.overviewFastSelected = after != null;
+    this.reportDistrictViewport(this.worldViewport(), this.visibleDistricts, new Set(after == null ? [] : [after]), zoom, after == null, false);
+    return true;
+  }
+
+  private worldViewport(margin = 0, k = this.k, tx = this.tx, ty = this.ty): Bounds {
+    return [(-tx - margin) / k, (-ty - margin) / k,
+      (this.VW - tx + margin) / k, (this.VH - ty + margin) / k];
+  }
+
+  private reportGlideViewport(k: number, tx: number, ty: number) {
+    const state = this.renderGate.latest ?? this.state;
+    if (!state) return;
+    const view = this.worldViewport(0, k, tx, ty);
+    const visible = new Set<number>();
+    for (const [district, bounds] of this.districtWorldBounds) {
+      if (!this.unconnectedDistricts.has(district) && viewportOverlap(bounds, view)) visible.add(district);
+    }
+    const pinned = new Set<number>();
+    if (state.selD != null) pinned.add(state.selD);
+    if (state.sel != null && state.doc.N[state.sel]) pinned.add(D_(state.doc, state.sel));
+    this.reportDistrictViewport(view, visible, pinned, k / this.fitScale(), this.isOverviewTarget(k), false, k, state);
+  }
+
+  private reportDistrictViewport(
+    view: Bounds, visible: ReadonlySet<number>, pinned: ReadonlySet<number>, zf: number, noSelection: boolean, hasCards: boolean,
+    k = this.k, state = this.state!,
+  ) {
+    if (this.gestures.active || this.wheelActive || this.animId != null) return;
+    const limit = compactMap(this.mapBoxW, this.mapBoxH) ? 2 : 3;
+    const overview = zf <= 1.2 && noSelection && pinned.size === 0;
+    const camera = `${view.join(",")}|${k}|${zf}|${limit}`;
+    const cx = (view[0] + view[2]) / 2;
+    const cy = (view[1] + view[3]) / 2;
+    let centerDistrict: number | null = null;
+    for (const d of visible) {
+      if ((centerDistrict == null || d < centerDistrict) && this.districtContains(d, cx, cy)) centerDistrict = d;
+    }
+    const centerSettled = centerDistrict != null &&
+      (!!state.pieces?.loaded.has(centerDistrict) || state.unavailableCenterDistrict === centerDistrict);
+    const signature = `${camera}|${overview}|${hasCards}|${centerSettled}|${[...pinned].sort((a, b) => a - b).join(",")}`;
+    if (this.lastDistrictViewport === signature) return;
+    const moved = this.lastDistrictCamera !== camera;
+    const centerJustSettled = limit <= 2 && this.centerDistrict === centerDistrict && !this.centerSettled && centerSettled;
+    this.lastDistrictViewport = signature;
+    this.lastDistrictCamera = camera;
+    this.centerSettled = centerSettled;
+    this.centerDistrict = centerDistrict;
+    for (const d of this.symFullAsked) if (overview || (!visible.has(d) && !pinned.has(d))) this.symFullAsked.delete(d);
+    if (overview) {
+      this.symFilesAsked.clear();
+      this.symbolCardOrder = [];
+    } else {
+      for (const d of this.districtFiles.keys()) {
+        if (visible.has(d) || pinned.has(d)) continue;
+        for (const file of this.districtFiles.get(d)!) this.symFilesAsked.delete(file);
+      }
+      this.symbolCardOrder = this.symbolCardOrder.filter(d => visible.has(d) || pinned.has(d));
+    }
+    // A dense center can be below the normal piece gate while a neighboring
+    // parcel is already large enough for cards. Give the center a piece
+    // request so it can settle and release the queued neighbors.
+    const prioritizeCenter = hasCards && centerDistrict != null && !!state.pieces && zf > 1.4 && !centerSettled;
+    const candidates = (moved || prioritizeCenter || centerJustSettled) && state.pieces && zf > 1.4
+      ? rankViewportDistricts([...visible].flatMap(id => {
+          const bounds = this.districtWorldBounds.get(id);
+          if (!bounds || state.pieces!.loaded.has(id)) return [];
+          const size = state.doc.districts[id].size;
+          const perFilePx = k * Math.sqrt((this.districtArea.get(id) ?? 0) / Math.max(1, size));
+          return [{ id, bounds, perFilePx, polygons: state.doc.districts[id].blob }];
+        }), view, (id, x, y) => this.districtContains(id, x, y))
+      : moved ? [] : null;
+    if (prioritizeCenter && centerDistrict != null && candidates && candidates[0] !== centerDistrict) {
+      const index = candidates.indexOf(centerDistrict);
+      if (index >= 0) candidates.splice(index, 1);
+      candidates.unshift(centerDistrict);
+    }
+    let retentionOrder = visible;
+    if (limit === 2 && !overview && visible.size > 1) {
+      const ordered = [...visible].map(id => {
+        const bounds = this.districtWorldBounds.get(id);
+        const overlap = bounds && viewportOverlap(bounds, view);
+        return { id, area: overlap ? overlap[0] * overlap[1] : 0 };
+      }).sort((a, b) => b.area - a.area || a.id - b.id);
+      retentionOrder = new Set(ordered.map(({ id }) => id));
+    }
+    this.callbacks.onDistrictViewport?.({ visible: retentionOrder, protected: pinned, candidates, centerDistrict, overview, limit });
   }
 
   /** Even-odd point-in-polygon over a district's blob polygons, in world
@@ -2446,20 +2911,21 @@ export class MapRenderer {
       : [{ points: grid([0.16, 0.24, 0.08, 0.32, 0.4]), fit: 2 }, { points: [centroid, ...grid([0.5, 0.6, 0.7, 0.8, 0.9])], fit: 2 }];
     // Tier 3: a fine grid over a mainland district wholly on screen (the
     // overview case, where file-count priority between neighbours is what
-    // the reader sees). Rows every 6 px, top first, each row centre-out,
+    // the reader sees). Up to 20 rows, top first, each row centre-out,
     // with the looser half-on-the-district test. CI review follow-up 2:
     // dify's "deploy & app-publisher" is about 80 px wide at fit, crowded by
     // hub rings and its neighbours' names; the coarse rows above missed the
     // gap a person can see. Kept to wholly visible districts so zooming in
     // does not add district names in the lower part of the view.
     const sx0 = this.X(wx0), sx1 = this.X(wx1), sy0 = this.Y(wy0), sy1 = this.Y(wy1);
-    if (!isIsland && sx0 >= 0 && sy0 >= 0 && sx1 <= this.VW && sy1 <= this.VH) {
+    if (!isIsland && sx0 >= 0 && sy0 >= 0 && sx1 <= this.VW && sy1 <= this.VH &&
+        sx1 - sx0 >= nameWidth / 4 && sy1 > sy0) {
       const fine: Array<[number, number]> = [];
-      const rowCount = Math.min(60, Math.max(1, Math.floor((sy1 - sy0) / 6)));
-      const columnOrder = [7, 6, 8, 5, 9, 4, 10, 3, 11, 2, 12, 1, 13, 0, 14];
+      const rowCount = Math.min(20, Math.max(1, Math.floor((sy1 - sy0) / 6)));
+      const columnOrder = [4, 3, 5, 2, 6, 1, 7, 0, 8];
       for (let row = 0; row < rowCount; row++) {
         const py = sy0 + ((sy1 - sy0) * (row + 0.5)) / rowCount;
-        for (const column of columnOrder) fine.push([sx0 + ((sx1 - sx0) * (column + 0.5)) / 15, py + nameHeight / 2]);
+        for (const column of columnOrder) fine.push([sx0 + ((sx1 - sx0) * (column + 0.5)) / columnOrder.length, py + nameHeight / 2]);
       }
       tiers.push({ points: fine, fit: 1 });
     }
@@ -2728,6 +3194,7 @@ export class MapRenderer {
       // B4 scope item 1: "+N files" badges are a #48 dot-thinning artefact --
       // footprint mode never thins (every file always draws its own
       // footprint), so there is never a hidden count to report there.
+      if (labelPlaced) this.labelledDistricts.add(+d);
       const hidden = !desktopLabels && labelPlaced && !this.hasFootprints ? this.hiddenFileCount(+d, alwaysDrawn) : 0;
       if (desktopLabels && labelPlaced && desktopSubtitleAllowed && !isIsland) {
         put(x, labelY + SUBTITLE_OFFSET_PX, `${doc.districts[d].size} files`, MIN_LABEL_PX, 0.45, undefined, +d, true);
@@ -2833,7 +3300,8 @@ export class MapRenderer {
     const compact = compactMap(this.mapBoxW, this.mapBoxH);
     const rawCandidates: HubRingCandidate[] = [];
     for (const hub of hubs) {
-      if (this.unconnectedFile[hub.i]) continue;
+      if (!this.hasFileGeometry(hub.i)) continue;
+      if (this.unconnectedDistricts.has(D_(this.state!.doc, hub.i))) continue;
       const p = this.anchor(hub.i);
       const cx = this.X(p[0]);
       const cy = this.Y(p[1]);
@@ -2895,11 +3363,9 @@ export class MapRenderer {
    * where hub labels sit in the shared placement priority -- paint() calls
    * this from inside placeContentLabels, after folder labels and before
    * file labels. */
-  private placeHubLabels(g: SVGGElement, zf0: number, candidates: HubRingCandidate[], placed: Array<[number, number, number, number]>, desktopLabels: boolean, reserveMarkers: boolean) {
+  private placeHubLabels(g: SVGGElement, zf0: number, candidates: HubRingCandidate[], placed: LabelCollisionGrid, desktopLabels: boolean, reserveMarkers: boolean) {
     if (candidates.length === 0) return;
     const compact = compactMap(this.mapBoxW, this.mapBoxH);
-    const hits = (x: number, y: number, w: number, h: number) =>
-      placed.some((r) => !(x + w < r[0] || x > r[0] + r[2] || y + h < r[1] || y > r[1] + r[3]));
     // "The number of hub labels is capped by zoom" (spec) -- growing in from
     // nothing at a zoomed-out overview (where a name per hub would be
     // illegible clutter on top of the district names this PR just made
@@ -2926,12 +3392,12 @@ export class MapRenderer {
           [cx - w / 2, cy + r + size + 5],
         ];
         const clear = positions.find(([x, y]) =>
-          (!reserveMarkers || (x >= 4 && x + w <= this.VW - 4 && y - h >= 4 && y <= this.VH - 4)) && !hits(x, y - h, w, h));
+          (!reserveMarkers || (x >= 4 && x + w <= this.VW - 4 && y - h >= 4 && y <= this.VH - 4)) && !placed.overlaps([x, y - h, w, h]));
         if (!clear) continue;
         [lx, ly] = clear;
-      } else if (hits(lx, ly - h, w, h)) continue;
+      } else if (placed.overlaps([lx, ly - h, w, h])) continue;
       if (reserveMarkers && (lx < 0 || lx + w > this.VW || ly - h < 0 || ly > this.VH)) continue;
-      placed.push([lx, ly - h, w, h]);
+      placed.add([lx, ly - h, w, h]);
       const t = el("text", {
         x: lx.toFixed(1),
         y: ly.toFixed(1),
@@ -2977,13 +3443,18 @@ export class MapRenderer {
     const plans = [...this.roadPlan];
     for (const key of cuts.keys()) {
       const flow = this.roadFlows.get(key);
-      if (flow && !plans.some((plan) => plan.a === flow.a && plan.b === flow.b)) plans.push(planRoad(doc, flow));
+      if (!flow || plans.some((plan) => plan.a === flow.a && plan.b === flow.b)) continue;
+      let plan = this.extraRoadPlans.get(key);
+      if (!plan) {
+        plan = planRoad(doc, flow);
+        this.extraRoadPlans.set(key, plan);
+      }
+      plans.push(plan);
     }
-    this.drawnRoads = plans;
-    for (const plan of plans) {
-      const districtA = doc.districts[String(plan.a)];
-      const districtB = doc.districts[String(plan.b)];
-      if (!districtA || !districtB) continue;
+    // Include the screen-sized ribbon, chevrons and transparent hit stroke.
+    const view = this.worldViewport(32);
+    this.drawnRoads = plans.filter(plan => viewportOverlap(plan.bounds, view));
+    for (const plan of this.drawnRoads) {
       // Dominant direction: the ribbon's single chevron (or the first of two)
       // always points the way most imports actually flow. A cut road's one
       // chevron points along its suggested cut instead (the larger one if
@@ -2991,8 +3462,8 @@ export class MapRenderer {
       // ways, so traffic direction says nothing about what to remove.
       const cut = cuts.get(`${plan.a}-${plan.b}`)?.[0];
       const forward = cut ? cut.from === plan.a : plan.ab >= plan.ba;
-      const sourceDistrict = forward ? districtA : districtB;
-      const targetDistrict = forward ? districtB : districtA;
+      const p0 = forward ? plan.p0 : plan.p1;
+      const p1 = forward ? plan.p1 : plan.p0;
       const raWorld = forward ? plan.raWorld : plan.rbWorld;
       const rbWorld = forward ? plan.rbWorld : plan.raWorld;
       const major = Math.max(plan.ab, plan.ba);
@@ -3003,10 +3474,8 @@ export class MapRenderer {
       const both = !cut && major > 0 && minor / major >= 0.35;
       const widthPx = 1.5 + 6 * Math.sqrt(plan.total / this.roadMaxTotal);
       const geom = buildRoadGeom({
-        a: sourceDistrict.c,
-        b: targetDistrict.c,
-        ringsA: sourceDistrict.blob,
-        ringsB: targetDistrict.blob,
+        p0,
+        p1,
         raWorld,
         rbWorld,
         widthPx,
@@ -3100,11 +3569,26 @@ export class MapRenderer {
    * district" instead of "document" -- so it's invalidated by district id
    * here rather than eagerly for every district in loadDocument(), since
    * most districts in a large map are never focused in one session. */
-  private getStreetPlan(d: number): { d: number; intra: StreetFlow[]; cross: CrossFlow[] } {
+  private getStreetPlan(d: number) {
     if (this.streetCache?.d === d) return this.streetCache;
     const { doc } = this.state!;
-    const intra = selectStreetPairs(aggregateIntraDistrictFlows(doc, d));
-    const cross = selectCrossDistrictPairs(aggregateCrossDistrictFlows(doc, d));
+    const neighbourhoods = doc.neighbourhoods!;
+    const area = (n: Neighbourhood) => n.blob.reduce((sum, poly) => sum + polygonArea(poly), 0);
+    const intra = selectStreetPairs(aggregateIntraDistrictFlows(doc, d)).flatMap(flow => {
+      const forward = flow.ab >= flow.ba;
+      const from = forward ? flow.a : flow.b;
+      const to = forward ? flow.b : flow.a;
+      const a = neighbourhoods[from], b = neighbourhoods[to];
+      const ca = this.neighbourhoodCentroid.get(from), cb = this.neighbourhoodCentroid.get(to);
+      if (!a || !b || !ca || !cb) return [];
+      return [{ ...flow, ends: roadEnds(ca, cb, a.blob, b.blob, districtRadius(area(a)), districtRadius(area(b))) }];
+    });
+    const cross = selectCrossDistrictPairs(aggregateCrossDistrictFlows(doc, d)).flatMap(flow => {
+      const a = neighbourhoods[flow.n], b = doc.districts[flow.d];
+      const ca = this.neighbourhoodCentroid.get(flow.n);
+      if (!a || !b || !ca) return [];
+      return [{ ...flow, ends: roadEnds(ca, b.c, a.blob, b.blob, districtRadius(area(a)), districtRadius(districtWorldArea(b))) }];
+    });
     const result = { d, intra, cross };
     this.streetCache = result;
     return result;
@@ -3123,20 +3607,11 @@ export class MapRenderer {
     if (!doc.neighbourhoods || !doc.file_neighbourhoods) return;
     const plan = this.getStreetPlan(focusedDistrict);
     const toScreen = (p: [number, number]): [number, number] => [this.X(p[0]), this.Y(p[1])];
-    const neighArea = (n: Neighbourhood) => n.blob.reduce((a, poly) => a + polygonArea(poly), 0);
 
     const intraMax = Math.max(1, ...plan.intra.map((f) => f.total));
     for (const f of plan.intra) {
       const na = doc.neighbourhoods[f.a];
       const nb = doc.neighbourhoods[f.b];
-      const ca = this.neighbourhoodCentroid.get(f.a);
-      const cb = this.neighbourhoodCentroid.get(f.b);
-      if (!na || !nb || !ca || !cb) continue;
-      const forward = f.ab >= f.ba;
-      const sourceN = forward ? na : nb;
-      const targetN = forward ? nb : na;
-      const sourceC = forward ? ca : cb;
-      const targetC = forward ? cb : ca;
       const major = Math.max(f.ab, f.ba);
       const minor = Math.min(f.ab, f.ba);
       const both = major > 0 && minor / major >= 0.35;
@@ -3145,12 +3620,7 @@ export class MapRenderer {
       // that's already the size of the whole map a moment ago.
       const widthPx = 0.9 + 3 * Math.sqrt(f.total / intraMax);
       const geom = buildRoadGeom({
-        a: sourceC,
-        b: targetC,
-        ringsA: sourceN.blob,
-        ringsB: targetN.blob,
-        raWorld: districtRadius(neighArea(sourceN)),
-        rbWorld: districtRadius(neighArea(targetN)),
+        ...f.ends,
         widthPx,
         bothDirections: both,
         k: this.k,
@@ -3198,16 +3668,8 @@ export class MapRenderer {
     const crossMax = Math.max(1, ...plan.cross.map((f) => f.total));
     for (const f of plan.cross) {
       const n = doc.neighbourhoods[f.n];
-      const otherDistrict = doc.districts[String(f.d)];
-      const nc = this.neighbourhoodCentroid.get(f.n);
-      if (!n || !otherDistrict || !nc) continue;
       const geom = buildRoadGeom({
-        a: nc,
-        b: otherDistrict.c,
-        ringsA: n.blob,
-        ringsB: otherDistrict.blob,
-        raWorld: districtRadius(neighArea(n)),
-        rbWorld: districtRadius(districtWorldArea(otherDistrict)),
+        ...f.ends,
         widthPx: 0.8 + 2 * Math.sqrt(f.total / crossMax),
         bothDirections: false,
         k: this.k,
@@ -3340,114 +3802,101 @@ export class MapRenderer {
     return true;
   }
 
-  /** B4 perf follow-up: the batched sibling of `footprint()` above, for a
-   * file that isn't individually styled this paint (not selected, not a
-   * neighbour/route/blast/folder-highlight member, not a landmark -- see the
-   * per-file loop's own `alwaysDrawn` gate) AND whose district's footprints
-   * are small enough on screen not to need per-file DOM elements at all
-   * (`districtFootprintsLarge`). Appends this file's polygon as one more
-   * subpath into `batches`, keyed by (district, shade) -- `flushFootprintBatches`
-   * turns each bucket into exactly one <path>, `pointer-events: none` (no
-   * data-k: nothing here is ever meant to be hit-tested by the DOM --
-   * MapRenderer's `resolveKey`/footprints.ts's `hitTestFootprint` handle
-   * clicks/hover on these files instead, off a world-space spatial index
-   * built once per document). No title, no selection outline, no folder
-   * outline: none of those apply to a file that can't be individually
-   * targeted by the reasons above (a file WOULD be in `alwaysDrawn`, and so
-   * drawn by `footprint()` instead, the moment any of them applied to it). */
-  private batchFootprint(
-    batches: Map<string, { d: number; shade: number | null; parts: string[] }>,
-    i: number,
-    d: number,
-    zf0: number,
-    islandFadeFloorZf: number,
-    islandExceptionDistricts: Set<number>,
-  ): void {
-    const { doc } = this.state!;
-    const dIsland = this.islandFadeForDistrict(d, zf0, islandFadeFloorZf, islandExceptionDistricts);
-    if (!this.islandFadeVisible(dIsland)) return;
-    const poly = doc.P![String(i)];
-    let dAttr = "M";
-    let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
-    for (let n = 0; n < poly.length; n++) {
-      const X_ = this.X(poly[n][0]);
-      const Y_ = this.Y(poly[n][1]);
-      dAttr += (n ? "L" : "") + X_.toFixed(1) + " " + Y_.toFixed(1);
-      if (X_ < x0) x0 = X_;
-      if (X_ > x1) x1 = X_;
-      if (Y_ < y0) y0 = Y_;
-      if (Y_ > y1) y1 = Y_;
-    }
-    dAttr += "Z";
-    const margin = 20;
-    if (x1 < -margin || x0 > this.VW + margin || y1 < -margin || y0 > this.VH + margin) return;
-    const neigh = doc.file_neighbourhoods?.[i];
-    const shade = neigh != null ? this.neighbourhoodShade.get(neigh) ?? null : null;
-    const key = `${d}:${shade ?? "x"}`;
-    let bucket = batches.get(key);
-    if (!bucket) {
-      bucket = { d, shade, parts: [] };
-      batches.set(key, bucket);
-    }
-    bucket.parts.push(dAttr);
-  }
-
-  /** One <path> per (district, shade) bucket `batchFootprint` built up
-   * during the per-file loop. Every file in every bucket is, by
-   * construction, outside `alwaysDrawn` (the loop only ever batches a file
-   * that isn't in it), and `alwaysDrawn` is a strict superset of `dim`
-   * (paint()'s own construction folds `dim`'s members into it) -- so a
-   * batched file can never be a member of `dim` either. That means every
-   * file behind a single flushed path shares the exact same faded/full
-   * state for this paint: uniformly faded if a selection/route/blast/folder
-   * highlight (`dim`) is active at all, uniformly full strength otherwise --
-   * one shared boolean, not a per-file lookup a merged path has no attribute
-   * slot for anyway. Reuses `footprint()`'s own 0.2/0.85 opacity convention
-   * for the same reason that one does (check-view-stability.mjs's exact
-   * "0.2" dim signal). */
-  private flushFootprintBatches(
+  /** District shading allows one fill per shade. Only districts with an
+   * individually drawn file need to splice any of their cached paths. */
+  private drawFootprintBatches(
     g: SVGGElement,
-    batches: Map<string, { d: number; shade: number | null; parts: string[] }>,
-    dim: ReadonlySet<number> | null,
+    districts: ReadonlySet<number>,
+    alwaysDrawn: ReadonlySet<number>,
+    symbolGate: ReadonlySet<number>,
+    faded: boolean,
     zf0: number,
     islandFadeFloorZf: number,
     islandExceptionDistricts: Set<number>,
-  ): void {
+  ) {
     const { doc } = this.state!;
-    const faded = dim != null;
-    const baseOpacity = faded ? 0.2 : 0.85;
-    for (const [key, { d, shade, parts }] of batches) {
-      if (parts.length === 0) continue;
-      const dIsland = this.islandFadeForDistrict(d, zf0, islandFadeFloorZf, islandExceptionDistricts);
+    const excludedByDistrict = new Map<number, Set<number>>();
+    for (const files of [alwaysDrawn, symbolGate]) {
+      for (const file of files) {
+        if (!doc.N[file]) continue;
+        const d = D_(doc, file);
+        if (!districts.has(d)) continue;
+        let excluded = excludedByDistrict.get(d);
+        if (!excluded) excludedByDistrict.set(d, excluded = new Set());
+        excluded.add(file);
+      }
+    }
+
+    const draws: { d: number; shade: number | null; first: number; path: string; islandFade: number }[] = [];
+    for (const d of districts) {
+      const islandFade = this.islandFadeForDistrict(d, zf0, islandFadeFloorZf, islandExceptionDistricts);
+      if (!this.islandFadeVisible(islandFade)) continue;
+      const excluded = excludedByDistrict.get(d);
+      for (const batch of this.getFootprintBatches(doc, d)) {
+        let first = batch.parts[0].file;
+        let path = batch.path;
+        if (excluded && batch.parts.some(({ file }) => excluded.has(file))) {
+          let start = 0;
+          const parts: string[] = [];
+          for (const { file, end } of batch.parts) {
+            if (!excluded.has(file)) {
+              if (parts.length === 0) first = file;
+              parts.push(batch.path.slice(start, end));
+            }
+            start = end;
+          }
+          path = parts.join("");
+        }
+        if (path) draws.push({ d, shade: batch.shade, first, path, islandFade });
+      }
+    }
+
+    // The original file-index order also decides which shade paints on top
+    // at shared edges. Keep that order when a file leaves its batch.
+    draws.sort((a, b) => a.first - b.first);
+    for (const { d, shade, path, islandFade } of draws) {
       g.appendChild(el("path", {
-        d: parts.join(""),
+        d: path,
         fill: neighbourhoodShadeColor(doc, d, shade),
-        "fill-opacity": Math.round(baseOpacity * dIsland * 1000) / 1000,
+        "fill-opacity": Math.round((faded ? 0.2 : 0.85) * islandFade * 1000) / 1000,
         stroke: "var(--canvas)",
-        "stroke-width": 0.7,
-        "stroke-opacity": Math.round((faded ? 0.35 : 0.85) * dIsland * 1000) / 1000,
+        "stroke-width": 0.7 / this.k,
+        "stroke-opacity": Math.round((faded ? 0.35 : 0.85) * islandFade * 1000) / 1000,
         "stroke-linejoin": "round",
         "pointer-events": "none",
-        // Not `data-k` (this element is never a click/hover target -- see
-        // resolveKey()'s own comment for why it can't be). A plain marker
-        // attribute, the same non-data-k convention data-file-label/data-
-        // folder-highlight/data-neighbourhood-label already use, so
-        // check-view-stability.mjs can identify "a batched footprint fill"
-        // and read its fill-opacity directly -- every file behind one is
-        // uniformly faded/full together (this method's own doc comment),
-        // so the BATCH's opacity is exactly as meaningful a "some non-
-        // special file is dimmed" signal as an individual file's used to be.
-        "data-footprint-batch": key,
+        "data-footprint-batch": `${d}:${shade ?? "x"}`,
         "data-footprint-district": d,
         "data-footprint-shade": shade == null ? "none" : shade,
       }));
     }
   }
 
+  private getFootprintBatches(doc: MapDocument, district: number): FootprintBatch[] {
+    const cached = this.footprintBatches.get(district);
+    if (cached) return cached;
+    const byShade = new Map<number | null, FootprintBatch>();
+    for (const file of this.districtFiles.get(district) ?? []) {
+      const poly = doc.P?.[file];
+      if (!poly || poly.length < 3 || this.landmarkFiles.has(file)) continue;
+      const neighbourhood = doc.file_neighbourhoods?.[file];
+      const shade = neighbourhood != null ? this.neighbourhoodShade.get(neighbourhood) ?? null : null;
+      let batch = byShade.get(shade);
+      if (!batch) {
+        batch = { shade, path: "", parts: [] };
+        byShade.set(shade, batch);
+      }
+      batch.path += worldRingPath(poly);
+      batch.parts.push({ file, end: batch.path.length });
+    }
+    const batches = [...byShade.values()];
+    this.footprintBatches.set(district, batches);
+    return batches;
+  }
+
   /** B4 perf follow-up: is district `d`'s TYPICAL file large enough on
    * screen, at the CURRENT zoom, to justify drawing every one of its files
    * as its own DOM element? `districtMedianArea` (world units^2, one entry
-   * per district, computed once in loadDocument from `districtMedianFootprintArea`)
+   * per district, computed when its district is indexed)
    * scales into an on-screen px side length by `sqrt(area) * k` -- k, not
    * k^2, because area scales with k^2 and a LENGTH threshold (the spec's own
    * "~24px") needs one sqrt to get there. Recomputed here (not cached) since
@@ -3476,22 +3925,20 @@ export class MapRenderer {
    * neighbourhood path has no way to expose one neighbourhood's outline on
    * its own (the SAME reason a multi-polygon district gets one path PER
    * polygon under a shared data-k rather than one path for all of them). */
-  private drawNeighbourhoodGutters(g: SVGGElement, zf0: number, islandFadeFloorZf: number, islandExceptionDistricts: Set<number>, focusedDistrict: number | null) {
+  private drawNeighbourhoodGutters(g: SVGGElement, transform: string, zf0: number, islandFadeFloorZf: number, islandExceptionDistricts: Set<number>, focusedDistrict: number | null, visible: ReadonlySet<number>) {
     const { doc } = this.state!;
     if (!doc.neighbourhoods) return;
-    const byDistrict = new Map<number, string[]>();
-    for (const [id, n] of Object.entries(doc.neighbourhoods)) {
-      if (!byDistrict.has(n.d)) byDistrict.set(n.d, []);
-      byDistrict.get(n.d)!.push(id);
-    }
     const seg = (poly: Array<[number, number]>) => "M" + poly.map((q) => this.X(q[0]).toFixed(1) + " " + this.Y(q[1]).toFixed(1)).join("L") + "Z";
-    for (const [d, ids] of byDistrict) {
+    let world: SVGGElement | undefined;
+    for (const [d, ids] of this.districtNeighbourhoods) {
+      if (!visible.has(d) || !ids.length) continue;
       const district = doc.districts[String(d)];
       if (!district || districtClass(district) === "unconnected") continue;
       const faint = districtClass(district) === "island";
       const iFade = faint ? this.islandFadeForDistrict(d, zf0, islandFadeFloorZf, islandExceptionDistricts) : 1;
       if (faint && !this.islandFadeVisible(iFade)) continue;
       if (d === focusedDistrict) {
+        world = undefined;
         for (const id of ids) {
           const n = doc.neighbourhoods![id];
           let segD = "";
@@ -3501,14 +3948,19 @@ export class MapRenderer {
           g.appendChild(el("path", { d: segD, fill: "none", stroke: "var(--ink)", "stroke-width": 0.7, "stroke-opacity": 0.35 * iFade, "stroke-linejoin": "round", "pointer-events": "none", "data-k": "n:" + id }));
         }
       } else {
-        let gutterD = "";
-        for (const id of ids) {
-          const n = doc.neighbourhoods![id];
-          for (const poly of n.blob) if (poly.length >= 3) gutterD += seg(poly);
+        let combined = this.neighbourhoodGutters.get(d);
+        if (combined === undefined) {
+          combined = ids.flatMap(id => doc.neighbourhoods![id].blob)
+            .filter(poly => poly.length >= 3).map(worldRingPath).join("");
+          this.neighbourhoodGutters.set(d, combined);
         }
-        if (!gutterD) continue;
-        g.appendChild(el("path", { d: gutterD, fill: "none", stroke: "var(--canvas)", "stroke-width": 3.2, "stroke-opacity": 0.9 * iFade, "stroke-linejoin": "round", "pointer-events": "none" }));
-        g.appendChild(el("path", { d: gutterD, fill: "none", stroke: "var(--ink)", "stroke-width": 0.7, "stroke-opacity": 0.3 * iFade, "stroke-linejoin": "round", "pointer-events": "none" }));
+        if (!combined) continue;
+        if (!world) {
+          world = el("g", { transform });
+          g.appendChild(world);
+        }
+        world.appendChild(el("path", { d: combined, fill: "none", stroke: "var(--canvas)", "stroke-width": 3.2 / this.k, "stroke-opacity": 0.9 * iFade, "stroke-linejoin": "round", "pointer-events": "none" }));
+        world.appendChild(el("path", { d: combined, fill: "none", stroke: "var(--ink)", "stroke-width": 0.7 / this.k, "stroke-opacity": 0.3 * iFade, "stroke-linejoin": "round", "pointer-events": "none" }));
       }
     }
   }
@@ -3520,11 +3972,9 @@ export class MapRenderer {
    * gate -- being focused already means zoomed in enough to read them.
    * Shares `placed` with every other label kind (called right after district
    * names in paint()). */
-  private placeNeighbourhoodLabels(g: SVGGElement, placed: Array<[number, number, number, number]>, selD: number | null, reserveMarkers: boolean) {
+  private placeNeighbourhoodLabels(g: SVGGElement, placed: LabelCollisionGrid, selD: number | null, reserveMarkers: boolean, visible: ReadonlySet<number>) {
     const { doc } = this.state!;
     if (!doc.neighbourhoods) return;
-    const hits = (x: number, y: number, w: number, h: number) =>
-      placed.some((r) => !(x + w < r[0] || x > r[0] + r[2] || y + h < r[1] || y > r[1] + r[3]));
     // Archivo, measured with its own widths -- see placeDistrictLabels.
     const put = (x: number, y: number, txt: string, size: number, dk: string) => {
       const w = archivoLabelWidth(txt, size, 400);
@@ -3532,8 +3982,9 @@ export class MapRenderer {
       // A centre on the map is not enough -- drop a name that would be
       // clipped at the map's edge on every profile.
       if (reserveMarkers && (x - w / 2 < 0 || x + w / 2 > this.VW || y - h < 0 || y > this.VH)) return;
-      if (hits(x - w / 2, y - h, w, h)) return;
-      placed.push([x - w / 2, y - h, w, h]);
+      const box = [x - w / 2, y - h, w, h] as const;
+      if (placed.overlaps(box)) return;
+      placed.add(box);
       const t = el("text", {
         x: x.toFixed(1),
         y: y.toFixed(1),
@@ -3557,7 +4008,7 @@ export class MapRenderer {
     };
     // Determinism (CLAUDE.md): size-descending, ties by id ascending -- the
     // same rule every other label-priority sort in this file uses.
-    const ids = Object.keys(doc.neighbourhoods).sort((a, b) =>
+    const ids = [...visible].flatMap(d => this.districtNeighbourhoods.get(d) ?? []).sort((a, b) =>
       doc.neighbourhoods![b].size - doc.neighbourhoods![a].size || (a < b ? -1 : a > b ? 1 : 0));
     for (const id of ids) {
       const n = doc.neighbourhoods[id];
@@ -3593,28 +4044,92 @@ export class MapRenderer {
    * just walking already-fetched, already-parsed JSON into lookup maps --
    * see symbolCards.ts's decodeDistrictSymbols), and request any district a
    * gated file needs but doesn't have yet. Populates symDecodedByDistrict/
-   * symLocalByGlobal for the WHOLE loaded set, not just districts touched by
-   * `filesNeedingCards` this frame -- a selHSym or a reference-line far
-   * endpoint can point at a symbol whose OWN file isn't currently gated. */
-  private refreshDecodedSymbols(districtSymbols: ReadonlyMap<number, DistrictSymbols>, neededDistricts: ReadonlySet<number>): void {
-    this.symDecodedByDistrict = new Map();
-    this.symLocalByGlobal = new Map();
-    for (const [d, raw] of districtSymbols) {
-      let decoded = this.symDecoded.get(raw);
-      if (!decoded) {
-        decoded = decodeDistrictSymbols(raw);
-        this.symDecoded.set(raw, decoded);
+   * symLocalByGlobal for every loaded district's own symbols, including
+   * files outside the current card gate. Full documents also carry remote
+   * endpoint rows, which must not replace an endpoint's own symbol entry. */
+  private refreshDecodedSymbols(districtSymbols: ReadonlyMap<number, DistrictSymbols>, filesNeedingCards: readonly number[]): void {
+    if (districtSymbols !== this.symbolSource) {
+      for (const d of changedDistricts(this.symbolSource ?? new Map(), districtSymbols)) {
+        const previous = this.symDecodedByDistrict.get(d);
+        if (previous) {
+          for (const global of previous.globalToLocal.keys()) {
+            if (this.symLocalByGlobal.get(global)?.decoded === previous) this.symLocalByGlobal.delete(global);
+          }
+        }
+        const raw = districtSymbols.get(d);
+        if (raw) {
+          const decoded = decodeDistrictSymbols(raw);
+          const files = new Set(raw.files);
+          this.loadedFilesByDistrict.set(d, files);
+          this.symDecodedByDistrict.set(d, decoded);
+          for (const [global, local] of decoded.globalToLocal) {
+            if (files.has(raw.symbols[local][0])) this.symLocalByGlobal.set(global, { decoded, local });
+          }
+        } else {
+          this.clearSymbolRequests(d);
+          this.symDecodedByDistrict.delete(d);
+        }
       }
-      this.symDecodedByDistrict.set(d, decoded);
-      for (let local = 0; local < raw.symbols.length; local++) {
-        this.symLocalByGlobal.set(raw.symbol_indices[local], { decoded, local });
+      this.symbolSource = districtSymbols;
+    }
+    const cardFiles = new Set(filesNeedingCards);
+    for (const decoded of this.symDecodedByDistrict.values()) decoded.retainContourFiles(cardFiles);
+    if (this.gestures.active || this.wheelActive || this.animId != null) return;
+    if (!this.callbacks.onNeedSymbolCards) {
+      for (const file of cardFiles) {
+        const d = D_(this.state!.doc, file);
+        if (!districtSymbols.has(d)) this.requestFullSymbols(d);
       }
+      return;
     }
-    for (const d of neededDistricts) {
-      if (districtSymbols.has(d) || this.symAsked.has(d)) continue;
-      this.symAsked.add(d);
-      this.callbacks.onNeedSymbols(d);
+
+    const view = this.worldViewport();
+    const cx = (view[0] + view[2]) / 2;
+    const cy = (view[1] + view[3]) / 2;
+    const byDistrict = new Map<number, SymbolCardFile[]>();
+    for (const file of cardFiles) {
+      const district = D_(this.state!.doc, file);
+      const bounds = this.fileFootprintBounds.get(file);
+      if (!bounds || !viewportOverlap(bounds, view)) continue;
+      const [x0, y0, x1, y1] = bounds;
+      const dx = (x0 + x1) / 2 - cx;
+      const dy = (y0 + y1) / 2 - cy;
+      const shortSidePx = Math.min(x1 - x0, y1 - y0) * this.k;
+      const depth = isClassExpanded(true, shortSidePx, false) ? "full" : "top";
+      const candidate = { file, depth, distanceSquared: dx * dx + dy * dy } satisfies SymbolCardFile;
+      const files = byDistrict.get(district);
+      if (files) files.push(candidate);
+      else byDistrict.set(district, [candidate]);
     }
+
+    for (const files of byDistrict.values()) files.sort(compareSymbolCardFiles);
+    const order = [...byDistrict.keys()].sort((a, b) =>
+      Number(b === this.centerDistrict) - Number(a === this.centerDistrict) ||
+      byDistrict.get(a)![0].distanceSquared - byDistrict.get(b)![0].distanceSquared || a - b);
+    const requests = order.map(district => ({ district, files: byDistrict.get(district)! }));
+    const demand = new Map(requests.flatMap(({ files }) => files.map(({ file, depth }) => [file, depth] as const)));
+    const previous = [...this.symFilesAsked];
+    // A change in distance only matters when it changes request order.
+    if (demand.size === previous.length && [...demand].every(([file, depth], i) =>
+      file === previous[i][0] && depth === previous[i][1]) &&
+      order.length === this.symbolCardOrder.length && order.every((d, i) => d === this.symbolCardOrder[i])) return;
+    this.symFilesAsked = demand;
+    this.symbolCardOrder = order;
+    this.callbacks.onNeedSymbolCards(requests);
+  }
+
+  private clearSymbolRequests(district: number): void {
+    for (const file of this.districtFiles.get(district) ?? this.loadedFilesByDistrict.get(district) ?? []) {
+      this.symFilesAsked.delete(file);
+    }
+    this.symFullAsked.delete(district);
+    this.loadedFilesByDistrict.delete(district);
+  }
+
+  private requestFullSymbols(district: number): void {
+    if (this.symFullAsked.has(district)) return;
+    this.symFullAsked.add(district);
+    this.callbacks.onNeedSymbols(district);
   }
 
   /** The symbol-card layer for every file `filesNeedingCards` collected this
@@ -3633,8 +4148,7 @@ export class MapRenderer {
    * marker or past the map's edge is dropped (docs/UX.md §5, #195/#201/#203). */
   private drawSymbolCardsPass(g: SVGGElement, filesNeedingCards: readonly number[], selHSym: number | null, reservedChrome: ReadonlyArray<[number, number, number, number]> | null, reservedMarkers: ReadonlyArray<[number, number, number, number]>, reserveMarkers: boolean) {
     const { doc } = this.state!;
-    const needed = new Set(filesNeedingCards.map((i) => D_(doc, i)));
-    this.refreshDecodedSymbols(this.state!.districtSymbols, needed);
+    this.refreshDecodedSymbols(this.state!.districtSymbols, filesNeedingCards);
     this.symVisible = new Set();
     this.symScreenAnchor = new Map();
     this.cardedFileBBox = new Map();
@@ -3672,7 +4186,21 @@ export class MapRenderer {
     // symbol-label pass (`gSL`) independent of its district/lobe label
     // passes too, each with its own budget.
     const placed: Array<[number, number, number, number]> = [];
-    const hits = (b: [number, number, number, number]) => placed.some((r) => !(b[0] + b[2] < r[0] || b[0] > r[0] + r[2] || b[1] + b[3] < r[1] || b[1] > r[1] + r[3]));
+    const labelGrid = new LabelCollisionGrid();
+    const fills = new Map<string, Map<number, string>>();
+    const cardFill = (color: string, ratio: number) => {
+      let byRatio = fills.get(color);
+      if (!byRatio) {
+        byRatio = new Map();
+        fills.set(color, byRatio);
+      }
+      let fill = byRatio.get(ratio);
+      if (fill === undefined) {
+        fill = `color-mix(in srgb, var(--canvas) ${Math.round((1 - ratio) * 100)}%, ${color} ${Math.round(ratio * 100)}%)`;
+        byRatio.set(ratio, fill);
+      }
+      return fill;
+    };
     // Chrome, the map edge and hub rings outrank a tab or
     // in-card name on every profile.
     const placementBlocked = (b: [number, number, number, number]) => {
@@ -3739,7 +4267,7 @@ export class MapRenderer {
       const decoded = this.symDecodedByDistrict.get(d);
       if (!decoded) continue; // requested above; degrades silently until it arrives
       const fileColor = this.tint(i);
-      const moduleContours = decoded.moduleRings.get(i);
+      const moduleContours = decoded.moduleContours(i);
       if (moduleContours) {
         const [mbx0, mby0, mbx1, mby1] = contoursBounds(moduleContours);
         const moduleWidthPx = Math.abs(this.X(mbx1) - this.X(mbx0));
@@ -3755,7 +4283,7 @@ export class MapRenderer {
             // reason a card's can: a sibling card surrounded by this
             // region's own footprint).
             drawContourFill([moduleContours[0]], {
-              fill: `color-mix(in srgb, var(--canvas) ${Math.round((1 - MODULE_FILL_RATIO) * 100)}%, ${fileColor} ${Math.round(MODULE_FILL_RATIO * 100)}%)`,
+              fill: cardFill(fileColor, MODULE_FILL_RATIO),
               stroke: "var(--dim)",
               "stroke-width": 0.8,
               "stroke-dasharray": "4 3",
@@ -3770,16 +4298,9 @@ export class MapRenderer {
       // centred on the top edge, same as the prototype's `tabs.push(...)`.
       const poly = doc.P![String(i)];
       if (poly) {
-        let x0 = Infinity, x1 = -Infinity, yTop = Infinity, yBot = -Infinity;
-        for (const [wx, wy] of poly) {
-          const sx = this.X(wx);
-          const sy = this.Y(wy);
-          if (sx < x0) x0 = sx;
-          if (sx > x1) x1 = sx;
-          if (sy < yTop) yTop = sy;
-          if (sy > yBot) yBot = sy;
-        }
-        tabCandidates.push({ cx: (x0 + x1) / 2, y0: yTop, widthPx: x1 - x0, name: doc.F[i].split("/").pop()! });
+        const [wx0, wy0, wx1, wy1] = this.fileFootprintBounds.get(i) ?? ringBounds(poly);
+        const x0 = this.X(wx0), x1 = this.X(wx1), yTop = this.Y(wy0), yBot = this.Y(wy1);
+        tabCandidates.push({ cx: (x0 + x1) / 2, y0: yTop, widthPx: x1 - x0, name: this.fileBasenames[i] });
         // CI review finding (issue #82 C2): the file's own bbox, in the same
         // screen space paint()'s `placed` collision list uses -- see
         // cardedFileBBox's own doc comment for why this is recorded here.
@@ -3791,7 +4312,7 @@ export class MapRenderer {
       // candidate for anything below, label-fit, escape valve or exception
       // alike.
       const collect = (local: number, depth: number): CardCandidate | null => {
-        const rings = decoded.cardRings[local];
+        const rings = decoded.cardContours(local);
         if (!rings || rings.length === 0) return null;
         const global = decoded.raw.symbol_indices[local];
         const row = decoded.raw.symbols[local];
@@ -3865,8 +4386,9 @@ export class MapRenderer {
       const minWidth = Math.max(70, Math.min(tw, 90));
       if (t.widthPx < minWidth) continue;
       const box: [number, number, number, number] = [t.cx - tw / 2 - 5, t.y0 - fs - 6, tw + 10, fs + 8];
-      if (hits(box)) continue;
+      if (labelGrid.overlaps(box)) continue;
       if (placementBlocked(box)) continue;
+      labelGrid.add(box);
       placed.push(box);
       // CI review finding (issue #82 C2): an SVG <text> (and its backing
       // <rect> here) is hit-testable by default -- with no pointer-events
@@ -3893,13 +4415,14 @@ export class MapRenderer {
       const fs = c.bold ? 11.5 : Math.min(11, Math.max(8.5, Math.sqrt(Math.max(c.area, 1)) / 7));
       const tw = c.text.length * fs * 0.62;
       const box: [number, number, number, number] = [c.x - tw / 2 - 2, c.y - fs * 0.85, tw + 4, fs * 1.3];
-      if (hits(box)) continue;
+      if (labelGrid.overlaps(box)) continue;
       // Issue #201: an in-card name clipped by the map's edge, or under the
       // chrome, is dropped like a file tab is. `won` stays false, so the
       // existing draw rule (a card needs a label or a drawn child, unless
       // selected or hovered) still decides the card itself -- a bare card
       // is the failure round 3 above fixed, and the D1 gates are untouched.
       if (placementBlocked(box)) continue;
+      labelGrid.add(box);
       placed.push(box);
       c.node.won = true;
       const text = el("text", {
@@ -3979,7 +4502,7 @@ export class MapRenderer {
       const exterior: WorldContours = [node.rings[0]];
       gCards.appendChild(
         drawContourFill(exterior, {
-          fill: `color-mix(in srgb, var(--canvas) ${Math.round((1 - ratio) * 100)}%, ${node.fileColor} ${Math.round(ratio * 100)}%)`,
+          fill: cardFill(node.fileColor, ratio),
           stroke: "var(--ink)",
           "stroke-width": node.kind === 0 ? 1.1 : 0.7,
           "stroke-opacity": 0.45,
@@ -3994,11 +4517,11 @@ export class MapRenderer {
         gCards.appendChild(el("path", { d: toScreenRing(exterior[0]), fill: "none", stroke: "var(--hot)", "stroke-width": 1.8, "pointer-events": "none" }));
       }
       if (node.expanded && node.memberCount > 0) {
-        const header = node.decoded.headerRings.get(node.local);
+        const header = node.decoded.headerContours(node.local);
         if (header) {
           gCards.appendChild(
             drawContourFill(header, {
-              fill: `color-mix(in srgb, var(--canvas) ${Math.round((1 - Math.min(1, ratio + 0.15)) * 100)}%, ${node.fileColor} ${Math.round(Math.min(1, ratio + 0.15) * 100)}%)`,
+              fill: cardFill(node.fileColor, Math.min(1, ratio + 0.15)),
               "pointer-events": "none",
             }),
           );
@@ -4045,9 +4568,9 @@ export class MapRenderer {
       if (key.startsWith("s:")) {
         const a = this.symScreenAnchor.get(idNum);
         if (a) return a;
-        const e2 = this.symLocalByGlobal.get(idNum);
-        if (!e2) return null;
-        const p = fileXY(this.state!.doc, this.state!.geo, decoded.raw.symbols[e2.local][0]);
+        const endpoint = decoded.globalToLocal.get(idNum);
+        if (endpoint == null) return null;
+        const p = fileXY(this.state!.doc, this.state!.geo, decoded.raw.symbols[endpoint][0]);
         return [this.X(p[0]), this.Y(p[1])];
       }
       const p = fileXY(this.state!.doc, this.state!.geo, idNum);
@@ -4159,16 +4682,19 @@ export class MapRenderer {
     reserveMarkers: boolean,
     desktopRoomDistricts: Set<number>,
     desktopRoomExceptions: Set<number>,
+    filesInView: readonly number[],
+    visible: ReadonlySet<number>,
   ) {
     const { doc, geo } = this.state!;
-    const hits = (x: number, y: number, w: number, h: number) =>
-      placed.some((r) => !(x + w < r[0] || x > r[0] + r[2] || y + h < r[1] || y > r[1] + r[3]));
+    const grid = new LabelCollisionGrid();
+    for (const box of placed) grid.add(box);
     const put = (x: number, y: number, txt: string, size: number, op: number, weight?: number, dk?: number, fi?: number) => {
       const w = txt.length * size * 0.62;
       const h = size * 1.25;
       if (reserveMarkers && (x - w / 2 < 0 || x + w / 2 > this.VW || y - h < 0 || y > this.VH)) return false;
-      if (hits(x - w / 2, y - h, w, h)) return false;
-      placed.push([x - w / 2, y - h, w, h]);
+      const box = [x - w / 2, y - h, w, h] as const;
+      if (grid.overlaps(box)) return false;
+      grid.add(box);
       const t = el("text", {
         x: x.toFixed(1),
         y: y.toFixed(1),
@@ -4211,8 +4737,8 @@ export class MapRenderer {
     const zf = this.k / this.fitScale();
     // A folder earns a label only after its district spans one quarter of
     // the viewport's shorter side. World side, text and medians were all
-    // computed once for the document; this pass only projects candidates.
-    // zf > 1 keeps the fitted overview uncluttered.
+    // computed when the document or district piece arrived. This pass only
+    // projects candidates, and zf > 1 keeps the fitted overview uncluttered.
     if (zf > 1) for (const label of this.state!.folderLabels) {
       if (this.state!.activeDirectory && this.state!.activeDirectory !== label.path) continue;
       if (label.worldSide * this.k < Math.min(this.VW, this.VH) * 0.25) continue;
@@ -4244,7 +4770,7 @@ export class MapRenderer {
           // (django/contrib/ floated above its district). Desktop keeps its
           // single unshifted median as before.
           const onOwnDistrict = desktopLabels || geo === "t" || this.districtContains(+label.district, (atX - this.tx) / this.k, (atY - h / 2 - this.ty) / this.k);
-          if (withinView && onOwnDistrict && !hits(box[0], box[1], box[2], box[3])) {
+          if (withinView && onOwnDistrict && !grid.overlaps(box)) {
             placement = { text: candidate, x: atX, y: atY, width, box };
             break;
           }
@@ -4252,7 +4778,7 @@ export class MapRenderer {
         if (placement) break;
       }
       if (!placement) continue;
-      placed.push(placement.box);
+      grid.add(placement.box);
       const t = el("text", { x: placement.x.toFixed(1), y: placement.y.toFixed(1), "font-size": size,
         "text-anchor": "middle", fill: "var(--ink)", "fill-opacity": 0.95,
         "font-weight": 500,
@@ -4266,25 +4792,27 @@ export class MapRenderer {
     // paint()'s own comment) and before file labels, sharing the same
     // `placed` list so neither collides with a district name, a hub ring, or a
     // folder label above it.
-    this.placeHubLabels(g, zf0, hubCandidates, placed, desktopLabels, reserveMarkers);
+    this.placeHubLabels(g, zf0, hubCandidates, grid, desktopLabels, reserveMarkers);
     // B4 scope item 5: neighbourhood labels come after hub labels (see this
     // method's own doc comment and paint()'s call site for why -- folder and
     // hub labels both predate this PR and keep the priority they already
     // had) and before file labels.
-    if (this.hasFootprints) this.placeNeighbourhoodLabels(g, placed, this.state!.selD, reserveMarkers);
+    if (this.hasFootprints) this.placeNeighbourhoodLabels(g, grid, this.state!.selD, reserveMarkers, visible);
     // file labels appear as you zoom in — the budget grows with scale
     if (geo === "p" && zf > BUILD_ZOOM) return; // plots label themselves
     const budget = Math.round(Math.min(compact ? 18 : 60, Math.max(0, (zf - 1.5) * (compact ? 10 : 26))));
     if (budget > 0) {
+      const order = [...filesInView].sort((a, b) => this.compareFileProminence(doc, a, b));
       const shownRepeated = new Set<string>();
       let n = 0;
-      for (const i of this.fileLabelOrder) {
+      for (const i of order) {
+        if (!this.hasFileGeometry(i)) continue;
         if (n >= budget) break;
         // Issue #48: never label a file whose dot the density budget hid --
         // a floating name with nothing under it reads as a bug, not a
         // place. Treemap ("t") dots are left ungated (see the draw() loop),
         // so this check only ever applies to "r"/"p".
-        if (this.unconnectedFile[i]) continue;
+        if (this.unconnectedDistricts.has(D_(doc, i))) continue;
         // Desktop/tablet file labels share the same district-room gate as
         // file marks, with only selected or import-linked files exempted.
         if (desktopLabels && geo !== "t" &&
@@ -4528,97 +5056,56 @@ export class MapRenderer {
   }
 
   // ---------- transform during gestures, redraw on settle (issue #51) ----------
-  // paint() rebuilds the whole SVG, and a drag or pinch calls it on every
-  // pointermove. On the corpus maps that's not a rounding error:
-  // web/scripts/perf-bench.mjs measured draw() itself past a second on dify
-  // (6.3k files) and into the tens of seconds on aws-sdk-go-v2 (26.5k files
-  // -- see the PR description for the full numbers). Instead, a gesture
-  // moves the already-drawn <g> with an SVG `transform` -- a single
-  // attribute write the browser's own compositor handles, not a DOM rebuild
-  // -- and only pays for a real paint() once the gesture settles. This is
-  // the standard "transform for the interactive frame, re-layout on idle"
-  // trick map libraries use; the subtlety here is entirely about not
-  // breaking the touch bug fixes above, which is why every call site below
-  // goes through gestureFrame() rather than calling preview() or draw()
-  // directly.
-
-  /** Move `rootG` to reflect the CURRENT (k, tx, ty) relative to what was
-   * actually baked into it at (drawnK, drawnTx, drawnTy): a point already
-   * placed at screen position p0 = v*drawnK + drawnTx needs to land at
-   * v*k + tx, i.e. p0*r + c with r = k/drawnK and c = tx - drawnTx*r (and
-   * the same for ty) -- one translate+scale, applied to the group rather
-   * than recomputed per element. Coalesced to at most one write per
-   * animation frame: a pinch alone can deliver several pointermove events
-   * inside one frame, and only the last matters for what actually paints. */
+  /** Move the already-drawn frame on an HTML layer. Pointer coordinates
+   * continue to use the stationary surface. */
   private preview() {
     if (this.previewRaf != null) return;
     this.previewRaf = requestAnimationFrame(() => {
       this.previewRaf = null;
-      if (!this.rootG) return;
-      const r = this.k / this.drawnK;
-      const tx = this.tx - this.drawnTx * r;
-      const ty = this.ty - this.drawnTy * r;
-      this.rootG.setAttribute("transform", `translate(${tx.toFixed(2)} ${ty.toFixed(2)}) scale(${r.toFixed(4)})`);
-      // Strokes and text scale with the group during a preview frame --
-      // acceptable for something on screen for at most SETTLE_MS.
-      // non-scaling-stroke (index.css, scoped to this class) keeps stroke
-      // WIDTH constant in device space while that's true, which reads as
-      // noticeably less "rubbery" on the thin district/road strokes -- one
-      // class toggle here, not a per-element attribute, so it never touches
-      // what paint() itself puts in the DOM.
-      this.svg.classList.add("previewing");
+      this.applyPreview();
     });
   }
 
-  /** True once the live (k, tx, ty) has drifted far enough from what's
-   * actually painted that a person could notice stale content: blank map at
-   * the edge of a pan or a zoom-out (#49's culling drew only near the
-   * viewport at paint time), or a zoom-in outrunning the dot density (#48)
-   * a fresh paint() would show. See the DRIFT_* fields above for the actual
-   * numbers and why the zoom bound is asymmetric. */
-  private driftExceeded(): boolean {
-    if (!this.rootG) return true;
+  private applyPreview() {
+    if (!this.svg.firstChild) return;
+    if (!this.previewing) {
+      this.previewing = true;
+      this.mapLayer.classList.add("previewing");
+      this.svg.ownerDocument.documentElement.setAttribute("data-map-previewing", "1");
+    }
     const r = this.k / this.drawnK;
-    if (r < MapRenderer.DRIFT_ZOOM_LO || r > MapRenderer.DRIFT_ZOOM_HI) return true;
-    const dx = Math.abs(this.tx - this.drawnTx);
-    const dy = Math.abs(this.ty - this.drawnTy);
-    return dx > this.VW * MapRenderer.DRIFT_PAN_FRACTION || dy > this.VH * MapRenderer.DRIFT_PAN_FRACTION;
+    const tx = (this.tx - this.drawnTx * r) * (this.cssW / this.VW);
+    const ty = (this.ty - this.drawnTy * r) * (this.cssH / this.VH);
+    this.mapLayer.style.transform = `translate(${tx}px, ${ty}px) scale(${r})`;
   }
 
-  /** The one call site every gesture handler (drag, pinch, wheel, and the
-   * intermediate frames of glide()) uses instead of draw(). Chooses a
-   * transform-only preview() unless the drift bound above says the painted
-   * content is going stale, in which case it forces a real paint() -- rate
-   * limited to DRIFT_REDRAW_MS so a fast continuous pan pays for at most
-   * one rebuild every quarter second instead of one per frame -- and always
-   * (re)starts the settle timer that eventually bakes a final paint(). */
+  private clearPreview() {
+    if (!this.previewing) return;
+    this.previewing = false;
+    this.mapLayer.style.transform = "";
+    this.mapLayer.classList.remove("previewing");
+    this.svg.ownerDocument.documentElement.removeAttribute("data-map-previewing");
+  }
+
+  /** #51's drift redraw used to reveal content outside the last cull.
+   * A large detailed map can spend seconds in that redraw, so let motion
+   * scale the last paint and reveal freshly culled detail at settle. */
   private gestureFrame() {
-    // Hover must not survive into a gesture: the highlighted element and
-    // the import-preview overlay were both computed against a (k, tx, ty)
-    // that a drag/pinch/wheel/glide frame is about to move out from under
-    // them -- "hide during drag, pinch, wheel and gesture preview." Every
-    // one of those funnels through this one method, so clearing it here
-    // covers all four without a separate guard at each call site.
     if (this.HOVER) this.clearHover();
-    const now = performance.now();
-    if (this.driftExceeded() && now - this.lastDriftRedraw > MapRenderer.DRIFT_REDRAW_MS) {
-      this.lastDriftRedraw = now;
-      if (this.previewRaf != null) {
-        cancelAnimationFrame(this.previewRaf);
-        this.previewRaf = null;
-      }
-      this.draw();
-    } else {
-      this.preview();
-    }
-    this.scheduleSettle();
+    this.preview();
   }
 
   private scheduleSettle() {
     if (this.settleTimer != null) clearTimeout(this.settleTimer);
     this.settleTimer = setTimeout(() => {
       this.settleTimer = null;
-      this.draw();
+      const wheel = this.wheelActive;
+      this.wheelActive = false;
+      if (this.gestures.active) return;
+      // A pan can release queued arrivals at settle once its click is
+      // consumed, using the same paint that reconciles the camera.
+      if (this.animId == null && (wheel || !this.clickAllowed) && this.releaseRenders()) return;
+      if (!this.renderGate.latest && this.animId == null) this.draw();
     }, MapRenderer.SETTLE_MS);
   }
 
@@ -4636,6 +5123,33 @@ export class MapRenderer {
     if (this.previewRaf != null) {
       cancelAnimationFrame(this.previewRaf);
       this.previewRaf = null;
+    }
+  }
+
+  /** A programmatic move replaces both an in-flight glide and the wheel
+   * burst whose settle timer would otherwise clear the render hold. */
+  private cancelCameraMotion() {
+    this.cancelGlide();
+    this.wheelActive = false;
+    this.cancelPendingGestureWork();
+  }
+
+  private cancelGlide() {
+    if (this.animId != null) cancelAnimationFrame(this.animId);
+    this.animId = null;
+    const overview = this.overviewGlide;
+    this.overviewGlide = null;
+    if (overview) {
+      this.detailLayer?.removeAttribute("display");
+      this.resetOverviewRequests();
+      if (overview === "released" && this.state) {
+        this.reportGlideViewport(this.k, this.tx, this.ty);
+        // The settled draw must reconfirm demand after React applies any
+        // eviction queued by the interrupted fit.
+        this.lastDistrictCamera = undefined;
+        this.lastDistrictViewport = undefined;
+        this.applyPreview();
+      }
     }
   }
 
@@ -4667,7 +5181,7 @@ export class MapRenderer {
     // reaching this HOVER-gated listener at all (defensive: the device-level
     // matchMedia check that gates registering it in the first place already
     // makes this unlikely).
-    if (e.pointerType !== "mouse" || this.gestures.active || this.svg.classList.contains("previewing")) {
+    if (e.pointerType !== "mouse" || this.gestures.active || this.wheelActive || this.previewing) {
       this.clearHover();
       return;
     }
@@ -4699,11 +5213,14 @@ export class MapRenderer {
     const previousKey = this.hoverKey;
     this.hoverKey = key;
     this.hoverEls = key ? (this.keyElements.get(key) ?? []) : [];
+    const symbol = key?.startsWith("hs:") ? this.symLocalByGlobal.get(Number(key.slice(3))) : undefined;
+    this.hoverSymbolDocument = symbol?.decoded.raw;
     // Issue #82 C2: hovering a symbol card (or leaving one) redraws just the
     // reference-line group -- no full repaint, see renderSymbolRefs' own
     // doc comment. Gated on either key actually being a symbol so a plain
     // file/road/district hover never pays for the (cheap, but non-zero)
     // rollReferences walk.
+    if (this.HOVER && symbol && this.callbacks.onNeedSymbolCards) this.requestFullSymbols(symbol.decoded.raw.district);
     if (previousKey?.startsWith("hs:") || key?.startsWith("hs:")) {
       this.renderSymbolRefs(this.state?.selHSym ?? null);
     }
@@ -4755,9 +5272,9 @@ export class MapRenderer {
   /** Re-finds every element for the CURRENT hoverKey after a real paint() --
    * the one paint() itself was already told to call (its own comment), now
    * from the FRESH keyElements map that SAME paint() just rebuilt (paint()
-   * calls this after rebuilding it). Leaves hoverKey/the card alone: only
-   * the element references and their class need refreshing, and the
-   * import-preview overlay was already wiped as a side effect of
+   * calls this after rebuilding it). Refresh a symbol card when its
+   * document changes so the reference counts follow the arriving edges.
+   * The import-preview overlay was already wiped as a side effect of
    * `svg.textContent = ""` -- re-arm its timer too, the same as a fresh
    * hover would get, so a paint triggered by something OTHER than this
    * pointer moving (a different selection, a layer switch) doesn't leave
@@ -4768,6 +5285,15 @@ export class MapRenderer {
       return;
     }
     this.hoverEls = this.keyElements.get(this.hoverKey) ?? [];
+    if (this.hoverKey.startsWith("hs:")) {
+      const raw = this.symLocalByGlobal.get(Number(this.hoverKey.slice(3)))?.decoded.raw;
+      if (raw !== this.hoverSymbolDocument) {
+        this.hoverSymbolDocument = raw;
+        const content = this.hoverContent(this.hoverKey);
+        if (content) this.hoverCard.showCard(content);
+        else this.hoverCard.hideCard();
+      }
+    }
     if (this.hoverKey.startsWith("r:")) {
       const [, a, b] = this.hoverKey.split(":");
       this.hoverEls = [...this.hoverEls, ...(this.keyElements.get(`d:${a}`) ?? []), ...(this.keyElements.get(`d:${b}`) ?? [])];
@@ -4793,6 +5319,7 @@ export class MapRenderer {
   private clearHover() {
     if (this.hoverKey?.startsWith("dir:")) this.callbacks.onPreviewDirectory(undefined);
     const wasSymbol = this.hoverKey?.startsWith("hs:");
+    this.hoverSymbolDocument = undefined;
     for (const e of this.hoverEls) e.classList.remove("hovered");
     this.hoverEls = [];
     this.hoverKey = null;
@@ -4849,6 +5376,7 @@ export class MapRenderer {
       lensComparison,
       lensRoads: this.state!.lensRoads,
       districtPaths,
+      districtSummaries: this.state!.pieces?.summaries,
       roadPlan: this.drawnRoads,
       streetCache: this.streetCache,
       inAdj: this.inAdj,
@@ -4859,8 +5387,7 @@ export class MapRenderer {
 
   /** Direct import edges (in and out) of file `i`, faint lines in an
    * overlay `<g>` appended straight to `svg` -- deliberately NOT a child of
-   * `rootG` (the group paint()/preview() transform together), since this
-   * has to disappear the instant a real paint() runs (svg.textContent = ""
+   * the painted group, since this has to disappear the instant a real paint() runs (svg.textContent = ""
    * takes it with everything else) and never itself be part of that
    * rebuild. Same ranked/capped neighbour list (map/graph.ts's
    * rankedNeighbours) the persistent selection-links feature draws, so a
@@ -4901,7 +5428,7 @@ export class MapRenderer {
   // click(), whose event is a MouseEvent (PointerEvent's own supertype), and
   // this function only ever reads those two fields regardless.
   private toSvg(ev: { clientX: number; clientY: number }): [number, number] {
-    const r = this.svg.getBoundingClientRect();
+    const r = this.svgRect ??= this.surface.getBoundingClientRect();
     return [((ev.clientX - r.left) / r.width) * this.VW, ((ev.clientY - r.top) / r.height) * this.VH];
   }
   private gestureEvent(e: PointerEvent, type: GestureEventType): GestureEvent {
@@ -4910,13 +5437,14 @@ export class MapRenderer {
 
   private capture(id: number) {
     try {
-      this.svg.setPointerCapture(id);
+      this.surface.setPointerCapture(id);
     } catch {
       /* ignore: pointer already released */
     }
   }
 
   private pointerDown(e: PointerEvent) {
+    if (!this.state) return;
     // Issue #51 follow-up: clear a settle timer inherited from a PREVIOUS,
     // already-finished gesture the instant a new pointer sequence starts.
     // Touch click dispatch is not guaranteed to land in the same task as
@@ -4930,6 +5458,9 @@ export class MapRenderer {
       clearTimeout(this.settleTimer);
       this.settleTimer = null;
     }
+    this.wheelActive = false;
+    this.cancelGlide();
+    this.svgRect ??= this.surface.getBoundingClientRect();
     // Any new pointer voids a click the previous sequence had earned but the
     // browser never delivered, and a second finger never clicks at all.
     this.clickAllowed = false;
@@ -4958,16 +5489,16 @@ export class MapRenderer {
     this.syncRenderHold();
   }
 
-  /** docs/UX.md §7.1 rule 3: losing capture resets the gesture. Only the
-   * <svg>'s OWN capture counts (`e.target === this.svg`): lostpointercapture
+  /** docs/UX.md §7.1 rule 3: losing the map surface's capture resets the
+   * gesture. Only the surface's own capture counts: lostpointercapture
    * bubbles, and a touch pointer is implicitly captured to the element it
-   * went down on, so taking capture onto the <svg> for a pan or a pinch
+   * went down on, so taking capture onto the surface for a pan or a pinch
    * fires lostpointercapture at that child first -- treating that as a
    * reset would cancel every pan and pinch the moment it started. The one
-   * the <svg> gets right after a captured pointer's own pointerup is a
+   * the surface gets right after a captured pointer's own pointerup is a
    * no-op in the recognizer (that pointer is no longer tracked). */
   private lostCapture(e: PointerEvent) {
-    if (e.target !== this.svg) return;
+    if (e.target !== this.surface) return;
     this.applyGestureIntents(this.gestures.handle(this.gestureEvent(e, "lostcapture")));
     this.syncRenderHold();
   }
@@ -4990,17 +5521,14 @@ export class MapRenderer {
           }
           // Intents are in CSS pixels; tx/ty are in viewBox units, which
           // differ once the box is narrower than resize()'s 360 px floor.
-          const r = this.svg.getBoundingClientRect();
-          this.tx += it.dx * (this.VW / (r.width || 1));
-          this.ty += it.dy * (this.VH / (r.height || 1));
+          this.tx += it.dx * (this.VW / (this.svgRect?.width || this.cssW || 1));
+          this.ty += it.dy * (this.VH / (this.svgRect?.height || this.cssH || 1));
           this.gestureFrame();
           break;
         }
         case "pinch-start": {
           // docs/UX.md §7.1 rule 3: both pinch pointers captured on the
-          // <svg> itself, which paint() never removes (it only replaces the
-          // svg's children) -- so a drift repaint mid-pinch (gestureFrame's
-          // driftExceeded branch) cannot orphan either pointer.
+          // <svg> itself so replacing its children cannot orphan a pointer.
           for (const id of it.ids) this.capture(id);
           this.pinch = { m: this.toSvg({ clientX: it.mid[0], clientY: it.mid[1] }), k: this.k, tx0: this.tx, ty0: this.ty };
           break;
@@ -5055,7 +5583,7 @@ export class MapRenderer {
           // click either, and the map still ends up painting for real
           // whatever preview transform (this gesture's own, or an inherited
           // one) is still outstanding.
-          if (this.rootG?.hasAttribute("transform")) this.scheduleSettle();
+          if (this.previewing || this.previewRaf != null) this.scheduleSettle();
           break;
       }
     }
@@ -5073,10 +5601,10 @@ export class MapRenderer {
     if (this.gestures.active) {
       if (this.quietTimer != null) clearTimeout(this.quietTimer);
       this.quietTimer = null;
-      this.renderGate.hold();
+      this.holdRenders();
       return;
     }
-    if (this.renderGate.held && this.quietTimer == null) {
+    if (!this.wheelActive && this.animId == null && this.renderGate.held && this.quietTimer == null) {
       this.quietTimer = setTimeout(() => {
         this.quietTimer = null;
         this.releaseRenders();
@@ -5084,11 +5612,23 @@ export class MapRenderer {
     }
   }
 
-  private releaseRenders() {
+  private releaseRenders(streaming: "immediate" | "deferred" = "deferred"): boolean {
     if (this.quietTimer != null) clearTimeout(this.quietTimer);
     this.quietTimer = null;
     const held = this.renderGate.release();
-    if (held) this.applyRender(held);
+    if (held && held === this.streamedState) {
+      // The final glide frame must consume the queued update in its own paint.
+      if (streaming === "immediate") this.flushStreaming();
+      else this.scheduleStreaming(true);
+    } else if (held) this.applyRender(held);
+    return held != null;
+  }
+
+  private holdRenders() {
+    this.renderGate.hold();
+    this.streaming.cancel();
+    this.preparedStreaming = null;
+    if (this.streamedState) this.renderGate.offer(this.streamedState);
   }
 
   // Issue #82 A1 scope item 7 (trackpad, noted rather than changed): a
@@ -5106,6 +5646,12 @@ export class MapRenderer {
   // both cases already take the same branch.
   private wheel(e: WheelEvent) {
     e.preventDefault();
+    if (!this.state) return;
+    if (this.quietTimer != null) clearTimeout(this.quietTimer);
+    this.quietTimer = null;
+    this.cancelGlide();
+    this.wheelActive = true;
+    this.holdRenders();
     const [x, y] = this.toSvg(e);
     const f = Math.exp(-e.deltaY * 0.0016);
     const nk = this.clampK(this.k * f);
@@ -5116,6 +5662,7 @@ export class MapRenderer {
     // deliver a burst of small deltaY events, so this is the same
     // preview-then-settle treatment as drag and pinch, not a repaint per tick.
     this.gestureFrame();
+    this.scheduleSettle();
   }
 
   // Bug fix #3: ONE delegated click listener reading a `data-k` attribute,
@@ -5124,8 +5671,19 @@ export class MapRenderer {
   // captured pointer, may never fire at all — a data attribute survives
   // both, because the browser resolves the click target itself and we just
   // read it back off whatever element (or its ancestor) is still there.
+  private hasFileGeometry(file: number) {
+    const state = this.state!;
+    const loaded = state.pieces?.loaded;
+    return !loaded || (loaded.has(D_(state.doc, file)) && (!state.doc.P || !!state.doc.P[file]));
+  }
+
+  private outlinesOnly(zoom: number) {
+    const state = this.state;
+    return !!state?.pieces && zoom <= 1.2 && state.sel == null && !state.route && !state.folderFiles;
+  }
+
   /** Bug fix #3's own data-k walk, extended (perf follow-up, issue #82): a
-   * BATCHED footprint (batchFootprint/flushFootprintBatches) has no element
+   * BATCHED footprint (drawFootprintBatches) has no element
    * of its own to carry a data-k, and is pointer-events:none by design, so
    * the browser's hit-test for a click/hover over one keeps going to
    * whatever's underneath that DOES have pointer-events -- the district
@@ -5156,18 +5714,36 @@ export class MapRenderer {
    * files. */
   private resolveKey(target: Element, clientX: number, clientY: number, allowBatchBoundary = false): string | null {
     let t: Element | null = target;
-    while (t && t !== this.svg && !t.getAttribute?.("data-k")) t = t.parentNode as Element | null;
-    const kk = t && t !== this.svg ? t.getAttribute?.("data-k") : null;
+    while (t && t !== this.svg && t !== this.surface && !t.getAttribute?.("data-k")) t = t.parentNode as Element | null;
+    const kk = t && t !== this.svg && t !== this.surface ? t.getAttribute?.("data-k") : null;
     const isBarePolygon = !!t && t !== this.svg && t.tagName?.toLowerCase() === "path" && !!kk?.startsWith("d:");
-    if (this.hasFootprints && this.footprintIndex && this.state && (kk == null || isBarePolygon)) {
+    if (this.hasFootprints && this.state?.geo !== "t" && this.state && !this.outlinesOnly(this.k / this.fitScale()) && (kk == null || isBarePolygon)) {
       const [sx, sy] = this.toSvg({ clientX, clientY });
       const wx = (sx - this.tx) / this.k;
       const wy = (sy - this.ty) / this.k;
-      // batchFootprint rounds projected vertices to 0.1 viewBox px, so the
-      // painted edge can move at most 0.071 px from the indexed world edge.
+      // Keep the tap tolerance for projected footprint outlines rounded
+      // to 0.1 viewBox px, including where they meet exact world-space fills.
       const boundaryTolerance = allowBatchBoundary ? 0.08 / this.k : 0;
-      const i = hitTestFootprint(this.state.doc, this.footprintIndex, wx, wy, boundaryTolerance);
-      if (i != null) return "f:" + i;
+      const { doc } = this.state;
+      const bounds: Bounds = [wx - boundaryTolerance, wy - boundaryTolerance, wx + boundaryTolerance, wy + boundaryTolerance];
+      let exact: number | null = null;
+      let near: number | null = null;
+      for (const [d, box] of this.districtFootprintBounds) {
+        if (this.unconnectedDistricts.has(d) || !viewportOverlap(box, bounds)) continue;
+        let index = this.footprintIndexes.get(d);
+        if (!index) {
+          index = buildFootprintIndex(doc, this.districtFiles.get(d));
+          this.footprintIndexes.set(d, index);
+        }
+        const hit = hitTestFootprint(doc, index, wx, wy);
+        if (hit != null && (exact == null || hit < exact)) exact = hit;
+        else if (exact == null && boundaryTolerance > 0) {
+          const fringe = hitTestFootprint(doc, index, wx, wy, boundaryTolerance);
+          if (fringe != null && (near == null || fringe < near)) near = fringe;
+        }
+      }
+      const i = exact ?? near;
+      if (i != null && this.hasFileGeometry(i)) return "f:" + i;
     }
     return kk;
   }
@@ -5183,7 +5759,10 @@ export class MapRenderer {
     // The sequence's click has been dispatched: release React renders held
     // since its pointerdown (see syncRenderHold) rather than waiting out the
     // rest of the quiet window.
-    if (!this.gestures.active) this.releaseRenders();
+    const streamingPreview = this.streamedState && (this.previewing || this.previewRaf != null);
+    if (!this.gestures.active && !this.wheelActive && this.animId == null && (allowed || !streamingPreview)) {
+      this.releaseRenders();
+    }
   }
 
   private handleTap(e: MouseEvent) {

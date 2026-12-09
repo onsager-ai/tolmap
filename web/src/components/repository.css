@@ -19,6 +19,7 @@
 .add-repository-dialog { width: min(560px, calc(100% - 32px)); max-width: none; max-height: min(720px, calc(100% - 32px)); margin: auto; padding: 20px; border: 1px solid var(--rule); border-radius: 14px; background: var(--chrome2); color: var(--on); }
 .add-repository-dialog[open] { display: flex; flex-direction: column; gap: 16px; }
 .add-repository-dialog::backdrop { background: #0007; }
+.add-repository-handle { display: none; }
 .offered-search { flex: none; width: 100%; height: 32px; padding: 0 10px; border: 1px solid var(--rule); border-radius: 7px; background: var(--chrome); font-size: 16px; color: var(--on); }
 .offered-repositories { min-height: 90px; overflow-y: auto; font-size: 14px; }
 .offered-repository { display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 8px 0; border-bottom: 1px solid var(--rule); cursor: pointer; }
@@ -29,7 +30,32 @@
 .batch-progress-bar::-webkit-progress-bar { background: var(--rule); border-radius: 4px; }
 .batch-progress-bar::-webkit-progress-value { background: var(--accent); border-radius: 4px; }
 .batch-progress-bar::-moz-progress-bar { background: var(--accent); border-radius: 4px; }
-@media (max-width: 639px) { .add-repository-dialog { width: 100%; max-height: calc(100% - 24px); margin: auto 0 0; border-radius: 16px 16px 0 0; padding-bottom: max(20px, env(safe-area-inset-bottom)); } .app-workspace { max-width: 150px; } }
+@media (max-width: 639px) {
+  dialog.add-repository-dialog {
+    width: 100%;
+    max-height: calc(100% - 24px);
+    margin: auto 0 0;
+    border-bottom: 0;
+    border-radius: 16px 16px 0 0;
+    padding-top: 10px;
+    padding-bottom: max(20px, env(safe-area-inset-bottom));
+    overscroll-behavior: contain;
+    touch-action: none;
+  }
+  .add-repository-dialog::backdrop { touch-action: none; }
+  .add-repository-handle {
+    display: grid;
+    place-items: center;
+    align-self: center;
+    flex: none;
+    width: 72px;
+    height: 28px;
+    touch-action: none;
+  }
+  .add-repository-handle span { width: 36px; height: 4px; border-radius: 999px; background: var(--grabber); }
+  .offered-repositories { overscroll-behavior: contain; touch-action: pan-y; }
+  .app-workspace { max-width: 150px; }
+}
 
 .app-add-icon { display: none; }
 .batch-status { color: var(--dim); background: color-mix(in srgb, var(--dim) 10%, transparent); }

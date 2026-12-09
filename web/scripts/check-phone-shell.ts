@@ -207,12 +207,12 @@ console.log("\nback-stack reducer (§3.4)");
   report(rr.undo.length === 0 && rr.skipBack, "a reload on a repository-sheet entry does not reopen it; back carries on past it");
   report(isOverlayKind("repos"), "\"repos\" is a marker the page recognises after a reload");
 
-  // Closed from the UI: the entry stays, dead, and back skips it.
+  // Closed from the UI: the history marker stays and back skips it.
   const u = session();
   u.open("sel");
   u.open("search");
   u.close("search"); // picked a result
-  report(!u.state.entries.find((e) => e.kind === "search")!.live, "an overlay closed from the UI leaves a dead entry, not a history move");
+  report(!u.state.entries.some((e) => e.kind === "search") && u.index === 2, "closing an overlay prunes it without moving history");
   report(eq(u.back(true), ["sel"]) && u.index === 0, "back passes over the dead search entry and clears the selection in the same press", `index=${u.index}`);
   const u2 = session();
   u2.open("sel");
@@ -228,6 +228,16 @@ console.log("\nback-stack reducer (§3.4)");
   const nothing = u3.back(false);
   report(nothing.length === 0 && u3.index === -1, "every overlay closed from the UI: one back skips them all and leaves the map", `index=${u3.index}`);
 
+  const cycles = session();
+  for (let i = 0; i < 5; i++) {
+    cycles.open("sel");
+    cycles.close("sel");
+  }
+  report(cycles.state.entries.length === 0 && cycles.index === 5,
+    "five open/close cycles keep no dead entries in memory");
+  report(eq(cycles.back(false), []) && cycles.index === -1,
+    "one back still skips all five closed entries");
+
   // Opening after a back discards the forward entries.
   const v = session();
   v.open("sel");
@@ -238,13 +248,13 @@ console.log("\nback-stack reducer (§3.4)");
 
   // Reloads and deep links: overlays never survive a reload.
   const r1 = initBack(4, "sel", true);
-  report(r1.entries.length === 1 && r1.entries[0].live, "a reload on a selection entry adopts it as live (back will clear the selection)");
+  report(r1.entries.length === 1 && r1.entries[0].kind === "sel", "a reload on a selection entry adopts it as live (back will clear the selection)");
   const r2 = initBack(4, "layers", true);
-  report(r2.entries.length === 1 && !r2.entries[0].live, "a reload on a layers entry does not reopen layers: the entry is dead");
+  report(r2.entries.length === 0 && r2.overlay, "a reload on a layers entry does not reopen layers: the entry is dead");
   const r3 = initBack(4, null, true);
   report(r3.entries.length === 0, "a fresh deep link starts with an empty stack (MapView then pushes its selection entry)");
   const r4 = popTo(initBack(5, "sheet", true), 4, "sel", true);
-  report(r4.undo.length === 0 && r4.skipBack && r4.state.entries.some((e) => e.kind === "sel" && e.live), "back from a reloaded overlay entry adopts the selection entry below it and carries on to it");
+  report(r4.undo.length === 0 && r4.skipBack && r4.state.entries.some((e) => e.kind === "sel"), "back from a reloaded overlay entry adopts the selection entry below it and carries on to it");
   const r4b = popTo(r4.state, 3, undefined, true);
   report(eq(r4b.undo, ["sel"]), "...so the same press clears the selection");
   const r5 = popTo(initBack(5, null, false), 4, "search", false);

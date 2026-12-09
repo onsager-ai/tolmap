@@ -1,0 +1,152 @@
+name: Measure the personal map query backend
+
+on:
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: map-query-benchmark-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    if: >-
+      ${{ github.repository == 'onsager-ai/tolmap' && !github.event.repository.private
+          && github.event.pull_request.head.repo.full_name == github.repository
+          && github.head_ref == 't3/benchmark-geometry-timeout' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    env:
+      PREPARED_MAPPER: e05c01a92a62d056558b546d6b6bf617a6819b3d
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+      MAIN_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: e05c01a92a62d056558b546d6b6bf617a6819b3d
+          path: reviewed-mapper
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.MAIN_SHA }}
+          path: main-viewer
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.21.0"
+      - name: Set the native build prefix
+        run: printf 'LEIDEN_PREFIX=%s\n' "$RUNNER_TEMP/leiden" >> "$GITHUB_ENV"
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - uses: actions/cache@v4
+        id: leiden
+        with:
+          path: ${{ runner.temp }}/leiden
+          key: leiden-${{ runner.os }}-${{ hashFiles('scripts/install-leiden.sh') }}
+      - name: Install native Leiden libraries
+        if: steps.leiden.outputs.cache-hit != 'true'
+        run: bash scripts/install-leiden.sh "$LEIDEN_PREFIX"
+      - name: Build the two exact binaries
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(git -C reviewed-mapper rev-parse HEAD)" = "$PREPARED_MAPPER"
+          printf 'Candidate %s; fixture mapper %s; runner %s (%s)\n' "$CANDIDATE_SHA" "$PREPARED_MAPPER" "$ImageOS" "$ImageVersion"
+          cargo build --locked --release --bin tolmap
+          set -o pipefail
+          fixture_test=$(cargo test --locked --release --lib --no-run --message-format=json |
+            jq -r 'select(.reason=="compiler-artifact" and .target.name=="tolmap" and .target.kind==["lib"] and .profile.test and .executable!=null) | .executable')
+          test -x "$fixture_test"
+          printf 'TOLMAP_QUERY_FIXTURE_TEST=%s\n' "$fixture_test" >> "$GITHUB_ENV"
+          CARGO_TARGET_DIR="$PWD/reviewed-mapper/target" cargo build --locked --release --bin tolmap --manifest-path reviewed-mapper/Cargo.toml
+      - name: Install the locked viewer dependencies
+        timeout-minutes: 8
+        working-directory: web
+        run: |
+          corepack enable
+          corepack prepare pnpm@9.15.9 --activate
+          pnpm install --frozen-lockfile
+      - name: Build the production viewer
+        timeout-minutes: 8
+        working-directory: web
+        run: |
+          pnpm exec tsc --project tsconfig.app.json --noEmit
+          pnpm exec vite build
+      - name: Build the exact main viewer for comparison
+        timeout-minutes: 8
+        working-directory: main-viewer/web
+        run: |
+          test "$(git rev-parse HEAD)" = "$MAIN_SHA"
+          pnpm install --frozen-lockfile
+          pnpm exec vite build
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('web/pnpm-lock.yaml') }}
+      - name: Install Chromium
+        timeout-minutes: 8
+        working-directory: web
+        run: pnpm exec playwright install --with-deps --only-shell chromium
+      - name: Install the existing offline mapper launcher profile
+        run: |
+          sudo apt-get install -y apparmor bubblewrap
+          if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1 ]; then
+            sudo apparmor_parser -r <<'PROFILE'
+          abi <abi/4.0>,
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          fi
+      - name: Verify repository identities and source pins
+        env:
+          CURATED_ELIGIBILITY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          install -d -m 700 "$RUNNER_TEMP/query-benchmark"
+          python3 -I -B .github/map-query-benchmark/prepare.py eligibility "$PWD/reviewed-mapper" "$RUNNER_TEMP/query-benchmark" "$RUNNER_TEMP"
+      - name: Acquire, index and write pieces within existing bounds
+        run: |
+          bash "$PWD/.github/map-query-benchmark/bounded.sh" "$PWD/.github/map-query-benchmark/prepare.py" "$PWD/reviewed-mapper" "$RUNNER_TEMP/query-benchmark" "$TOLMAP_QUERY_FIXTURE_TEST"
+      - name: Verify pins again after acquisition
+        env:
+          CURATED_ELIGIBILITY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 -I -B .github/map-query-benchmark/prepare.py eligibility "$PWD/reviewed-mapper" "$RUNNER_TEMP/query-benchmark" "$RUNNER_TEMP"
+      - name: Measure the actual tolmap web viewer on loopback
+        run: |
+          root="$RUNNER_TEMP/query-benchmark"
+          umask 077
+          export XDG_CONFIG_HOME="$root/config"
+          export TOLMAP_STATIC_DIR="$PWD/web/dist"
+          target/release/tolmap --data "$root/data" web --addr 127.0.0.1:8878 >"$root/server.log" 2>&1 &
+          server=$!
+          TOLMAP_STATIC_DIR="$PWD/main-viewer/web/dist" target/release/tolmap --data "$root/data" web --addr 127.0.0.1:8879 >"$root/main-server.log" 2>&1 &
+          main_server=$!
+          trap 'kill "$server" "$main_server" 2>/dev/null || true' EXIT
+          for attempt in {1..30}; do
+            if curl --disable -fsS -o /dev/null http://127.0.0.1:8878/api/healthz http://127.0.0.1:8879/api/healthz; then break; fi
+            sleep 0.25
+          done
+          export TOLMAP_CLK_TCK="$(getconf CLK_TCK)"
+          latency_status=0
+          parity_status=0
+          timeout --kill-after=2s 700s node .github/map-query-benchmark/measure.mjs http://127.0.0.1:8878 "$root" "$server" http://127.0.0.1:8879 latency || latency_status=$?
+          timeout --kill-after=2s 300s node .github/map-query-benchmark/measure.mjs http://127.0.0.1:8878 "$root" "$server" http://127.0.0.1:8879 parity || parity_status=$?
+          printf '\nLatency exit status **%s**. Parity exit status **%s**.\n' "$latency_status" "$parity_status" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$latency_status" = 0 && test "$parity_status" = 0
+      - name: Delete runner-only source, maps, browser profiles and logs
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/query-benchmark"

@@ -1,4 +1,5 @@
-import type { MapDocument } from "@/types";
+import type { MapDistrictDetail } from "@bindings/MapDistrictDetail";
+import type { District, MapDocument, NodeRow } from "@/types";
 import { D_, districtClass, districtWorldArea, mixTowardCanvas } from "./geometry";
 
 export const PACKAGE_GROUP_LIMIT = 10;
@@ -90,7 +91,7 @@ function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-let cssCache: CSSStyleDeclaration | null = null;
+let packagePalette: string[] | null = null;
 
 /** Issue #82 "chrome follows the theme": this module's own copy of
  * geometry.ts's cache-invalidation problem (see that file's
@@ -100,7 +101,7 @@ let cssCache: CSSStyleDeclaration | null = null;
  * theme change (its own `useMemo` dependency), which is what actually gets
  * this module to call packageColor() again with the now-cleared cache. */
 export function invalidatePackageColourCache(): void {
-  cssCache = null;
+  packagePalette = null;
 }
 
 function packageColor(index: number): string {
@@ -119,9 +120,12 @@ function packageColor(index: number): string {
   // still owns which path gets which INDEX (the categorical assignment,
   // ranked by count then path), geometry.ts still owns the one "how bright
   // does a map colour get to be" rule.
-  if (!cssCache) cssCache = getComputedStyle(document.documentElement);
-  const token = cssCache.getPropertyValue(`--p${index % PACKAGE_GROUP_LIMIT}`).trim();
-  return mixTowardCanvas(token);
+  if (!packagePalette) {
+    const style = getComputedStyle(document.documentElement);
+    packagePalette = Array.from({ length: PACKAGE_GROUP_LIMIT }, (_, i) =>
+      mixTowardCanvas(style.getPropertyValue(`--p${i}`).trim()));
+  }
+  return packagePalette[index];
 }
 
 function packagePath(parts: readonly string[], depth: number): string {
@@ -131,7 +135,7 @@ function packagePath(parts: readonly string[], depth: number): string {
 function makeGrouping(fileParts: readonly (readonly string[])[], depth: number): PackageGrouping {
   const counts = new Map<string, number>();
   const paths = fileParts.map((parts) => packagePath(parts, depth));
-  for (const path of paths) counts.set(path, (counts.get(path) ?? 0) + 1);
+  paths.forEach(path => counts.set(path, (counts.get(path) ?? 0) + 1));
 
   const ranked = [...counts.entries()].sort((a, b) => b[1] - a[1] || compareText(a[0], b[0]));
   const shown = ranked.slice(0, PACKAGE_GROUP_LIMIT);
@@ -156,7 +160,7 @@ function makeGrouping(fileParts: readonly (readonly string[])[], depth: number):
     filePackages: paths,
     fileColors: paths.map((path) => {
       const index = shownIndex.get(path);
-      return index == null ? PACKAGE_OTHER_COLOR : packageColor(index);
+      return index == null ? PACKAGE_OTHER_COLOR : groups[index].color;
     }),
   };
 }
@@ -298,13 +302,50 @@ function districtBreakdown(indices: readonly number[], fileParts: readonly (read
   return shown;
 }
 
+function districtFolderLabels(
+  district: number,
+  geometry: District,
+  rows: readonly DistrictPathRow[],
+  indices: readonly number[],
+  pathAt: (index: number) => string,
+  nodeAt: (index: number) => NodeRow,
+): FolderLabel[] {
+  if (districtClass(geometry) !== "mainland") return [];
+  const worldSide = Math.sqrt(districtWorldArea(geometry));
+  const labels: FolderLabel[] = [];
+  const median = (values: readonly number[]) => (values[(values.length - 1) >> 1] + values[values.length >> 1]) / 2;
+  for (const row of rows.filter((entry) => !entry.other && entry.count / indices.length >= 0.08).slice(0, 4)) {
+    const path = row.path!;
+    const prefix = `${path}/`;
+    const xs: number[] = [];
+    const ys: number[] = [];
+    for (const i of indices) {
+      if (path !== "." && !pathAt(i).startsWith(prefix)) continue;
+      const [, x, y] = nodeAt(i);
+      xs.push(x);
+      ys.push(y);
+    }
+    if (!xs.length) continue;
+    xs.sort((a, b) => a - b);
+    ys.sort((a, b) => a - b);
+    const parts = path.split("/");
+    labels.push({ district, path, x: median(xs), y: median(ys), worldSide,
+      longText: parts.slice(-2).join("/").toLowerCase() + "/",
+      shortText: parts.at(-1)!.toLowerCase() + "/" });
+  }
+  return labels;
+}
+
 /** All package/directory derivation for one document. MapView memoises this
  * by document reference, and every renderer/component consumer receives
  * these arrays, maps and sets directly rather than re-walking `F`. */
-export function buildPackageLayout(doc: MapDocument): PackageLayout {
-  const fileParts = doc.F.map(directoryParts);
-  const maxDepth = Math.max(1, ...fileParts.map((parts) => parts.length));
-  const commonRootDepth = commonPrefixLength(fileParts);
+export function buildPackageLayout(doc: MapDocument, loaded?: ReadonlySet<number>): PackageLayout {
+  const fileParts: string[][] = [];
+  doc.F.forEach((path, index) => {
+    if (!loaded || loaded.has(D_(doc, index))) fileParts[index] = directoryParts(path);
+  });
+  const maxDepth = fileParts.reduce((depth, parts) => Math.max(depth, parts.length), 1);
+  const commonRootDepth = commonPrefixLength(fileParts.filter(() => true));
   const minDepth = Math.min(maxDepth, commonRootDepth + 1);
   const groupings = new Map<number, PackageGrouping>();
   for (let depth = minDepth; depth <= maxDepth; depth++) groupings.set(depth, makeGrouping(fileParts, depth));
@@ -314,9 +355,10 @@ export function buildPackageLayout(doc: MapDocument): PackageLayout {
 
   const roots = new Map<string, MutableDirectoryNode>();
   const directoryMembers = new Map<string, number[]>();
-  directoryMembers.set(".", doc.F.map((_, index) => index));
+  directoryMembers.set(".", fileParts.flatMap((_, index) => [index]));
   for (let index = 0; index < fileParts.length; index++) {
     const parts = fileParts[index];
+    if (!parts) continue;
     let children = roots;
     let prefix = "";
     for (const name of parts) {
@@ -357,34 +399,22 @@ export function buildPackageLayout(doc: MapDocument): PackageLayout {
 
   const membersByDistrict = new Map<number, number[]>();
   for (let index = 0; index < doc.N.length; index++) {
+    if (!fileParts[index]) continue;
     const district = D_(doc, index);
     const members = membersByDistrict.get(district);
     if (members) members.push(index);
     else membersByDistrict.set(district, [index]);
   }
   const districtPaths = new Map<number, readonly DistrictPathRow[]>();
-  for (const [district, indices] of membersByDistrict) districtPaths.set(district, districtBreakdown(indices, fileParts));
   const folderLabels: FolderLabel[] = [];
-  for (const [district, rows] of districtPaths) {
-    if (districtClass(doc.districts[String(district)]) !== "mainland") continue;
-    const districtSize = membersByDistrict.get(district)!.length;
-    const worldSide = Math.sqrt(districtWorldArea(doc.districts[String(district)]));
-    for (const row of rows.filter((entry) => !entry.other && entry.count / districtSize >= 0.08).slice(0, 4)) {
-      const members = membersByDistrict.get(district)!.filter((i) =>
-        row.path === "." || doc.F[i].startsWith(`${row.path}/`));
-      if (!members.length) continue;
-      const xs = members.map((i) => doc.N[i][1]).sort((a, b) => a - b);
-      const ys = members.map((i) => doc.N[i][2]).sort((a, b) => a - b);
-      const median = (values: readonly number[]) => (values[(values.length - 1) >> 1] + values[values.length >> 1]) / 2;
-      const parts = row.path!.split("/");
-      folderLabels.push({ district, path: row.path!, x: median(xs), y: median(ys),
-        worldSide,
-        longText: parts.slice(-2).join("/").toLowerCase() + "/",
-        shortText: parts.at(-1)!.toLowerCase() + "/" });
-    }
+  for (const [district, indices] of membersByDistrict) {
+    const rows = districtBreakdown(indices, fileParts);
+    districtPaths.set(district, rows);
+    folderLabels.push(...districtFolderLabels(district, doc.districts[district], rows, indices,
+      (i) => doc.F[i], (i) => doc.N[i]));
   }
   const unconnectedFiles = doc.N.flatMap((row, i) =>
-    districtClass(doc.districts[String(row[0])]) === "unconnected" ? [i] : []);
+    fileParts[i] && districtClass(doc.districts[String(row[0])]) === "unconnected" ? [i] : []);
   const groups = new Map<string, number[]>();
   for (const i of unconnectedFiles) {
     const path = doc.F[i].split("/").slice(0, -1).join("/") || ".";
@@ -409,6 +439,40 @@ export function buildPackageLayout(doc: MapDocument): PackageLayout {
     unconnectedFiles,
     unconnectedGroups,
   };
+}
+
+const emptyGrouping: PackageGrouping = { depth: 1, groups: [], filePackages: [], fileColors: [] };
+export const EMPTY_PACKAGE_LAYOUT: PackageLayout = {
+  autoDepth: 1, minDepth: 1, maxDepth: 1, groupings: new Map([[1, emptyGrouping]]),
+  directoryRoots: [], directories: [], filesByDirectory: new Map(), islandOnlyDirectories: new Set(),
+  districtPaths: new Map(), folderLabels: [], unconnectedFiles: [], unconnectedGroups: [],
+};
+const pieceLayouts = new WeakMap<MapDistrictDetail, { paths: readonly DistrictPathRow[]; labels: FolderLabel[] }>();
+
+/** The streamed District layer needs folder breakdowns for its cards and labels.
+ * Folders and the other layers already request the whole document. */
+export function buildPiecePackageLayout(
+  districts: ReadonlyMap<number, MapDistrictDetail>,
+  geometry: MapDocument["districts"],
+): PackageLayout {
+  const districtPaths = new Map<number, readonly DistrictPathRow[]>();
+  const folderLabels: FolderLabel[] = [];
+  for (const [district, piece] of districts) {
+    let layout = pieceLayouts.get(piece);
+    if (!layout) {
+      const files = Object.values(piece.files).filter(({ node }) => node[0] === district);
+      const parts = files.map(({ path }) => directoryParts(path));
+      const indices = parts.map((_, i) => i);
+      const paths = districtBreakdown(indices, parts);
+      const labels = districtFolderLabels(district, geometry[district], paths, indices,
+        (i) => files[i].path, (i) => files[i].node);
+      layout = { paths, labels };
+      pieceLayouts.set(piece, layout);
+    }
+    districtPaths.set(district, layout.paths);
+    folderLabels.push(...layout.labels);
+  }
+  return { ...EMPTY_PACKAGE_LAYOUT, districtPaths, folderLabels };
 }
 
 export function formatDirectory(path: string): string {

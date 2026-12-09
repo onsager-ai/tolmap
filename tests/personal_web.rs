@@ -131,6 +131,292 @@ async fn malformed_personal_map_query_returns_json_api_error() {
 }
 
 #[tokio::test]
+async fn snapshot_symbols_support_file_scoped_cards_and_immutable_cache() {
+    let (dir, app, state) = setup();
+    repo(&state.library.store, &dir.path().join("missing-checkout"));
+    publish(&state.library.store, dir.path(), "cards");
+    let symbols_path = dir
+        .path()
+        .join("repositories/repo-id/snapshots/cards/symbols/0.json");
+    std::fs::write(
+        &symbols_path,
+        r#"{
+            "district": 0,
+            "files": [1, 7],
+            "symbol_indices": [10, 11, 12, 13],
+            "symbols": [
+                [1, "Parent", 0, 1, 2, -1, 2, false],
+                [1, "Child", 1, 2, 3, 10, 1, false],
+                [7, "Other", 1, 1, 2, -1, 1, false],
+                [9, "Remote", 1, 1, 2, -1, 1, false]
+            ],
+            "edges": [[10, 11, 2, 1], [11, 12, 2, 1], [10, 12, 2, 1], [10, 13, 2, 1]],
+            "kinds": ["function"],
+            "module_code_lines": {"1": 2, "7": 3},
+            "coverage": {"calls_total": 0, "calls_resolved": 0, "unresolved": {}},
+            "symbol_rings": [null, [[1, 2]], null, null],
+            "module_rings": {"1": [[1, 2]], "7": [[3, 4]]},
+            "header_rings": {"10": [[5, 6]], "11": [[6, 7]], "12": [[7, 8]]}
+        }"#,
+    )
+    .unwrap();
+
+    let base = "/api/maps/snapshot/cards/symbols?district=0";
+    let (status, full) = request(&app, "GET", base, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, filtered) = request(&app, "GET", &format!("{base}&files=1&view=cards"), "").await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    let filtered_json: serde_json::Value = serde_json::from_str(&filtered).unwrap();
+    assert_eq!(filtered_json["files"], serde_json::json!([1]));
+    assert_eq!(filtered_json["symbols"].as_array().unwrap().len(), 2);
+    assert_eq!(filtered_json["symbols"][1][5], 10);
+    assert_eq!(filtered_json["edges"], serde_json::json!([]));
+    assert_eq!(
+        filtered_json["header_rings"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["10", "11"]
+    );
+    assert!(filtered.len() < full.len());
+
+    let (status, scoped) = request(&app, "GET", &format!("{base}&files=1"), "").await;
+    assert_eq!(status, StatusCode::OK);
+    let scoped_json: serde_json::Value = serde_json::from_str(&scoped).unwrap();
+    assert_eq!(scoped_json["symbols"][1][5], 10);
+    assert_eq!(scoped_json["edges"], serde_json::json!([[10, 11, 2, 1]]));
+    assert_eq!(scoped_json["header_rings"].as_object().unwrap().len(), 2);
+
+    let top_cards_path = format!("{base}&files=1&view=cards&depth=top");
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&top_cards_path)
+                .header("host", "localhost:8787")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["cache-control"],
+        "private, max-age=3600, immutable"
+    );
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let top_cards: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(top_cards["files"], serde_json::json!([1]));
+    assert_eq!(top_cards["symbol_indices"], serde_json::json!([10]));
+    assert_eq!(
+        top_cards["symbols"],
+        serde_json::json!([[1, "Parent", 0, 1, 2, -1, 2, false]])
+    );
+    assert_eq!(top_cards["symbol_rings"], serde_json::json!([null]));
+    assert_eq!(top_cards["header_rings"], serde_json::json!({}));
+    assert_eq!(top_cards["edges"], serde_json::json!([]));
+    let (status, repeated) = request(&app, "GET", &top_cards_path, "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(repeated.as_bytes(), body.as_ref());
+
+    let (status, top) = request(&app, "GET", &format!("{base}&depth=top"), "").await;
+    assert_eq!(status, StatusCode::OK);
+    let top: serde_json::Value = serde_json::from_str(&top).unwrap();
+    assert_eq!(top["files"], serde_json::json!([1, 7]));
+    assert_eq!(top["symbol_indices"], serde_json::json!([10, 12, 13]));
+    assert_eq!(
+        top["edges"],
+        serde_json::json!([[10, 12, 2, 1], [10, 13, 2, 1]])
+    );
+
+    let personal_path = "/api/maps/personal/repo-id/symbols?district=0&view=cards";
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(personal_path)
+                .header("host", "localhost:8787")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "private, no-store");
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let unscoped_cards: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        unscoped_cards["symbol_indices"],
+        serde_json::json!([10, 11, 12])
+    );
+
+    let (status, invalid_depth) = request(&app, "GET", &format!("{base}&depth=bogus"), "").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let invalid_depth: serde_json::Value = serde_json::from_str(&invalid_depth).unwrap();
+    assert_eq!(invalid_depth["message"], "unsupported symbols depth");
+
+    std::fs::write(&symbols_path, full.replace("Parent", "Updated parent")).unwrap();
+    let (status, updated) = request(&app, "GET", &top_cards_path, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let updated: serde_json::Value = serde_json::from_str(&updated).unwrap();
+    assert_eq!(updated["symbols"][0][1], "Updated parent");
+
+    for invalid in [
+        format!("{base}&files=x"),
+        format!("{base}&files=1,,7"),
+        format!(
+            "{base}&files={}",
+            (0..257).map(|_| "1").collect::<Vec<_>>().join(",")
+        ),
+        format!("{base}&view=unknown"),
+    ] {
+        assert_eq!(
+            request(&app, "GET", &invalid, "").await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    for malformed in [
+        r#"
+            {
+                "district": 0,
+                "files": [4],
+                "symbol_indices": [10, 11],
+                "symbols": [[4, "x", 0, 0, 1, -1, 1, false]],
+                "edges": [],
+                "kinds": [],
+                "module_code_lines": {},
+                "coverage": {"calls_total": 0, "calls_resolved": 0, "unresolved": {}},
+                "symbol_rings": [null],
+                "module_rings": {},
+                "header_rings": {}
+            }
+        "#,
+        r#"
+            {
+                "district": 0,
+                "files": [4],
+                "symbol_indices": [10],
+                "symbols": [[4, "x", 0, 0, 1, -1, 1, false]],
+                "edges": [],
+                "kinds": [],
+                "module_code_lines": {},
+                "coverage": {"calls_total": 0, "calls_resolved": 0, "unresolved": {}},
+                "symbol_rings": [],
+                "module_rings": {},
+                "header_rings": {}
+            }
+        "#,
+    ] {
+        std::fs::write(&symbols_path, malformed).unwrap();
+        let (status, body) = request(&app, "GET", &format!("{base}&files=4"), "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let error: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(error["message"], "saved symbols unavailable");
+    }
+
+    for path in [
+        "/api/maps/snapshot/cards/query?kind=district&district=0",
+        base,
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("host", "localhost:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers()["cache-control"],
+            "private, max-age=3600, immutable"
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_queries_are_pinned_and_cannot_open_symlinked_artifacts() {
+    use std::os::unix::fs::symlink;
+
+    let (dir, app, state) = setup();
+    let cli = &state.library.store;
+    repo(cli, &dir.path().join("missing-checkout"));
+    publish(cli, dir.path(), "original");
+    publish(cli, dir.path(), "refreshed");
+    let prefix = "/api/maps/snapshot/original/query";
+    let (status, response) = request(&app, "GET", &format!("{prefix}?kind=overview"), "").await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let overview: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(overview["kind"], "overview");
+    assert!(overview["data"].get("document").is_none());
+    assert!(overview["data"]["summaries"]
+        .as_object()
+        .is_some_and(|rows| !rows.is_empty()));
+    assert!(overview["data"]["flows"].is_array());
+    assert!(overview["data"]["file_count"].as_u64().unwrap() > 0);
+    let (status, response) = request(
+        &app,
+        "GET",
+        &format!("{prefix}?kind=search&q=httpx%2F_client.py"),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let search: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(search["data"][0]["path"], "httpx/_client.py");
+    let district = search["data"][0]["district"].as_u64().unwrap();
+    let snapshot = dir.path().join("repositories/repo-id/snapshots/original");
+    std::fs::remove_file(snapshot.join("symbols/0.json")).unwrap();
+    let detail = format!("{prefix}?kind=district&district={district}");
+    let (status, response) = request(&app, "GET", &detail, "").await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let piece: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(
+        piece["data"]["files"][search["data"][0]["file"].as_u64().unwrap().to_string()]["path"],
+        "httpx/_client.py"
+    );
+    for (path, expected) in [
+        (
+            "/api/maps/personal/repo-id/query?kind=search&q=httpx",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/maps/public/repo/query?kind=overview",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/api/maps/snapshot/original/query?kind=district&district=..%2Fmap.json",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(request(&app, "GET", path, "").await.0, expected);
+    }
+    let map = snapshot.join("map.json");
+    let outside = dir.path().join("outside.json");
+    std::fs::rename(&map, &outside).unwrap();
+    symlink(&outside, &map).unwrap();
+    let (status, body) = request(&app, "GET", &format!("{prefix}?kind=overview"), "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!body.contains("outside"));
+    let (status, body) = request(&app, "GET", &format!("{prefix}?kind=search&q="), "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["data"],
+        serde_json::json!([])
+    );
+    let oversized = format!("{prefix}?kind=search&q={}", "x".repeat(4097));
+    assert_eq!(
+        request(&app, "GET", &oversized, "").await.0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
 async fn malformed_personal_index_bodies_return_json_api_errors() {
     let (_dir, app, _state) = setup();
 
@@ -888,6 +1174,71 @@ fn real_local_repository_add_poll_done() {
         rows[0]["owner"].as_str().unwrap(),
         rows[0]["repo"].as_str().unwrap()
     );
+    let slug = done["slug"].as_str().unwrap();
+    let snapshot = rows[0]["latest_snapshot_id"].as_str().unwrap();
+    let repo = rows[0]["repository_id"].as_str().unwrap();
+    let base = format!("/api/maps/{slug}/query");
+    let sidecars = root.path().join(format!(
+        "data/repositories/{repo}/snapshots/{snapshot}/query-v2"
+    ));
+    assert!(sidecars.join("overview.json").is_file());
+    assert!(sidecars.join("search.json").is_file());
+    let (status, overview) = http(address, "GET", &format!("{base}?kind=overview"), "").unwrap();
+    assert_eq!(status, 200, "{overview}");
+    assert!(overview["data"].get("document").is_none());
+    let (status, search) = http(
+        address,
+        "GET",
+        &format!("{base}?kind=search&q=pkg%2Ff0.py"),
+        "",
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{search}");
+    let hit = &search["data"][0];
+    assert_eq!(hit["path"], "pkg/f0.py");
+    let district = hit["district"].as_u64().unwrap();
+    let (status, detail) = http(
+        address,
+        "GET",
+        &format!("{base}?kind=district&district={district}"),
+        "",
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{detail}");
+    assert!(sidecars.join(format!("{district}.json")).is_file());
+    assert_eq!(detail["data"]["symbols"], serde_json::Value::Null);
+    let (status, symbols) = http(
+        address,
+        "GET",
+        &format!("/api/maps/{slug}/symbols?district={district}"),
+        "",
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{symbols}");
+    assert!(symbols.get("symbols").is_some());
+    assert_eq!(
+        detail["data"]["files"][hit["file"].as_u64().unwrap().to_string()]["path"],
+        "pkg/f0.py"
+    );
+    let district_file = sidecars.join(format!("{district}.json"));
+    let outside = root.path().join("outside.json");
+    std::fs::rename(&district_file, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &district_file).unwrap();
+    let (status, error) = http(
+        address,
+        "GET",
+        &format!("{base}?kind=district&district={district}"),
+        "",
+    )
+    .unwrap();
+    assert_eq!(status, 404);
+    assert_eq!(error["message"], "saved map piece unavailable");
+    // A completed load cannot leave a corrupted search index visible through the cache.
+    let persisted_index = sidecars.join("search.json");
+    std::fs::write(&persisted_index, b"invalid index").unwrap();
+    let (status, error) = http(address, "GET", &format!("{base}?kind=search&q=pkg"), "").unwrap();
+    assert_eq!(status, 404);
+    assert_eq!(error["message"], "saved map piece unavailable");
     // A complete snapshot offers no retry; only a failed attempt does.
     let (status, freshness) = http(address, "GET", &freshness_path, "").unwrap();
     assert_eq!(status, 200, "{freshness}");
@@ -1015,6 +1366,8 @@ fn compare_routes_use_retained_base_snapshot() {
         "from .f1 import value\ndef value():\n    return 100\n",
     )
     .unwrap();
+    std::fs::write(checkout.join("pkg/new_only.py"), "from .f0 import value\n").unwrap();
+    git(&["add", "pkg/new_only.py"]);
     git(&["commit", "-qam", "head"]);
     let head = git(&["rev-parse", "HEAD"]);
     tolmap(&["refresh", "repo"]);
@@ -1045,6 +1398,26 @@ fn compare_routes_use_retained_base_snapshot() {
     }
     let (_, rows) = http(address, "/api/maps").unwrap();
     let snapshot = rows[0]["latest_snapshot_id"].as_str().unwrap();
+    let repo = rows[0]["repository_id"].as_str().unwrap();
+    let (_, history) = http(address, &format!("/api/repositories/{repo}/history")).unwrap();
+    let prior = history["snapshots"][1]["id"].as_str().unwrap();
+    assert_eq!(history["snapshots"][1]["commit"], base);
+    for (id, expected) in [(prior, false), (snapshot, true)] {
+        let (status, hits) = http(
+            address,
+            &format!("/api/maps/snapshot/{id}/query?kind=search&q=pkg%2Fnew_only.py"),
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            hits["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["path"] == "pkg/new_only.py"),
+            expected,
+        );
+    }
     let owned = format!("/api/compare/snapshot/{snapshot}");
     let (status, comparison) = http(address, &format!("{owned}?base={base}&head={head}")).unwrap();
     assert_eq!(status, 200, "{comparison}");
@@ -1060,4 +1433,29 @@ fn compare_routes_use_retained_base_snapshot() {
     assert_eq!(error["error"], "comparison_unavailable");
     let (status, _) = http(address, &format!("{owned}?base=main&head={head}")).unwrap();
     assert_eq!(status, 400);
+
+    // A newer build of the base commit must not replace the explicitly
+    // selected base, even though both snapshots have the same Git identity.
+    let store = Store::open(&data.join("tolmap.sqlite3")).unwrap();
+    let original = store.personal_snapshot(prior).unwrap().unwrap();
+    let newer = store.personal_snapshot(snapshot).unwrap().unwrap();
+    let mut map_bytes = std::fs::read(&original.map_path).unwrap();
+    let digest = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&map_bytes));
+    map_bytes.push(b'\n');
+    let rebuilt = PersonalSnapshot {
+        id: "rebuilt-base".into(),
+        map_path: root.path().join("rebuilt.json"),
+        source_path: newer.source_path,
+        ..original
+    };
+    std::fs::write(&rebuilt.map_path, map_bytes).unwrap();
+    store.personal_begin(repo, &rebuilt.id).unwrap();
+    store.personal_finish(&rebuilt.id, Ok(&rebuilt)).unwrap();
+    let pinned = format!("/api/compare/snapshot/{prior}?base={base}&head={head}");
+    let (status, comparison) = http(address, &pinned).unwrap();
+    assert_eq!(status, 200, "{comparison}");
+    assert_eq!(
+        comparison["provenance"]["base_map_sha256"], digest,
+        "comparison must use the map of the selected snapshot"
+    );
 }

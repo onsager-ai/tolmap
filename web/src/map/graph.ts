@@ -1,11 +1,12 @@
+import type { MapDistrictDetail } from "@bindings/MapDistrictDetail";
 import type { MapDocument } from "@/types";
 import { D_, FI } from "./geometry";
 
-export type AdjMap = Map<number, number[]>;
+export type AdjMap = Pick<ReadonlyMap<number, number[]>, "get">;
 
-export function buildAdj(doc: MapDocument): { adj: AdjMap; radj: AdjMap } {
-  const adj: AdjMap = new Map();
-  const radj: AdjMap = new Map();
+export function buildAdj(doc: Pick<MapDocument, "E">): { adj: AdjMap; radj: AdjMap } {
+  const adj = new Map<number, number[]>();
+  const radj = new Map<number, number[]>();
   for (const [a, b] of doc.E) {
     if (!adj.has(a)) adj.set(a, []);
     adj.get(a)!.push(b);
@@ -13,6 +14,35 @@ export function buildAdj(doc: MapDocument): { adj: AdjMap; radj: AdjMap } {
     radj.get(b)!.push(a);
   }
   return { adj, radj };
+}
+
+const pieceAdjacency = new WeakMap<MapDistrictDetail, ReturnType<typeof buildAdj>>();
+
+/** A piece's imports include both endpoints' districts. Merge a file's
+ * neighbours on demand, in the same district/edge order as the document. */
+export function buildPieceAdjacency(pieces: readonly MapDistrictDetail[]): ReturnType<typeof buildAdj> {
+  const lookup = (direction: "adj" | "radj"): AdjMap => {
+    const merged = new Map<number, number[] | undefined>();
+    return {
+      get(file) {
+        if (!merged.has(file)) {
+          const neighbours = new Set<number>();
+          for (const piece of pieces) {
+            if (!(file in piece.files)) continue;
+            let adjacency = pieceAdjacency.get(piece);
+            if (!adjacency) {
+              adjacency = buildAdj({ E: piece.edges });
+              pieceAdjacency.set(piece, adjacency);
+            }
+            for (const neighbour of adjacency[direction].get(file) ?? []) neighbours.add(neighbour);
+          }
+          merged.set(file, neighbours.size ? [...neighbours] : undefined);
+        }
+        return merged.get(file);
+      },
+    };
+  };
+  return { adj: lookup("adj"), radj: lookup("radj") };
 }
 
 function bfs(from: number, to: number, graph: AdjMap): number[] | null {
@@ -56,7 +86,7 @@ export function findRoute(doc: MapDocument, adj: AdjMap, a: number, b: number): 
   if (p) return { path: p, kind: "imports" };
   p = bfs(b, a, adj);
   if (p) return { path: p.slice().reverse(), kind: "imported-by" };
-  const und: AdjMap = new Map();
+  const und = new Map<number, number[]>();
   for (const [x, y] of doc.E) {
     if (!und.has(x)) und.set(x, []);
     und.get(x)!.push(y);

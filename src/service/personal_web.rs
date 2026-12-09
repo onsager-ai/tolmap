@@ -6,8 +6,10 @@ use super::{
 };
 use crate::{
     catalogue::*,
+    map_pieces::{self, MapOverview, MapPiece, MapPieceQuery, SearchIndex, StoredOverview},
     personal::{Library, SourceArgs},
     personal_index::PersonalControl,
+    schema::DistrictSymbols,
 };
 use axum::{
     body::Body,
@@ -18,19 +20,27 @@ use axum::{
     routing::{any, get, post},
     Json, Router,
 };
+use rustix::fs::{open, openat, Mode, OFlags};
 use serde::Deserialize;
 use sha2::Digest;
 use std::{
-    collections::HashMap,
-    path::PathBuf,
+    collections::{BTreeSet, HashMap, VecDeque},
+    fs::File,
+    io::{self, Read},
+    os::unix::fs::MetadataExt,
+    path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex},
+    time::SystemTime,
 };
+use tower_http::compression::CompressionLayer;
 use uuid::Uuid;
 
 pub struct WebState {
     pub library: Library,
     controls: Mutex<HashMap<String, Arc<PersonalControl>>>,
     slots: Arc<tokio::sync::Semaphore>,
+    search: Mutex<Option<CachedSearch>>,
+    symbols: Mutex<VecDeque<CachedDistrictSymbols>>,
 }
 impl WebState {
     pub fn new(library: Library) -> Arc<Self> {
@@ -40,6 +50,8 @@ impl WebState {
             )),
             library,
             controls: Mutex::new(HashMap::new()),
+            search: Mutex::new(None),
+            symbols: Mutex::new(VecDeque::new()),
         })
     }
     fn repository(&self, id: &str) -> Result<Repository, ApiError> {
@@ -54,15 +66,40 @@ impl WebState {
 fn invalid(error: anyhow::Error) -> ApiError {
     ApiError::invalid_request(format!("{error:#}"))
 }
+fn parse_file_filter(value: &str) -> Result<BTreeSet<usize>, ApiError> {
+    let entries: Vec<_> = value.split(',').collect();
+    if entries.is_empty() || entries.len() > 256 || entries.iter().any(|entry| entry.is_empty()) {
+        return Err(ApiError::invalid_request(
+            "files must contain 1 to 256 file IDs",
+        ));
+    }
+    entries
+        .into_iter()
+        .map(|entry| {
+            entry
+                .parse::<usize>()
+                .map_err(|_| ApiError::invalid_request("files must contain non-negative integers"))
+        })
+        .collect()
+}
 fn action(path: String, method: ActionMethod) -> RepositoryAction {
     RepositoryAction { path, method }
 }
 fn map_url(snapshot: &PersonalSnapshot) -> String {
     format!("/snapshot/{}", snapshot.id)
 }
-fn document(snapshot: &PersonalSnapshot) -> Result<crate::schema::MapDocument, ApiError> {
-    super::store::read_map_document(&snapshot.map_path)
-        .map_err(|e| ApiError::internal(e.to_string()))
+fn snapshot_overview(
+    state: &WebState,
+    snapshot: &PersonalSnapshot,
+) -> Result<MapOverview, ApiError> {
+    let directory = snapshot_dir(&state.library.config.data, snapshot).map_err(piece_error)?;
+    let map = stored_file(&directory, "map.json").map_err(piece_error)?;
+    if let Some(pieces) = optional_dir(&directory, map_pieces::DIRECTORY).map_err(piece_error)? {
+        stored_overview(&pieces, map)
+    } else {
+        let (doc, digest) = map_pieces::read_map(map).map_err(piece_error)?;
+        Ok(map_pieces::overview(&doc, digest))
+    }
 }
 fn repository_status(
     state: &WebState,
@@ -113,6 +150,7 @@ pub fn router(static_dir: Option<&PathBuf>, state: Arc<WebState>) -> Router {
         .route("/api/compare/{owner}/{id}/lenses", get(compare_lenses))
         .route("/api/compare/{owner}/{id}/debt", get(compare_debt))
         .route("/api/maps/{owner}/{id}", get(map))
+        .route("/api/maps/{owner}/{id}/query", get(query_map))
         .route("/api/maps/{owner}/{id}/{*rest}", get(map_detail))
         .route("/api/index", any(unavailable));
     super::http::static_files(router, static_dir)
@@ -120,7 +158,8 @@ pub fn router(static_dir: Option<&PathBuf>, state: Arc<WebState>) -> Router {
         // Response layers run from the inner router outwards: inject into
         // plaintext HTML before compression encodes the response body.
         .layer(middleware::map_response(mark_personal))
-        .layer(tower_http::compression::CompressionLayer::new())
+        // tower-http uses Brotli quality 4 for on-the-fly compression.
+        .layer(CompressionLayer::new())
         .layer(middleware::from_fn(move |request, next| {
             browser_requests(loopback, request, next)
         }))
@@ -220,15 +259,22 @@ async fn mark_personal(response: Response) -> Response {
 async fn catalogue(
     State(state): State<Arc<WebState>>,
 ) -> Result<Json<Vec<CatalogueEntry>>, ApiError> {
+    tokio::task::spawn_blocking(move || read_catalogue(&state))
+        .await
+        .map_err(piece_error)?
+}
+fn read_catalogue(state: &WebState) -> Result<Json<Vec<CatalogueEntry>>, ApiError> {
     let mut entries = Vec::new();
     for repo in state.library.store.repositories()? {
         let snapshots = state.library.store.personal_history(&repo.id)?;
         let latest = snapshots.first();
-        let read = latest.map(document).transpose();
+        let read = latest
+            .map(|snapshot| snapshot_overview(state, snapshot))
+            .transpose();
         let unreadable = read.as_ref().err().map(|e| RepositoryStatus::Failed {
             message: format!("Saved map is unreadable: {}", e.body.message),
         });
-        let status = repository_status(&state, &repo)?;
+        let status = repository_status(state, &repo)?;
         let status = match status {
             Some(active @ RepositoryStatus::Indexing { .. }) => Some(active),
             status => unreadable.or(status),
@@ -240,7 +286,7 @@ async fn catalogue(
             owner: "personal".into(),
             repo: repo.id.clone(),
             file: String::new(),
-            files: doc.as_ref().map_or(0, |d| d.files.len() as i64),
+            files: doc.as_ref().map_or(0, |d| d.file_count as i64),
             districts: doc.as_ref().map_or(0, |d| d.districts.len() as i64),
             modularity: doc.as_ref().map_or(0., |d| d.q),
             lang: doc.map_or_else(String::new, |d| d.lang),
@@ -264,23 +310,24 @@ async fn history(
     State(state): State<Arc<WebState>>,
     Path(id): Path<String>,
 ) -> Result<Json<RepositoryHistory>, ApiError> {
-    let repo = state.repository(&id)?;
-    let history = state.library.store.personal_history(&id)?;
+    tokio::task::spawn_blocking(move || read_history(&state, &id))
+        .await
+        .map_err(piece_error)?
+}
+fn read_history(state: &WebState, id: &str) -> Result<Json<RepositoryHistory>, ApiError> {
+    let repo = state.repository(id)?;
+    let history = state.library.store.personal_history(id)?;
     let mut unreadable = false;
-    let reopen = history
-        .first()
-        .filter(|s| document(s).is_ok())
-        .map(|s| action(map_url(s), ActionMethod::Get));
-    let snapshots = history
+    let snapshots: Vec<_> = history
         .iter()
         .map(|s| {
-            let doc = document(s).ok();
+            let doc = snapshot_overview(state, s).ok();
             unreadable |= doc.is_none();
             Ok(RepositorySnapshot {
                 id: s.id.clone(),
                 commit: s.commit.clone(),
                 indexed_at: s.indexed_at.clone(),
-                files: doc.as_ref().map_or(0, |d| d.files.len() as i64),
+                files: doc.as_ref().map_or(0, |d| d.file_count as i64),
                 districts: doc.as_ref().map_or(0, |d| d.districts.len() as i64),
                 core_revision: None,
                 reopen: doc.map(|_| action(map_url(s), ActionMethod::Get)),
@@ -288,7 +335,10 @@ async fn history(
             })
         })
         .collect::<Result<_, ApiError>>()?;
-    let status = repository_status(&state, &repo)?;
+    let reopen = snapshots
+        .first()
+        .and_then(|snapshot| snapshot.reopen.clone());
+    let status = repository_status(state, &repo)?;
     let status = match status {
         Some(active @ RepositoryStatus::Indexing { .. }) => Some(active),
         _status if unreadable => Some(RepositoryStatus::Failed {
@@ -298,7 +348,7 @@ async fn history(
         status => status,
     };
     Ok(Json(RepositoryHistory {
-        repository_id: id.clone(),
+        repository_id: id.to_owned(),
         name: repo.name.clone(),
         status,
         current_core_revision: None,
@@ -709,6 +759,9 @@ struct MapQuery {
     commit: Option<String>,
     path: Option<String>,
     district: Option<usize>,
+    files: Option<String>,
+    view: Option<String>,
+    depth: Option<String>,
 }
 fn resolve_snapshot(
     state: &WebState,
@@ -753,12 +806,15 @@ fn snapshot_at(
     }
     let repository = match owner {
         "snapshot" => {
-            state
+            let snapshot = state
                 .library
                 .store
                 .personal_snapshot(id)?
-                .ok_or_else(|| ApiError::not_found("snapshot unavailable"))?
-                .repository
+                .ok_or_else(|| ApiError::not_found("snapshot unavailable"))?;
+            if snapshot.commit == commit {
+                return Ok(snapshot);
+            }
+            snapshot.repository
         }
         "personal" => id.to_owned(),
         _ => return Err(ApiError::not_found("personal map unavailable")),
@@ -852,13 +908,337 @@ async fn compare_debt(
     .map_err(|e| ApiError::internal(e.to_string()))??;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response())
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PieceKind {
+    Overview,
+    Search,
+    District,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PieceParams {
+    kind: PieceKind,
+    commit: Option<String>,
+    q: Option<String>,
+    district: Option<usize>,
+}
+
+const READ_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK)
+    .union(OFlags::CLOEXEC);
+
+/// Resolve path components one at a time relative to the configured library.
+fn snapshot_dir(data: &FsPath, snapshot: &PersonalSnapshot) -> io::Result<File> {
+    let flags = READ_FLAGS | OFlags::DIRECTORY;
+    let mut dir = File::from(open(data, flags, Mode::empty())?);
+    for component in [
+        "repositories",
+        &snapshot.repository,
+        "snapshots",
+        &snapshot.id,
+    ] {
+        if FsPath::new(component)
+            .file_name()
+            .and_then(|leaf| leaf.to_str())
+            != Some(component)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid retained snapshot path",
+            ));
+        }
+        dir = File::from(openat(&dir, component, flags, Mode::empty())?);
+    }
+    Ok(dir)
+}
+
+fn stored_file(dir: &File, name: &str) -> io::Result<File> {
+    let file = File::from(openat(dir, name, READ_FLAGS, Mode::empty())?);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "regular snapshot file required",
+        ));
+    }
+    Ok(file)
+}
+
+fn optional_dir(dir: &File, name: &str) -> io::Result<Option<File>> {
+    match openat(dir, name, READ_FLAGS | OFlags::DIRECTORY, Mode::empty()) {
+        Ok(dir) => Ok(Some(File::from(dir))),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn piece_error(_error: impl std::fmt::Display) -> ApiError {
+    // Return no paths or contents from a private checkout.
+    ApiError::not_found("saved map piece unavailable")
+}
+
+#[derive(Eq, PartialEq)]
+struct FileStamp {
+    dev: u64,
+    inode: u64,
+    len: u64,
+    modified: SystemTime,
+}
+impl FileStamp {
+    fn of(file: &File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        Ok(Self {
+            dev: metadata.dev(),
+            inode: metadata.ino(),
+            len: metadata.len(),
+            modified: metadata.modified()?,
+        })
+    }
+}
+
+struct CachedSearch {
+    snapshot: String,
+    stamp: FileStamp,
+    index: Arc<SearchIndex>,
+}
+
+const SYMBOLS_CACHE_CAPACITY: usize = 4;
+
+#[derive(Eq, PartialEq)]
+struct SymbolsCacheKey {
+    snapshot: String,
+    district: usize,
+    stamp: FileStamp,
+}
+
+struct CachedDistrictSymbols {
+    key: SymbolsCacheKey,
+    document: Arc<DistrictSymbols>,
+}
+
+fn load_district_symbols(
+    cache: &Mutex<VecDeque<CachedDistrictSymbols>>,
+    snapshot: String,
+    district: usize,
+    mut file: File,
+) -> Result<Arc<DistrictSymbols>, ApiError> {
+    let unavailable = || ApiError::not_found("saved symbols unavailable");
+    let key = SymbolsCacheKey {
+        snapshot,
+        district,
+        // Use the opened file's identity so an atomic replacement changes the key.
+        stamp: FileStamp::of(&file).map_err(|_| unavailable())?,
+    };
+    {
+        let mut cache = cache.lock().unwrap();
+        if let Some(index) = cache.iter().position(|entry| entry.key == key) {
+            let entry = cache.remove(index).unwrap();
+            let document = Arc::clone(&entry.document);
+            cache.push_front(entry);
+            return Ok(document);
+        }
+    }
+
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|_| unavailable())?;
+    let document = Arc::new(serde_json::from_slice(&bytes).map_err(|_| unavailable())?);
+    let mut cache = cache.lock().unwrap();
+    cache.retain(|entry| entry.key != key);
+    if cache.len() == SYMBOLS_CACHE_CAPACITY {
+        cache.pop_back();
+    }
+    cache.push_front(CachedDistrictSymbols {
+        key,
+        document: Arc::clone(&document),
+    });
+    Ok(document)
+}
+
+fn stored_overview(pieces: &File, map: File) -> Result<MapOverview, ApiError> {
+    let value: StoredOverview =
+        map_pieces::read(stored_file(pieces, "overview.json").map_err(piece_error)?)
+            .map_err(piece_error)?;
+    let stamp = FileStamp::of(&map).map_err(piece_error)?;
+    if stamp.len != value.map_bytes {
+        return Err(ApiError::not_found("saved map piece unavailable"));
+    }
+    // Copies restored from backup may have a different mtime. Verify the
+    // bytes on that path before accepting the retained pieces.
+    if stamp.modified != value.modified
+        && map_pieces::read_map(map).map_err(piece_error)?.1 != value.overview.map_sha256
+    {
+        return Err(ApiError::not_found("saved map piece unavailable"));
+    }
+    Ok(value.overview)
+}
+
+fn search_piece(
+    state: &WebState,
+    snapshot: &PersonalSnapshot,
+    file: File,
+    legacy: bool,
+    query: &str,
+) -> Result<MapPiece, ApiError> {
+    if query.is_empty() {
+        return Ok(MapPiece::Search(Vec::new()));
+    }
+    let stamp = FileStamp::of(&file).map_err(piece_error)?;
+    let index = {
+        // One in-process index for the most recently searched map. Its
+        // descriptor is checked before a cache hit, including after remove.
+        let mut cache = state.search.lock().map_err(piece_error)?;
+        if let Some(saved) = cache
+            .as_ref()
+            .filter(|saved| saved.snapshot == snapshot.id && saved.stamp == stamp)
+        {
+            saved.index.clone()
+        } else {
+            let files = if legacy {
+                let (doc, _) = map_pieces::read_map(file).map_err(piece_error)?;
+                map_pieces::search_index(&doc)
+            } else {
+                map_pieces::read(file).map_err(piece_error)?
+            };
+            let index = Arc::new(SearchIndex::new(files).map_err(piece_error)?);
+            *cache = Some(CachedSearch {
+                snapshot: snapshot.id.clone(),
+                stamp,
+                index: index.clone(),
+            });
+            index
+        }
+    };
+    Ok(MapPiece::Search(index.search(query)))
+}
+
+fn read_piece(
+    state: &WebState,
+    snapshot: &PersonalSnapshot,
+    query: MapPieceQuery,
+) -> Result<MapPiece, ApiError> {
+    if matches!(&query, MapPieceQuery::Search { q } if q.is_empty()) {
+        return Ok(MapPiece::Search(Vec::new()));
+    }
+    let dir = snapshot_dir(&state.library.config.data, snapshot).map_err(piece_error)?;
+    let map = stored_file(&dir, "map.json").map_err(piece_error)?;
+    if let Some(pieces) = optional_dir(&dir, map_pieces::DIRECTORY).map_err(piece_error)? {
+        let overview = stored_overview(&pieces, map)?;
+        let read = |name: &str| stored_file(&pieces, name).map_err(piece_error);
+        return Ok(match query {
+            MapPieceQuery::Overview => MapPiece::Overview(Box::new(overview)),
+            MapPieceQuery::Search { q } => {
+                return search_piece(state, snapshot, read("search.json")?, false, &q)
+            }
+            MapPieceQuery::District { district } => {
+                if !overview.districts.contains_key(&district.to_string()) {
+                    return Err(ApiError::not_found("district unavailable"));
+                }
+                let piece: crate::map_pieces::MapDistrictDetail =
+                    map_pieces::read(read(&format!("{district}.json"))?).map_err(piece_error)?;
+                if piece.district != district || !piece.fits(&overview) {
+                    return Err(ApiError::not_found("saved map piece unavailable"));
+                }
+                let mut piece = piece;
+                piece.symbols = None;
+                MapPiece::District(Box::new(piece))
+            }
+        });
+    }
+    // Retained snapshots created before piece storage stay readable offline.
+    if let MapPieceQuery::Search { q } = query {
+        return search_piece(state, snapshot, map, true, &q);
+    }
+    let (doc, digest) = map_pieces::read_map(map).map_err(piece_error)?;
+    Ok(match query {
+        MapPieceQuery::Overview => MapPiece::Overview(Box::new(map_pieces::overview(&doc, digest))),
+        MapPieceQuery::District { district } => {
+            if !doc.districts.contains_key(&district.to_string()) {
+                return Err(ApiError::not_found("district unavailable"));
+            }
+            let symbols =
+                if let Some(symbol_dir) = optional_dir(&dir, "symbols").map_err(piece_error)? {
+                    match stored_file(&symbol_dir, &format!("{district}.json")) {
+                        Ok(file) => Some(map_pieces::read(file).map_err(piece_error)?),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                        Err(error) => return Err(piece_error(error)),
+                    }
+                } else {
+                    None
+                };
+            MapPiece::District(Box::new(map_pieces::district(
+                &doc,
+                district,
+                symbols.as_ref(),
+            )))
+        }
+        MapPieceQuery::Search { .. } => unreachable!("handled before reading the legacy map"),
+    })
+}
+
+async fn query_map(
+    State(state): State<Arc<WebState>>,
+    Path((owner, id)): Path<(String, String)>,
+    ApiQuery(params): ApiQuery<PieceParams>,
+) -> Result<Response, ApiError> {
+    let query = match (params.kind, params.q, params.district) {
+        (PieceKind::Overview, None, None) => MapPieceQuery::Overview,
+        (PieceKind::Search, Some(q), None) => {
+            if q.len() > 4096 {
+                return Err(ApiError::invalid_request("search query exceeds 4096 bytes"));
+            }
+            MapPieceQuery::Search {
+                q: q.trim().to_owned(),
+            }
+        }
+        (PieceKind::District, None, Some(district)) => MapPieceQuery::District { district },
+        _ => {
+            return Err(ApiError::invalid_request(
+                "query parameters do not match kind",
+            ))
+        }
+    };
+    let immutable_district =
+        owner == "snapshot" && matches!(&query, MapPieceQuery::District { .. });
+    if !matches!(query, MapPieceQuery::Overview) && owner != "snapshot" {
+        return Err(ApiError::invalid_request("exact snapshot route required"));
+    }
+    let snapshot = resolve_snapshot(&state, &owner, &id, params.commit.as_deref())?;
+    state.repository(&snapshot.repository)?;
+    tokio::task::spawn_blocking(move || {
+        let piece = read_piece(&state, &snapshot, query)?;
+        Ok((
+            [
+                (
+                    header::CACHE_CONTROL.as_str(),
+                    if immutable_district {
+                        "private, max-age=3600, immutable"
+                    } else {
+                        "private, no-store"
+                    },
+                ),
+                ("x-tolmap-snapshot", &snapshot.id),
+                ("x-tolmap-repository-id", &snapshot.repository),
+                ("x-tolmap-commit", &snapshot.commit),
+            ],
+            Json(piece),
+        )
+            .into_response())
+    })
+    .await
+    .map_err(|_| ApiError::internal("saved map query stopped"))?
+}
+
 async fn map(
     State(state): State<Arc<WebState>>,
     Path((owner, id)): Path<(String, String)>,
     ApiQuery(query): ApiQuery<MapQuery>,
 ) -> Result<Response, ApiError> {
     let snapshot = resolve_snapshot(&state, &owner, &id, query.commit.as_deref())?;
-    let mut response = artifact(snapshot.map_path, Some(&snapshot.commit)).await?;
+    let directory = snapshot_dir(&state.library.config.data, &snapshot).map_err(piece_error)?;
+    let file = stored_file(&directory, "map.json").map_err(piece_error)?;
+    let mut response = artifact(file, Some(&snapshot.commit)).await?;
     if owner == "snapshot" {
         response.headers_mut().insert(
             "x-tolmap-repository-id",
@@ -870,10 +1250,15 @@ async fn map(
     }
     Ok(response)
 }
-async fn artifact(path: PathBuf, commit: Option<&str>) -> Result<Response, ApiError> {
-    let bytes = tokio::fs::read(path)
-        .await
-        .map_err(|e| ApiError::not_found(e.to_string()))?;
+async fn artifact(file: File, commit: Option<&str>) -> Result<Response, ApiError> {
+    let bytes = tokio::task::spawn_blocking(move || {
+        let mut bytes = Vec::new();
+        std::io::BufReader::new(file).read_to_end(&mut bytes)?;
+        Ok::<_, io::Error>(bytes)
+    })
+    .await
+    .map_err(piece_error)?
+    .map_err(piece_error)?;
     // A map's identity for stale-comparison checks. Browsers expose
     // crypto.subtle only in secure contexts, so plain-HTTP remote viewers
     // cannot hash the body themselves.
@@ -909,7 +1294,58 @@ async fn map_detail(
     let snapshot = resolve_snapshot(&state, &owner, &id, query.commit.as_deref())?;
     let repository = format!("{owner}/{id}");
     match rest.as_str() {
-        "symbols" => artifact(snapshot.map_path.with_file_name("symbols").join(format!("{}.json", query.district.ok_or_else(|| ApiError::invalid_request("district required"))?)), None).await,
+        "symbols" => {
+            let district = query
+                .district
+                .ok_or_else(|| ApiError::invalid_request("district required"))?;
+            let files = query.files.as_deref().map(parse_file_filter).transpose()?;
+            if query.view.as_deref().is_some_and(|view| view != "cards") {
+                return Err(ApiError::invalid_request("unsupported symbols view"));
+            }
+            let cards_only = query.view.as_deref() == Some("cards");
+            let top_only = match query.depth.as_deref() {
+                None => false,
+                Some("top") => true,
+                Some(_) => return Err(ApiError::invalid_request("unsupported symbols depth")),
+            };
+            let dir = snapshot_dir(&state.library.config.data, &snapshot).map_err(piece_error)?;
+            let symbols = optional_dir(&dir, "symbols")
+                .map_err(piece_error)?
+                .ok_or_else(|| ApiError::not_found("saved symbols unavailable"))?;
+            let file =
+                stored_file(&symbols, &format!("{district}.json")).map_err(piece_error)?;
+            let mut response = if files.is_some() || cards_only || top_only {
+                let filtered = tokio::task::spawn_blocking(move || {
+                    let document =
+                        load_district_symbols(&state.symbols, snapshot.id, district, file)?;
+                    // Unscoped cards use district files, excluding remote edge endpoints.
+                    let district_files = (files.is_none() && cards_only)
+                        .then(|| document.files.iter().copied().collect());
+                    document
+                        .filter_symbols(
+                            files.as_ref().or(district_files.as_ref()),
+                            cards_only,
+                            top_only,
+                        )
+                        .ok_or_else(|| ApiError::not_found("saved symbols unavailable"))
+                })
+                .await
+                .map_err(|_| ApiError::internal("saved symbols query stopped"))??;
+                Json(filtered).into_response()
+            } else {
+                artifact(file, None).await?
+            };
+            let cache_control = if owner == "snapshot" {
+                "private, max-age=3600, immutable"
+            } else {
+                "private, no-store"
+            };
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static(cache_control),
+            );
+            Ok(response)
+        },
         "provenance" => Ok(Json(serde_json::json!({"version":crate::source::VERSION,"repository":repository,"commit":snapshot.commit})).into_response()),
         "source" => {
             let path = query.path.ok_or_else(|| ApiError::invalid_request("path required"))?;
@@ -997,6 +1433,42 @@ pub async fn serve(
 mod tests {
     use super::super::{application_config::ApplicationConfig, config::ServeConfig, store::Store};
     use super::*;
+
+    #[test]
+    fn district_symbols_cache_reuses_documents_and_evicts_the_least_recently_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Mutex::new(VecDeque::new());
+        let load = |district| {
+            let file = File::open(dir.path().join(format!("{district}.json"))).unwrap();
+            load_district_symbols(&cache, "snapshot".into(), district, file).unwrap()
+        };
+        for district in 0..=SYMBOLS_CACHE_CAPACITY {
+            let contents = serde_json::json!({
+                "district": district,
+                "files": [],
+                "symbol_indices": [],
+                "symbols": [],
+                "edges": [],
+                "module_code_lines": {}
+            });
+            std::fs::write(
+                dir.path().join(format!("{district}.json")),
+                contents.to_string(),
+            )
+            .unwrap();
+        }
+        let first = load(0);
+        let second = load(1);
+        for district in 2..SYMBOLS_CACHE_CAPACITY {
+            load(district);
+        }
+        assert!(Arc::ptr_eq(&first, &load(0)));
+        load(SYMBOLS_CACHE_CAPACITY);
+        assert_eq!(cache.lock().unwrap().len(), SYMBOLS_CACHE_CAPACITY);
+        assert!(Arc::ptr_eq(&first, &load(0)));
+        assert!(!Arc::ptr_eq(&second, &load(1)));
+    }
+
     #[tokio::test]
     async fn queued_cancel_publishes_no_snapshot_and_duplicate_start_is_conflict() {
         let dir = tempfile::tempdir().unwrap();

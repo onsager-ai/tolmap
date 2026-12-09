@@ -405,8 +405,8 @@ export function LayerOverviewIndex({
   );
 }
 
-export function useLayerOverview(doc: MapDocument, grouping: PackageGrouping): LayerOverview {
+export function useLayerOverview(doc: MapDocument, grouping: PackageGrouping, layer: Layer): LayerOverview {
   // Kept as a component-facing helper so desktop and phone memoize the same
   // pure derivation without each caller rebuilding it on chrome state changes.
-  return useMemo(() => buildLayerOverview(doc, grouping), [doc, grouping]);
+  return useMemo(() => buildLayerOverview(doc, grouping, layer), [doc, grouping, layer]);
 }

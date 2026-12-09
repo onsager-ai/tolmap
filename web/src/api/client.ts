@@ -1,3 +1,4 @@
+import type { MapPiece } from "@bindings/MapPiece";
 // The one module with the API base and every request the site makes to the
 // job/index service. See docs/ARCHITECTURE.md, "MVP: a site that maps any
 // public repository" and the API contract in the milestone brief.
@@ -9,7 +10,7 @@
 import type { DistrictSymbols, JobSnapshot, MapDocument } from "@/types";
 import { fetchJsonTracked } from "./streaming";
 
-export const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/$/, "") || "/api";
+export const API_BASE = (import.meta.env?.VITE_API_BASE as string | undefined)?.replace(/\/$/, "") || "/api";
 
 export interface IndexAccepted {
   job_id: string;
@@ -101,14 +102,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 /** Same non-2xx handling as `request`, but for the two big documents
  * (map, district symbols) that are worth streaming + parsing off the main
  * thread instead of one `res.json()` (src/api/streaming.ts). */
-async function requestTracked<T>(path: string, progressKey: string, observe?: (response: Response) => void | Promise<void>): Promise<T> {
+async function requestTracked<T>(path: string, progressKey: string, observe?: (response: Response) => void | Promise<void>, signal?: AbortSignal): Promise<T> {
   return fetchJsonTracked<T>(`${API_BASE}${path}`, progressKey, async (res) => {
     await observe?.(res);
     if (!res.ok) {
       const body = await parseErrorBody(res);
       throw new ApiRequestError(res.status, body, `${path}: ${res.status} ${res.statusText}`);
     }
-  });
+  }, signal);
 }
 
 /** POST /api/index. `input` is exactly the contract's union — a bare
@@ -167,14 +168,27 @@ export function getServiceDistrictSymbols(
   repo: string,
   district: number,
   commit?: string,
+  signal?: AbortSignal,
+  options: { files?: readonly number[]; view?: "cards"; depth?: "top" } = {},
 ): Promise<DistrictSymbols> {
   const qs = new URLSearchParams({ district: String(district) });
   if (commit) qs.set("commit", commit);
+  if (options.files?.length) {
+    const files = [...new Set(options.files)].sort((a, b) => a - b).slice(0, MAX_SYMBOL_CARD_FILES);
+    qs.set("files", files.join(","));
+  }
+  if (options.view) qs.set("view", options.view);
+  if (options.depth) qs.set("depth", options.depth);
   return requestTracked<DistrictSymbols>(
     `/maps/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/symbols?${qs}`,
-    `symbols:${owner}/${repo}:${district}`,
+    `symbols:${owner}/${repo}:${district}${options.view === "cards" ? ":cards" : ""}`,
+    undefined,
+    signal,
   );
 }
+
+// Matches the service's parse_file_filter limit.
+export const MAX_SYMBOL_CARD_FILES = 256;
 
 /** Reachability probe used to pick a data source (see src/data/queries.ts).
  * A short timeout matters here: with no service running, same-origin `/api`
@@ -226,4 +240,53 @@ export function getSnapshotFreshness(owner: string, repo: string, commit: string
   return request<import("@bindings/SnapshotFreshness").SnapshotFreshness>(
     `/maps/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/freshness?commit=${encodeURIComponent(commit)}`,
   );
+}
+
+type MapPieceData<K extends MapPiece["kind"]> = Extract<MapPiece, { kind: K }>["data"];
+
+export type MapPieceRequest =
+  | { kind: "overview"; commit?: string }
+  | { kind: "search"; q: string }
+  | { kind: "district"; district: number };
+
+export async function getMapPiece<K extends MapPieceRequest["kind"]>(
+  mapPath: string,
+  request: Extract<MapPieceRequest, { kind: K }>,
+  signal?: AbortSignal,
+): Promise<{
+  data: MapPieceData<K>;
+  snapshot: string | null;
+  indexedCommit?: string;
+  repositoryId?: string;
+}> {
+  const params = new URLSearchParams({ kind: request.kind });
+  if ("commit" in request && request.commit) params.set("commit", request.commit);
+  if ("q" in request) params.set("q", request.q);
+  if ("district" in request) params.set("district", String(request.district));
+  const url = `${API_BASE}/maps/${mapPath}/query?${params}`;
+  let headers = new Headers();
+  const observe = async (response: Response) => {
+    if (!response.ok) throw new ApiRequestError(response.status, await parseErrorBody(response), "Saved map query failed");
+    headers = response.headers;
+  };
+  let piece: MapPiece;
+  if (request.kind === "search") {
+    const response = await fetch(url, { signal });
+    await observe(response);
+    piece = await response.json() as MapPiece;
+  } else {
+    const progressKey = request.kind === "overview" ? `map:${decodeURIComponent(mapPath)}`
+      : `map-piece:${mapPath}:${params.get("district")}`;
+    const minWorkerBytes = globalThis.matchMedia?.("(max-width: 639px)").matches === false
+      ? 1024 * 1024
+      : undefined;
+    piece = await fetchJsonTracked<MapPiece>(url, progressKey, observe, signal, minWorkerBytes);
+  }
+  if (piece.kind !== request.kind) throw new Error("Unexpected saved map query response");
+  return {
+    data: piece.data as MapPieceData<K>,
+    snapshot: headers.get("x-tolmap-snapshot"),
+    indexedCommit: headers.get("x-tolmap-commit") ?? undefined,
+    repositoryId: headers.get("x-tolmap-repository-id") ?? undefined,
+  };
 }

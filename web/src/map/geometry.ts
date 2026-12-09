@@ -76,6 +76,7 @@ export function worldBounds(doc: MapDocument, geo: Geo): [number, number, number
     a[3] = Math.max(a[3], y);
   };
   for (let i = 0; i < doc.N.length; i++) {
+    if (!doc.N[i]) continue;
     if (districtClass(doc.districts[String(D_(doc, i))]) === "unconnected") continue;
     const p = px(doc, geo, i);
     put(p[0], p[1]);
@@ -89,6 +90,7 @@ export function worldBounds(doc: MapDocument, geo: Geo): [number, number, number
     }
   } else {
     for (let i = 0; i < doc.N.length; i++) {
+      if (!doc.N[i]) continue;
       if (districtClass(doc.districts[String(D_(doc, i))]) === "unconnected") continue;
       const r = RECT(doc, i);
       put(r[0] + r[2], r[1] + r[3]);
@@ -120,6 +122,7 @@ export function mainlandBounds(doc: MapDocument, geo: Geo): [number, number, num
   };
   const isMainland = (i: number) => districtClass(doc.districts[String(D_(doc, i))]) === "mainland";
   for (let i = 0; i < doc.N.length; i++) {
+    if (!doc.N[i]) continue;
     if (!isMainland(i)) continue;
     const p = px(doc, geo, i);
     put(p[0], p[1]);
@@ -133,6 +136,7 @@ export function mainlandBounds(doc: MapDocument, geo: Geo): [number, number, num
     }
   } else {
     for (let i = 0; i < doc.N.length; i++) {
+      if (!doc.N[i]) continue;
       if (!isMainland(i)) continue;
       const r = RECT(doc, i);
       put(r[0] + r[2], r[1] + r[3]);
@@ -213,22 +217,23 @@ export function fullFitScale(doc: MapDocument, geo: Geo, vw: number, vh: number,
 const hx = (c: string) => [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16));
 const mix = (a: number[], b: number[], t: number) => a.map((v, i) => Math.round(v + (b[i] - v) * t));
 
-let cssCache: CSSStyleDeclaration | null = null;
+const HUE_VARS = ["--H0", "--H1", "--H2", "--H3", "--H4", "--H5"];
+let paletteCache: { surface: number[]; hues: number[][] } | null = null;
 
-/** Issue #82 "chrome follows the theme" (theme switch, owner decision
- * 2026-09-24): `cssCache` above and `hueCache` below (its own doc comment)
- * resolve CSS custom properties into plain JS values ONCE and hold onto
- * them, on the correct assumption that a page load never changes them --
- * true until a runtime System/Light/Dark switch, which flips `--canvas`/
- * `--H0..--H5` etc without a reload. Without invalidating both here, every
- * colour this module hands out (districtColor, mixTowardCanvas, ramp,
- * neighbourhoodShadeColor) would keep painting the PREVIOUS theme's
- * resolved values until the next full document load. lib/theme.ts calls
- * this (alongside packageLayout.ts's own invalidatePackageColourCache) from
- * the one place a theme change is ever applied, so no caller of the colour
- * functions above needs to know this cache exists at all. */
+function palette() {
+  if (!paletteCache) {
+    const style = getComputedStyle(document.documentElement);
+    paletteCache = {
+      surface: hx(style.getPropertyValue("--canvas").trim()),
+      hues: HUE_VARS.map((name) => hx(style.getPropertyValue(name).trim())),
+    };
+  }
+  return paletteCache;
+}
+
+/** lib/theme.ts invalidates the resolved palette and mixes on a theme change. */
 export function invalidateColourCache(): void {
-  cssCache = null;
+  paletteCache = null;
   hueCache = null;
 }
 
@@ -258,8 +263,7 @@ export const LAYER_SURFACE_MIX = 0.4;
  * already has one from its own A/B/C interpolation and shouldn't have to
  * round-trip it through hex first). */
 export function mixTowardCanvas(color: string | number[], ratio: number = LAYER_SURFACE_MIX): string {
-  if (!cssCache) cssCache = getComputedStyle(document.documentElement);
-  const surface = hx(cssCache.getPropertyValue("--canvas").trim());
+  const { surface } = palette();
   const rgb = Array.isArray(color) ? color : hx(color);
   return `rgb(${mix(surface, rgb, ratio).join(",")})`;
 }
@@ -276,10 +280,9 @@ export function mixTowardCanvas(color: string | number[], ratio: number = LAYER_
  * strip) draw the renderer's own stops
  * instead of a second hard-coded copy (docs/UX.md principle 7 and §4.6). */
 export const RAMP_STOPS = ["#3E6E88", "#B8B06A", "#C0472F"] as const;
+const RAMP_RGB = RAMP_STOPS.map(hx);
 export function ramp(t: number): string {
-  const A = hx(RAMP_STOPS[0]);
-  const B = hx(RAMP_STOPS[1]);
-  const C = hx(RAMP_STOPS[2]);
+  const [A, B, C] = RAMP_RGB;
   const r = t < 0.5 ? mix(A, B, t * 2) : mix(B, C, (t - 0.5) * 2);
   return mixTowardCanvas(r);
 }
@@ -291,25 +294,21 @@ export function ramp(t: number): string {
 // assignDistrictHues) -- still a pure function of the document (never
 // randomised, never a hash of the district's NAME, which can change on
 // rename), just one that needs the whole document rather than one id to
-// compute, since a district's hue depends on its neighbours'. Cached by doc
-// reference (the same one-instance-per-document assumption MapRenderer's own
-// per-document caches make) so repainting every file's dot doesn't re-run
-// the adjacency scan per call.
-let hueCache: { doc: MapDocument; mixed: Map<number, string>; assigned: Map<number, number> } | null = null;
-const HUE_VARS = ["--H0", "--H1", "--H2", "--H3", "--H4", "--H5"];
+// compute, since a district's hue depends on its neighbours'. Piece arrivals
+// rebuild the document wrapper but share the snapshot's district outlines.
+// Key the cache by those outlines so arrivals do not rerun adjacency.
+let hueCache: { districts: MapDocument["districts"]; mixed: Map<number, string>; assigned: Map<number, number> } | null = null;
 
 function districtHueCache(doc: MapDocument): { mixed: Map<number, string>; assigned: Map<number, number> } {
-  if (hueCache?.doc === doc) return hueCache;
-  if (!cssCache) cssCache = getComputedStyle(document.documentElement);
-  const hues = HUE_VARS.map((v) => hx(cssCache!.getPropertyValue(v).trim()));
-  const surface = hx(cssCache.getPropertyValue("--canvas").trim());
+  if (hueCache?.districts === doc.districts) return hueCache;
+  const { surface, hues } = palette();
   const assigned = assignDistrictHues(doc);
   const mixed = new Map<number, string>();
   for (const [d, h] of assigned) {
     const rgb = mix(surface, hues[h] ?? hues[0], LAYER_SURFACE_MIX);
     mixed.set(d, `rgb(${rgb.join(",")})`);
   }
-  hueCache = { doc, mixed, assigned };
+  hueCache = { districts: doc.districts, mixed, assigned };
   return hueCache;
 }
 
@@ -348,9 +347,7 @@ const NEIGHBOURHOOD_SHADE_MIX = [0.3, 0.4, 0.5];
 export function neighbourhoodShadeColor(doc: MapDocument, d: number, shade: number | null): string {
   if (shade == null) return districtColor(doc, d);
   const { assigned } = districtHueCache(doc);
-  if (!cssCache) cssCache = getComputedStyle(document.documentElement);
-  const hues = HUE_VARS.map((v) => hx(cssCache!.getPropertyValue(v).trim()));
-  const surface = hx(cssCache!.getPropertyValue("--canvas").trim());
+  const { surface, hues } = palette();
   const hueIdx = assigned.get(d) ?? 0;
   const ratio = NEIGHBOURHOOD_SHADE_MIX[shade] ?? NEIGHBOURHOOD_SHADE_MIX[0];
   const rgb = mix(surface, hues[hueIdx] ?? hues[0], ratio);
@@ -468,6 +465,7 @@ export function districtWorldArea(district: District): number {
 export function tmCentre(doc: MapDocument, d: number): [number, number] {
   const a: [number, number, number, number] = [1e9, 1e9, -1e9, -1e9];
   for (let i = 0; i < doc.N.length; i++) {
+    if (!doc.N[i]) continue;
     if (D_(doc, i) !== d) continue;
     const r = RECT(doc, i);
     a[0] = Math.min(a[0], r[0]);

@@ -9,27 +9,25 @@ import type { PhoneMetrics } from "@/map/phoneShell";
 // env(safe-area-inset-*) has no JS API, so it is read the one way the
 // platform allows: a throwaway element sized by it.
 
-function readInset(side: "top" | "bottom" | "left" | "right"): number {
-  const probe = document.createElement("div");
-  probe.style.cssText = `position:fixed;left:0;top:0;width:1px;visibility:hidden;pointer-events:none;height:env(safe-area-inset-${side},0px)`;
-  document.body.appendChild(probe);
-  const h = probe.offsetHeight;
-  probe.remove();
-  return h;
-}
-
 function measure(area?: HTMLElement | null): PhoneMetrics {
+  const probe = document.createElement("div");
+  probe.style.cssText = "position:fixed;left:0;top:0;visibility:hidden;pointer-events:none;" +
+    "padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) " +
+    "env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)";
+  document.body.appendChild(probe);
+  const { paddingTop, paddingRight, paddingBottom, paddingLeft } = getComputedStyle(probe);
   const vv = window.visualViewport;
   const top = area?.getBoundingClientRect().top ?? 0;
+  probe.remove();
   return {
     width: vv?.width ?? window.innerWidth,
     height: (vv?.height ?? window.innerHeight) - top,
     // The map opens below the shared header. Measure any remaining inset
     // once the box mounts, including when it moves over the header in fullscreen.
-    safeTop: area ? Math.max(0, readInset("top") - top) : 0,
-    safeBottom: readInset("bottom"),
-    safeLeft: readInset("left"),
-    safeRight: readInset("right"),
+    safeTop: area ? Math.max(0, parseFloat(paddingTop) - top) : 0,
+    safeBottom: parseFloat(paddingBottom),
+    safeLeft: parseFloat(paddingLeft),
+    safeRight: parseFloat(paddingRight),
   };
 }
 
@@ -47,10 +45,12 @@ export function usePhoneMetrics(areaRef: RefObject<HTMLElement>, profile: Layout
       setMetrics((prev) => (same(prev, next) ? prev : next));
     };
     const observer = new ResizeObserver(update);
-    if (area) observer.observe(area);
+    if (area) {
+      observer.observe(area);
+      update();
+    }
     window.addEventListener("resize", update);
     window.visualViewport?.addEventListener("resize", update);
-    update();
     return () => {
       observer.disconnect();
       window.removeEventListener("resize", update);

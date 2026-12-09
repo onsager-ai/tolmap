@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useMapPieceSearch } from "@/data/mapPieces";
 import type { MapDocument } from "@/types";
 import {
   groupResults,
@@ -17,6 +18,7 @@ import { BackIcon, ClearIcon, DistrictIcon, FileIcon, SearchIcon, SymbolIcon } f
 
 interface SearchBoxProps {
   doc: MapDocument;
+  mapPath?: string;
   onPick(pick: SearchPick): void;
   /** "overlay": the phone's full-screen search layer (docs/UX.md §4.8).
    * "float" (default): the desktop and tablet box with its dropdown (§5,
@@ -56,6 +58,7 @@ const PALETTE_PLACEHOLDER = "Search districts, files, classes, or type a command
  * whose file and symbol ranking is map/search.ts's, unchanged). */
 export function SearchBox({
   doc,
+  mapPath,
   onPick,
   variant = "float",
   onClose,
@@ -69,9 +72,19 @@ export function SearchBox({
   const [value, setValue] = useState("");
   const [cursor, setCursor] = useState(-1);
   const [open, setOpen] = useState(false);
+  const query = value.trim().toLowerCase();
+  const [debouncedValue, setDebouncedValue] = useState("");
+  useEffect(() => {
+    if (!mapPath || !value.trim()) return;
+    const timer = setTimeout(() => setDebouncedValue(value), 140);
+    return () => clearTimeout(timer);
+  }, [mapPath, value]);
+  const waitingForInput = !!mapPath && query !== "" && value !== debouncedValue;
+  const remote = useMapPieceSearch(mapPath, waitingForInput || !query ? "" : debouncedValue);
+  const hits = mapPath ? remote.data?.data ?? [] : undefined;
   const results = useMemo(
-    () => variant === "palette" ? paletteResults(doc, value, commands, pathMode) : groupResults(doc, value),
-    [doc, value, variant, commands, pathMode],
+    () => variant === "palette" ? paletteResults(doc, query, commands, pathMode, hits) : groupResults(doc, query, { hits }),
+    [doc, query, variant, commands, pathMode, hits],
   );
   const inputRef = useRef<HTMLInputElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -223,6 +236,8 @@ export function SearchBox({
       cursor={cursor}
       optionId={optionId}
       variant={variant}
+      pending={waitingForInput || remote.isLoading}
+      failed={remote.isError}
       onPick={pick}
       onHover={overlay ? undefined : setCursor}
     />
@@ -441,6 +456,8 @@ interface ResultListProps {
   cursor: number;
   optionId(n: number): string;
   variant: "float" | "overlay" | "palette";
+  pending: boolean;
+  failed: boolean;
   onPick(item: PaletteItem): void;
   onHover?(n: number): void;
 }
@@ -448,7 +465,7 @@ interface ResultListProps {
 /** The listbox: group headers with counts, then rows. Names wrap rather
  * than truncate (§7.2: nothing important only in a `title`); paths break
  * anywhere, so a long one wraps instead of widening the row. */
-function ResultList({ id, results, value, cursor, optionId, variant, onPick, onHover }: ResultListProps) {
+function ResultList({ id, results, value, cursor, optionId, variant, pending, failed, onPick, onHover }: ResultListProps) {
   const phone = variant === "overlay";
   const palette = variant === "palette";
   let n = -1;
@@ -464,12 +481,12 @@ function ResultList({ id, results, value, cursor, optionId, variant, onPick, onH
             : "Type a district, file, class or function name."}
         </p>
       )}
-      {results.query && results.flat.length === 0 && (
-        <p data-search-state="no-results" role="status" className={`text-[var(--dim)] ${phone ? "px-5 py-7 text-body" : palette ? "px-2.5 py-6 text-small" : "px-3 py-3 text-small"}`}>
-          {variant === "palette" ? (value.trim() ? `No results for “${value.trim()}”.` : "No files are available as a path destination.") : `No district, file or symbol matches “${value.trim()}”.`}
+      {results.query && results.flat.length === 0 && !pending && (
+        <p data-search-state={failed ? "error" : "no-results"} role="status" className={`text-[var(--dim)] ${phone ? "px-5 py-7 text-body" : palette ? "px-2.5 py-6 text-small" : "px-3 py-3 text-small"}`}>
+          {failed ? "Search unavailable." : variant === "palette" ? (value.trim() ? `No results for “${value.trim()}”.` : "No files are available as a path destination.") : `No district, file or symbol matches “${value.trim()}”.`}
         </p>
       )}
-      <div role="listbox" id={id} aria-label="Results">
+      <div role="listbox" id={id} aria-label="Results" aria-busy={pending || undefined}>
         {results.groups.map((g) => (
           <div key={g.kind + g.label} role="group" aria-label={`${g.label}, ${g.items.length}`} data-search-group={g.kind}>
             <div

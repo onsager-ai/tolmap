@@ -51,8 +51,11 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('candidate/web/pnpm-lock.yaml') }}
-      - run: pnpm exec playwright install --with-deps chromium
+          key: playwright-${{ runner.os }}-${{ hashFiles('candidate/web/pnpm-lock.yaml') }}${{ matrix.revision == 'head' && '-webkit' || '' }}
+      - if: matrix.revision == 'base'
+        run: pnpm exec playwright install --with-deps chromium
+      - if: matrix.revision == 'head'
+        run: pnpm exec playwright install --with-deps chromium webkit
       - name: Start the shared API fixture and candidate
         env:
           TOLMAP_API_PROXY_TARGET: http://127.0.0.1:8787
@@ -65,6 +68,15 @@ jobs:
           done
           cat mock-api.log vite.log
           exit 1
+      - name: Fetch the pinned shared bottom-sheet check
+        if: matrix.revision == 'head'
+        run: |
+          pin=6a5f797cee9173cbd4c41b4d1f631a07807852e1
+          sheet_checker="$RUNNER_TEMP/bottom-sheet.mjs"
+          curl --fail --silent --show-error --location \
+            "https://raw.githubusercontent.com/onsager-ai/onsager/$pin/checks/ui/bottom-sheet.mjs" --output "$sheet_checker"
+          printf '%s  %s\n' d7d3d0ff773aed1fb4a63e1b48acba25f55ecf145d1709f82fd772528437d45c "$sheet_checker" | sha256sum --check
+          echo "TOLMAP_BOTTOM_SHEET_CHECK=$sheet_checker" >> "$GITHUB_ENV"
       - name: Capture matched routes
         env:
           REVISION: ${{ matrix.revision }}
@@ -200,8 +212,18 @@ jobs:
       - name: Vite log on comparison failure
         if: failure()
         run: tail -n 120 vite.log || true
+      - name: Fetch the pinned shared browser check
+        run: |
+          pin=60f4ba75c4787ed4a606447c145d103dc8d5527b
+          checker="$RUNNER_TEMP/block-information.mjs"
+          curl --fail --silent --show-error --location \
+            "https://raw.githubusercontent.com/onsager-ai/onsager/$pin/checks/ui/block-information.mjs" --output "$checker"
+          printf '%s  %s\n' 0c23172fb0b4ef56d79ab551a421d2e3ee3a568f58eeb06c898836db16921136 "$checker" | sha256sum --check
+          echo "TOLMAP_BLOCK_CHECK=$checker" >> "$GITHUB_ENV"
       - name: check:view (${{ matrix.profile }})
-        run: node scripts/check-view-stability.mjs --base http://127.0.0.1:5176 --profile ${{ matrix.profile }}
+        run: |
+          node scripts/ui27-checker-fixtures.mjs "$TOLMAP_BLOCK_CHECK" playwright
+          node scripts/check-view-stability.mjs --base http://127.0.0.1:5176 --profile ${{ matrix.profile }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
