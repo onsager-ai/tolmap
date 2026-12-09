@@ -469,10 +469,13 @@ function state(parts: MapDistrictDetail[]): MapRenderState {
 
 const noop = () => {};
 let reducedMotion = false;
+let finePointer = false;
 let nextFrame = 0;
 const frames = new Map<number, FrameRequestCallback>();
 Object.defineProperties(globalThis, {
-  matchMedia: { value: () => ({ matches: reducedMotion }), configurable: true },
+  matchMedia: { value: (query: string) => ({
+    matches: query === "(hover: hover) and (pointer: fine)" ? finePointer : reducedMotion,
+  }), configurable: true },
   requestAnimationFrame: { value: (fn: FrameRequestCallback) => { frames.set(++nextFrame, fn); return nextFrame; }, configurable: true },
   cancelAnimationFrame: { value: (id: number) => frames.delete(id), configurable: true },
 });
@@ -589,11 +592,12 @@ const fakeSvg = {
   getBoundingClientRect: () => ({ left: 0, top: 0, width: 600, height: 400 }),
 };
 const svg = fakeSvg as unknown as SVGSVGElement;
-const renderer = new MapRenderer(svg, {
+const callbacks = {
   onSelectDistrict: noop, onSelectFile: noop, onSelectSymbol: noop, onSelectHierSymbol: noop,
   onClearSelection: noop, onSelectDirectory: noop, onPreviewDirectory: noop, onNeedSymbols: noop,
-  onDistrictViewport: (view) => reportedViewports.push(view),
-}, svg, fakeLayer as unknown as HTMLElement);
+  onDistrictViewport: (view: DistrictViewport) => reportedViewports.push(view),
+};
+const renderer = new MapRenderer(svg, callbacks, svg, fakeLayer as unknown as HTMLElement);
 const caches = renderer as unknown as {
   state: MapRenderState;
   draw(): void;
@@ -945,4 +949,115 @@ assert.notEqual(painted.at(-1), previousDocument);
 
 renderer.destroy();
 
-console.log("viewer piece caches, viewport requests, symbol card batches, eviction, references and wheel interruptions passed");
+const hoverKeyQueries: PaintElement[] = [];
+class PaintElement {
+  readonly children: PaintElement[] = [];
+  private readonly attributes = new Map<string, string>();
+  parentNode: PaintElement | null = null;
+  readonly style = {};
+  readonly classes = new Set<string>();
+  readonly classList = {
+    add: (name: string) => this.classes.add(name),
+    remove: (name: string) => this.classes.delete(name),
+  };
+
+  setAttribute(name: string, value: string) { this.attributes.set(name, value); }
+  getAttribute(name: string) { return this.attributes.get(name) ?? null; }
+  appendChild(child: PaintElement) {
+    this.children.push(child);
+    child.parentNode = this;
+  }
+  replaceChildren() {
+    for (const child of this.children) child.parentNode = null;
+    this.children.length = 0;
+  }
+  set textContent(_text: string) { this.replaceChildren(); }
+  contains(child: PaintElement): boolean {
+    return this === child || this.children.some(element => element.contains(child));
+  }
+  private keyedDescendants(): PaintElement[] {
+    return this.children.flatMap(child => [
+      ...(child.getAttribute("data-k") === null ? [] : [child]), ...child.keyedDescendants(),
+    ]);
+  }
+  querySelectorAll(selector: string) {
+    assert.equal(selector, "[data-k]");
+    hoverKeyQueries.push(this);
+    return this.keyedDescendants();
+  }
+}
+
+const paintRoot = Object.assign(new PaintElement(), {
+  addEventListener: noop, removeEventListener: noop, getBoundingClientRect: fakeSvg.getBoundingClientRect,
+});
+const paintSvg = paintRoot as unknown as SVGSVGElement;
+finePointer = true;
+const hoverRenderer = new MapRenderer(paintSvg, callbacks, paintSvg, fakeLayer as unknown as HTMLElement);
+const hoverPaint = hoverRenderer as unknown as {
+  HOVER: boolean;
+  state: MapRenderState;
+  reservedChromeBoxes: [];
+  keyElements: ReadonlyMap<string, PaintElement[]>;
+  paint(): void;
+  drawSymbolCardsPass(group: PaintElement): void;
+  redrawSymbolDetail(): boolean;
+};
+const paintState = { ...state([pieceA]), sel: 0 };
+hoverRenderer.loadDocument(paintState.doc, paintState.pieces);
+hoverPaint.state = paintState;
+hoverPaint.reservedChromeBoxes = [];
+// Use a single keyed card to isolate index maintenance from card placement.
+hoverPaint.drawSymbolCardsPass = group => {
+  const card = new PaintElement();
+  card.setAttribute("data-k", "hs:10");
+  group.appendChild(card);
+};
+const paintGlobals = {
+  document: { createElementNS: () => new PaintElement() },
+  getComputedStyle: () => ({ getPropertyValue: () => "#777777" }),
+};
+const paintGlobalDescriptors = Object.getOwnPropertyDescriptors(globalThis);
+for (const [key, value] of Object.entries(paintGlobals)) {
+  Object.defineProperty(globalThis, key, { configurable: true, value });
+}
+try {
+  assert.equal(hoverPaint.HOVER, true);
+  hoverPaint.paint();
+  assert.equal(hoverKeyQueries.length, 0, "paint with no hover or overview highlight skips the index");
+  assert.ok(hoverPaint.redrawSymbolDetail(), "the selected file can redraw its cards");
+  assert.equal(hoverKeyQueries.length, 0, "detail redraw leaves an unused index unbuilt");
+
+  hoverRenderer.highlightDistricts([0]);
+  assert.deepEqual(hoverKeyQueries, [paintRoot], "the first overview highlight indexes the current SVG");
+  const district = hoverPaint.keyElements.get("d:0")?.[0];
+  const card = hoverPaint.keyElements.get("hs:10")?.[0];
+  assert.ok(district?.classes.has("hovered"));
+  assert.ok(card && paintRoot.contains(card));
+  hoverRenderer.highlightDistricts([0]);
+  assert.equal(hoverKeyQueries.length, 1, "the highlight reuses the existing index");
+
+  assert.ok(hoverPaint.redrawSymbolDetail());
+  assert.ok(hoverKeyQueries.length > 1, "detail redraw updates an existing index");
+  assert.equal(hoverKeyQueries.filter(root => root === paintRoot).length, 1);
+  const replacedCard = hoverPaint.keyElements.get("hs:10");
+  assert.equal(replacedCard?.length, 1);
+  assert.ok(replacedCard?.[0] && paintRoot.contains(replacedCard[0]));
+  assert.notEqual(replacedCard[0], card, "replaced detail elements leave the index");
+
+  hoverRenderer.highlightDistricts(null);
+  hoverPaint.paint();
+  assert.equal(hoverPaint.keyElements.size, 0, "the next paint discards the old index");
+  assert.equal(hoverKeyQueries.filter(root => root === paintRoot).length, 1);
+  hoverRenderer.highlightDistricts([0]);
+  assert.equal(hoverKeyQueries.filter(root => root === paintRoot).length, 2);
+  assert.notEqual(hoverPaint.keyElements.get("d:0")?.[0], district);
+} finally {
+  hoverRenderer.destroy();
+  for (const key of Object.keys(paintGlobals)) {
+    const descriptor = paintGlobalDescriptors[key];
+    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+    else Reflect.deleteProperty(globalThis, key);
+  }
+}
+
+console.log("viewer piece caches, viewport requests, symbol card batches, eviction, references, wheel interruptions and lazy hover indexing passed");
