@@ -419,6 +419,7 @@ const fakeLayer = {
 };
 const fakeSvg = {
   firstChild: null as object | null,
+  isConnected: true,
   textContent: "",
   style: { transform: "" },
   ownerDocument: { documentElement: {
@@ -437,6 +438,9 @@ const renderer = new MapRenderer(svg, {
 const caches = renderer as unknown as {
   state: MapRenderState;
   draw(): void;
+  redrawSymbolDetail: (() => boolean) | null;
+  reservedChromeBoxes: Array<[number, number, number, number]> | null;
+  repaintWhenChromeSettles(animations: Animation[]): void;
   refreshDecodedSymbols(symbols: ReadonlyMap<number, DistrictSymbols>, filesNeedingCards: readonly number[]): void;
   reportDistrictViewport(view: Bounds, visible: ReadonlySet<number>, pinned: ReadonlySet<number>, zoom: number, noSelection: boolean, hasCards: boolean): void;
   wheel(event: WheelEvent): void;
@@ -545,6 +549,30 @@ renderer.render({ ...both, districtSymbols: new Map([[0, raw], [1, neighborCard]
 assert.equal(caches.symLocalByGlobal.get(20)?.decoded.raw, neighborCard, "a full upgrade keeps the neighboring symbol's owner");
 renderer.render(both);
 assert.equal(caches.symDecodedByDistrict.get(0), decoded, "full upgrades refresh the renderer's decoded reference edges");
+
+const detailUpdates: MapRenderState[] = [];
+caches.reservedChromeBoxes = [];
+caches.redrawSymbolDetail = () => {
+  assert.equal(caches.reservedChromeBoxes, null, "detail redraw receives invalidated chrome bounds");
+  detailUpdates.push(caches.state);
+  caches.reservedChromeBoxes = [];
+  return true;
+};
+const paintsBeforeChrome = painted.length;
+renderer.invalidateChromeBounds();
+renderer.render(both);
+const symbolsWithNewChrome = { ...both, districtSymbols: new Map([[0, firstCard]]) };
+renderer.invalidateChromeBounds();
+renderer.render(symbolsWithNewChrome);
+const animation = { finished: Promise.resolve() } as unknown as Animation;
+caches.repaintWhenChromeSettles([animation]);
+await Promise.allSettled([animation.finished]);
+assert.deepEqual(detailUpdates, [both, symbolsWithNewChrome, symbolsWithNewChrome],
+  "chrome changes, overlapping symbol arrivals and transition settling all redraw detail");
+assert.equal(painted.length, paintsBeforeChrome, "a detail redraw leaves the existing geometry in place");
+renderer.render({ ...symbolsWithNewChrome, sel: 0 });
+assert.equal(painted.length, paintsBeforeChrome + 1, "a selection change still paints the full map");
+caches.redrawSymbolDetail = null;
 
 renderer.render(state([pieceB]));
 assert.equal(loads, 0, "district eviction does not reload the snapshot");

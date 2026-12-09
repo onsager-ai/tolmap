@@ -1474,16 +1474,15 @@ export class MapRenderer {
     return boxes;
   }
   private chromeSettlePending = false;
-  /** Repaint once, when the chrome transitions read by `chromeBoxes` have
-   * ended, so labels are placed against the sheet's resting box. The repaint
-   * reads settled chrome (nothing left to wait for), so this cannot loop. */
+  /** Refresh placement against the resting boxes once the chrome settles. */
   private repaintWhenChromeSettles(animations: Animation[]) {
     if (this.chromeSettlePending) return;
     this.chromeSettlePending = true;
     void Promise.allSettled(animations.map((a) => a.finished)).then(() => {
       this.chromeSettlePending = false;
       this.invalidateChromeBounds();
-      if (this.state && this.svg.isConnected && !this.gestures.active && !this.wheelActive && this.animId == null) this.draw();
+      if (this.state && this.svg.isConnected && !this.gestures.active && !this.wheelActive && this.animId == null &&
+          !this.redrawSymbolDetail?.()) this.draw();
     });
   }
   /** docs/UX.md §3.3: the chrome's real extent, from MapCanvas. A new
@@ -2306,8 +2305,8 @@ export class MapRenderer {
     // index tests the file's REAL polygon, which is strictly more precise
     // than a synthetic circle ever was, for every batched file at once).
     const symbolCards = FOOTPRINTS ? el("g", { "data-symbol-card-layer": "" }) : null;
-    const drawCards = (group: SVGGElement) => this.drawSymbolCardsPass(
-      group, filesNeedingCards, selHSym, reservedChromeBoxes, reservedMarkerBoxes, reserveMarkers,
+    const drawCards = (group: SVGGElement, chromeBoxes: ReadonlyArray<[number, number, number, number]>) => this.drawSymbolCardsPass(
+      group, filesNeedingCards, selHSym, chromeBoxes, reservedMarkerBoxes, reserveMarkers,
     );
     if (FOOTPRINTS && symbolCards) {
       const fills = el("g", { transform: world });
@@ -2320,7 +2319,7 @@ export class MapRenderer {
       // later hover-only redraw (renderSymbolRefs, called without a full
       // repaint -- see setHover's "hs:" branch).
       detail.appendChild(symbolCards);
-      drawCards(symbolCards);
+      drawCards(symbolCards, reservedChromeBoxes);
     } else {
       this.refreshDecodedSymbols(state.districtSymbols, []);
       this.cardLabelBoxes = [];
@@ -2479,9 +2478,9 @@ export class MapRenderer {
     // A5: folder labels, then hub labels, then file labels -- the tail of
     // the old drawLabels(), now reusing the SAME `placed` list rather than a
     // fresh local one (see placeDistrictLabels's own call above for why).
-    const drawLabels = () => {
+    const drawLabels = (chromeBoxes: ReadonlyArray<[number, number, number, number]>) => {
       this.labelledDistricts.clear();
-      const placed = [...reservedChromeBoxes, ...reservedMarkerBoxes, ...this.cardLabelBoxes];
+      const placed = [...chromeBoxes, ...reservedMarkerBoxes, ...this.cardLabelBoxes];
       this.placeDistrictLabels(districtLabelLayer, alwaysDrawn, islandFadeFloorZf, islandExceptionDistricts, placed, desktopLabels, reserveMarkers);
       // Keep lower-priority labels clear of symbol hit targets as well as
       // the card text, while district names only reserve the card text.
@@ -2489,7 +2488,7 @@ export class MapRenderer {
       if (!outlinesOnly) this.placeContentLabels(contentLabels, placed, alwaysDrawn, zf0, hubCandidates, desktopLabels, reserveMarkers, desktopRoomDistricts, desktopRoomExceptions, filesInView, detailDistricts);
     };
     detail.appendChild(contentLabels);
-    drawLabels();
+    drawLabels(reservedChromeBoxes);
 
     // Issue #82 C2 scope item 4: reference lines for the selected symbol (if
     // any), topmost so they read over labels and hub rings -- a fresh,
@@ -2554,14 +2553,17 @@ export class MapRenderer {
     if (symbolCards && filesNeedingCards.length && !state.lens && !state.lensComparison) {
       const groups = [symbolCards, districtLabelLayer, contentLabels, symbolRefs];
       this.redrawSymbolDetail = () => {
-        if (this.reservedChromeBoxes !== reservedChromeBoxes || !svg.contains(detail) ||
+        if (this.previewing || this.hoverKey?.startsWith("hs:") ||
+            this.k !== this.drawnK || this.tx !== this.drawnTx || this.ty !== this.drawnTy ||
+            !svg.contains(detail) ||
             groups.some(group => group.parentNode !== detail)) return false;
+        const chromeBoxes = this.chromeBoxes();
         for (const group of groups) {
           if (this.HOVER) this.indexHoverKeys(group, true);
           group.replaceChildren();
         }
-        drawCards(symbolCards);
-        drawLabels();
+        drawCards(symbolCards, chromeBoxes);
+        drawLabels(chromeBoxes);
         this.renderSymbolRefs(selHSym);
         if (this.HOVER) {
           for (const group of groups) this.indexHoverKeys(group);
@@ -2590,9 +2592,8 @@ export class MapRenderer {
   }
 
   private updateSymbolDetail(previous: MapRenderState | null, state: MapRenderState): boolean {
-    if (!previous || !this.redrawSymbolDetail || previous.districtSymbols === state.districtSymbols ||
-        this.previewing || this.hoverKey?.startsWith("hs:") ||
-        this.k !== this.drawnK || this.tx !== this.drawnTx || this.ty !== this.drawnTy) return false;
+    if (!previous || !this.redrawSymbolDetail ||
+        (previous.districtSymbols === state.districtSymbols && this.reservedChromeBoxes !== null)) return false;
     const keys = [...Object.keys(previous), ...Object.keys(state)] as (keyof MapRenderState)[];
     if (keys.some(key => key !== "districtSymbols" && previous[key] !== state[key])) return false;
     return this.redrawSymbolDetail();
