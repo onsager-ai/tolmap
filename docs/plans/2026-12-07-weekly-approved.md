@@ -1,6 +1,6 @@
 # Tolmap weekly plan — 2026-12-07
 
-Approved weekly goal: **Make owned repos easier to maintain and earn outside Tolmap user participation.** Live record: `goal_e7f684f8ba2e`, week starting 2026-12-07. The mean of four capped KR fractions is **0.4625 / 1.0** (metric input status: unconfigured). This plan records acceptance cases and evidence; it does not claim new case acceptance.
+Approved weekly goal: **Make owned repos easier to maintain and earn outside Tolmap user participation.** Week starting 2026-12-07. The mean of four capped KR fractions is **0.4625 / 1.0** (metric input status: unconfigured). This plan records acceptance cases and evidence; it does not claim new case acceptance.
 
 The goal's next step set a deadline of 2026-12-09 23:59 UTC, which has passed. The live record still shows this week as current. Any work below is therefore a recorded remaining item, not a claim that the deadline moved.
 
@@ -19,7 +19,7 @@ The KR counts and current mean above are the live values. Prior evidence recorde
 
 ## Tolmap performance acceptance cases
 
-Large-repository viewer work follows the goal's linked priority order (Coase 3cbc4675:3321), on pinned T3 Code `4b819998`. The reference control had 66/74 passing gates and these eight failures. Preserve passing gates; use one cause per PR and exact-head Duhem QA before merge. These cases are not evidence of acceptance until the stated measurement is attached.
+Large-repository viewer work follows the approved linked priority order, on pinned T3 Code `4b819998`. The reference control had 66/74 passing gates and these eight failures. Preserve passing gates; use one cause per PR and exact-head Duhem QA before merge. These cases are not evidence of acceptance until the stated measurement is attached.
 
 1. **PERF-1 — Phone cold startup task:** at most 200 ms; control 209 ms. Evidence: pinned run measurement and gate result.
 2. **PERF-2 — Phone warm task:** at most 200 ms; control 263.89 ms. Evidence: pinned run measurement and gate result. PR #492 explicitly records that its matched benchmark ended before producing a score; the target and preservation of the 66 passing gates remain unverified. Keep its stated rollback trigger: revert if Duhem observes user-visible slowness in the next regular phone journey after merge.
@@ -39,4 +39,4 @@ Hover work is deferred; #491 is closed. #479 remains paused.
 
 ## Plan governance
 
-This plan follows the approved-plan and CODEOWNERS policy (owner decision 699c10d9, Dec 9; Coase 3cbc4675:3342). Review changes against the pinned plan commit. A reviewer must record every removed or narrowed line in a Contract Delta and cite the owner reversal for each; without those citations the review fails. Route any narrowing to Coase. A 0.x.0 release must list every acceptance case with evidence or an owner-approved deferral; otherwise ship as a patch release. Package, CI, and release checks do not count toward a KR.
+This plan follows the approved-plan and CODEOWNERS policy (owner decision 699c10d9, Dec 9). Review changes against the pinned plan commit. A reviewer must record every removed or narrowed line in a Contract Delta and cite the owner reversal for each; without those citations the review fails. Route any narrowing to Coase. A 0.x.0 release must list every acceptance case with evidence or an owner-approved deferral; otherwise ship as a patch release. Package, CI, and release checks do not count toward a KR.
