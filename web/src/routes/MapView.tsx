@@ -1118,21 +1118,13 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   }), []);
 
   const comparisonChrome = search.lens_compare ? <LensComparisonPanel search={search} result={lensComparison} list={lenses.list.data} update={updateSearch} pick={pickLensStop} embedded={narrow} expanded={!narrow || landscape || detent !== "peek"} onExpand={() => changeDetent("half")} /> : search.compare ? <ComparisonPanel search={search} data={comparison.data} pending={comparison.isPending} refreshing={comparison.isFetching && !!comparison.data} error={comparison.error} retry={() => { void comparison.refetch(); }} update={updateSearch} read={(file, commit) => { if (narrow) { pushOverlay("reader"); updateSearch({file, source_commit: commit, read: true, line: 1, end: 1}); } else { desktopReaderEntry.current = true; navigate({to: ".", search: (prev: Record<string, unknown>) => ({...prev, file, source_commit: commit, read: true, line: 1, end: 1}), state: true}); } }} pick={(file, d) => { updateSearch({file, d, read: undefined, source_commit: undefined}); if (d != null) canvasRef.current?.panToDistrict(d); else if (file) { const i = doc?.F.indexOf(file) ?? -1; if (i >= 0) canvasRef.current?.panTo(i); } }} /> : <button className="impact-launch" onClick={() => updateSearch({compare: true})}>Compare commits</button>;
-  // Keep the same status element in the same box across the shell commit.
-  // MapCanvas removes it after its opening frame has populated the SVG.
-  function withStartupProgress(content?: ReactNode) {
+  if (isLoading) {
     return (
-      <div className="relative h-full">
-        {content}
-        {(isLoading || paintedMapKey !== canvasKey) && (
-          <div role="status" data-map-progress className="absolute inset-0 z-[80] flex items-center justify-center bg-[var(--chrome)] text-small text-[var(--dim)]">
-            <LoadProgressIndicator progressKey={`map:${routeSlug}`} label={routeSlug} />
-          </div>
-        )}
+      <div role="status" data-map-progress className="flex h-full items-center justify-center bg-[var(--chrome)] text-small text-[var(--dim)]">
+        <LoadProgressIndicator progressKey={`map:${routeSlug}`} label={routeSlug} />
       </div>
     );
   }
-  if (isLoading) return withStartupProgress();
   if (isError || !doc || !overviewDoc) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-2 bg-[var(--chrome)] p-6 text-center text-small text-[var(--link-out)]">
@@ -1142,6 +1134,13 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
       </div>
     );
   }
+
+  // Keep the label centered over the shell until MapCanvas paints the opening frame.
+  const startupProgress = paintedMapKey !== canvasKey && (
+    <div role="status" data-map-progress className="absolute inset-0 z-[80] flex items-center justify-center bg-[var(--chrome)] text-small text-[var(--dim)]">
+      <LoadProgressIndicator progressKey={`map:${routeSlug}`} label={routeSlug} />
+    </div>
+  );
 
   const packageDepth = Math.max(
     packageLayout.minDepth,
@@ -1313,7 +1312,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     const mapLeft = landscape && sideOpen ? `${SIDE_SHEET_WIDTH_PX}px + env(safe-area-inset-left, 0px)` : "env(safe-area-inset-left, 0px)";
     // docs/UX.md §3: the map is full screen; everything else floats over it
     // or lives in the one sheet. No fullscreen mode on phones (§3).
-    return withStartupProgress(
+    return (
       <div className="relative h-full overflow-clip bg-[var(--canvas)]" data-phone-shell data-profile={profile} data-touch="" style={mapSafeAreaStyle}>
         <div ref={mapAreaRef} className="absolute inset-0">
           {mapCanvas}
@@ -1433,6 +1432,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
           onBreadcrumbRepo={clearAll}
           onBreadcrumbFile={(i) => updateSearch({ file: doc.F[i], sym: undefined, hsym: undefined, d: undefined, dir: undefined })}
         />
+        {startupProgress}
       </div>
     );
   }
@@ -1487,7 +1487,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   };
   const desktopNotesLeft = DESKTOP_PANEL_LEFT_PX + DESKTOP_PANEL_WIDTH_PX + DESKTOP_PANEL_SAFE_GAP_PX;
   const desktopNotesRight = DESKTOP_GUTTER_PX + desktopControlSize(profile) + DESKTOP_GAP_PX;
-  return withStartupProgress(
+  return (
     <div
       ref={mapAreaRef}
       data-map-area
@@ -1571,6 +1571,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
         packageAuto={search.depth == null}
         cardProps={cardProps}
       />
+      {startupProgress}
     </div>
   );
 }
