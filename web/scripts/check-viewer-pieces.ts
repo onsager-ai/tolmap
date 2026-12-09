@@ -562,6 +562,10 @@ try {
   assert.equal(pendingStreamTimer, undefined, "a settled gesture flushes its latest state on the next frame");
   runFrame();
   assert.deepEqual(streamed, ["first", "latest", "flush", "settled"]);
+  streaming.schedule(() => streamed.push("cancelled prepared paint"), true, () => true);
+  runFrame();
+  streaming.cancel();
+  assert.equal(frames.size, 0, "cancelling after preparation removes the paint frame");
 } finally {
   streaming.cancel();
   globalThis.setTimeout = nativeSetTimeout;
@@ -678,6 +682,7 @@ caches.symFullAsked.add(0);
 caches.symFilesAsked.set(0, "top");
 
 const arrived = state([pieceA, pieceB]);
+const arrivedWithSymbols = { ...arrived, districtSymbols: new Map(arrived.districtSymbols) };
 const indexedPieces: MapDistrictDetail[] = [];
 const indexPiece = caches.indexPiece.bind(caches);
 caches.indexPiece = (doc, piece) => {
@@ -692,11 +697,16 @@ assert.equal(frames.size, 0, "starting a gesture cancels the scheduled streaming
 assert.equal(caches.renderGate.latest, arrived);
 assert.equal(painted.at(-1), withA);
 assert.equal(caches.releaseRenders(), true);
-assert.equal(painted.at(-1), withA, "settling queues the paint on the next frame");
+assert.equal(painted.at(-1), withA, "settling queues the streaming work");
 assert.equal(indexedPieces.length, 0, "settling also defers district indexing");
 runFrame();
-assert.equal(painted.at(-1), arrived);
-assert.deepEqual(indexedPieces, [pieceB], "the paint indexes the arriving district once");
+assert.equal(painted.at(-1), withA, "district preparation has its own frame");
+assert.deepEqual(indexedPieces, [pieceB], "the first frame prepares the arriving district");
+assert.equal(caches.districtFiles.has(1), false, "prepared indexes are not visible to hit tests");
+renderer.render(arrivedWithSymbols, true);
+runFrame();
+assert.equal(painted.at(-1), arrivedWithSymbols, "the paint includes symbols that arrived after indexing");
+assert.deepEqual(indexedPieces, [pieceB], "the paint reuses the prepared index");
 caches.indexPiece = indexPiece;
 assert.equal(loads, 0, "district arrivals do not reload the snapshot");
 assert.equal(caches.districtWorldBounds.get(0), bounds);

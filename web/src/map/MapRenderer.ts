@@ -515,6 +515,11 @@ export class MapRenderer {
   private renderGate = new RenderGate<MapRenderState>();
   private streaming = new StreamingRender();
   private streamedState: MapRenderState | null = null;
+  private preparedStreaming: {
+    doc: MapDocument;
+    districts: ReadonlyMap<number, MapDistrictDetail>;
+    indexes: ReadonlyMap<number, DistrictIndex>;
+  } | null = null;
   private quietTimer: ReturnType<typeof setTimeout> | null = null;
   private animId: number | null = null;
   /** Issue #248: a symbol step framed before its district symbols arrived. */
@@ -794,7 +799,12 @@ export class MapRenderer {
     }
   }
 
-  private syncDocumentPieces(doc: MapDocument, previous: MapRenderState["pieces"], next: NonNullable<MapRenderState["pieces"]>) {
+  private syncDocumentPieces(
+    doc: MapDocument,
+    previous: MapRenderState["pieces"],
+    next: NonNullable<MapRenderState["pieces"]>,
+    indexes?: ReadonlyMap<number, DistrictIndex>,
+  ) {
     for (const d of changedDistricts(previous?.districts ?? new Map(), next.districts)) {
       for (const i of this.districtFiles.get(d) ?? []) {
         this.fileRank.delete(i);
@@ -819,7 +829,7 @@ export class MapRenderer {
       const prefix = `${d}\0`;
       for (const key of this.repeatedBasenames) if (key.startsWith(prefix)) this.repeatedBasenames.delete(key);
       const piece = next.districts.get(d);
-      if (piece) this.installDistrictIndex(d, this.indexPiece(doc, piece));
+      if (piece) this.installDistrictIndex(d, indexes?.get(d) ?? this.indexPiece(doc, piece));
     }
     this.updateDocumentGraph(next.adjacency);
   }
@@ -1121,10 +1131,7 @@ export class MapRenderer {
 
   render(state: MapRenderState, streamingOnly = false) {
     if (streamingOnly) this.streamedState = state;
-    else {
-      this.streaming.cancel();
-      this.streamedState = null;
-    }
+    else this.discardStreaming();
     // docs/UX.md §7.1 rule 4: held while a gesture (or its quiet window) is
     // in progress, applied once when it ends -- see renderGate.ts.
     if (!this.renderGate.offer(state)) return;
@@ -1133,27 +1140,50 @@ export class MapRenderer {
   }
 
   private scheduleStreaming(settling = false) {
-    this.streaming.schedule(() => this.flushStreaming(), settling);
+    this.streaming.schedule(() => this.flushStreaming(), settling, () => this.prepareStreaming());
+  }
+
+  private prepareStreaming(): boolean {
+    const state = this.streamedState;
+    const previous = this.state?.pieces;
+    if (!state?.pieces || !previous || previous.base !== state.pieces.base) return false;
+    const next = state.pieces;
+    if (previous.districts === next.districts || !compactMap(this.mapBoxW, this.mapBoxH)) return false;
+    // Phone zoom traces put district indexing and the SVG paint in one long
+    // task. Prepare off the displayed state so hit testing stays in sync
+    // with the SVG, then install the prepared indices in the paint frame.
+    const indexes = new Map<number, DistrictIndex>();
+    for (const d of changedDistricts(previous.districts, next.districts)) {
+      const piece = next.districts.get(d);
+      if (piece) indexes.set(d, this.indexPiece(state.doc, piece));
+    }
+    if (!indexes.size) return false;
+    this.preparedStreaming = { doc: state.doc, districts: next.districts, indexes };
+    return true;
   }
 
   flushStreaming() {
     const state = this.streamedState;
     if (!state || this.renderGate.held) return;
-    this.streaming.cancel();
-    this.streamedState = null;
-    this.applyRender(state);
+    const prepared = this.preparedStreaming;
+    const indexes = prepared?.doc === state.doc && prepared.districts === state.pieces?.districts
+      ? prepared.indexes
+      : undefined;
+    this.discardStreaming();
+    this.applyRender(state, indexes);
   }
 
   private discardStreaming() {
     this.streaming.cancel();
     this.streamedState = null;
+    this.preparedStreaming = null;
   }
 
-  private applyRender(state: MapRenderState) {
+  private applyRender(state: MapRenderState, indexes?: ReadonlyMap<number, DistrictIndex>) {
     const previous = this.state;
     if (previous?.doc !== state.doc || previous?.pieces !== state.pieces) {
       if (state.pieces && previous?.pieces?.base === state.pieces.base) {
-        this.syncDocumentPieces(state.doc, previous?.pieces, state.pieces);
+        this.syncDocumentPieces(state.doc, previous?.pieces, state.pieces, indexes);
       } else {
         this.loadDocument(state.doc, state.pieces);
       }
@@ -5597,6 +5627,7 @@ export class MapRenderer {
   private holdRenders() {
     this.renderGate.hold();
     this.streaming.cancel();
+    this.preparedStreaming = null;
     if (this.streamedState) this.renderGate.offer(this.streamedState);
   }
 
