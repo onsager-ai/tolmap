@@ -6,8 +6,10 @@ import type { DistrictSymbols, MapDocument, NodeRow } from "../src/types";
 import { buildPiecePackageLayout } from "../src/map/packageLayout";
 import { rankViewportDistricts, retainDistricts, viewportRequests, type Bounds, type DistrictViewport } from "../src/map/districtViewport";
 import { buildFootprintIndex, hitTestFootprint, MAX_CELLS_PER_POLY, type FootprintIndex } from "../src/map/footprints";
-import { buildAdj } from "../src/map/graph";
-import { MapRenderer, type MapRenderState } from "../src/map/MapRenderer";
+import { buildAdj, buildPieceAdjacency } from "../src/map/graph";
+import { MapRenderer, worldRingPath, type MapRenderState } from "../src/map/MapRenderer";
+import { LabelCollisionGrid, type LabelBox } from "../src/map/labelCollisionGrid";
+import { openMapInFrames } from "../src/map/openMapInFrames";
 import type { RenderGate } from "../src/map/renderGate";
 import { decodeDistrictSymbols, externalReferences, type DecodedDistrictSymbols } from "../src/map/symbolCards";
 import { ApiRequestError, getMapPiece, getServiceDistrictSymbols } from "../src/api/client";
@@ -45,6 +47,36 @@ assert.equal(index.boxes.has(3), false, "the index owns only its district's file
 assert.equal(hitTestFootprint(footprints, index, 0.000005, 0.000005), 0, "smallest file wins across the grid and large list");
 assert.equal(hitTestFootprint(footprints, index, 1, 1), 1, "large footprints remain tappable");
 assert.equal(hitTestFootprint(footprints, index, 0.000015, 0.000005, 0.001), 1, "a fringe hit never beats an exact hit");
+
+const fractionalRing: [number, number][] = [[1.234567891, -2.567890123], [64.99999, 3], [-7.54, 0.16]];
+const roundedRing = "M1.2 -2.6L65.0 3.0L-7.5 0.2Z";
+assert.equal(worldRingPath(fractionalRing), roundedRing);
+assert.equal(worldRingPath(fractionalRing.map(([x, y]) => [x, y])), roundedRing);
+
+const reservedBoxes: LabelBox[] = [[-16, -8, 80, 16], [0, 640, 1600, 200], [0, 96, 320, 24]];
+const labelBoxes: LabelBox[] = [
+  [64, 0, 10, 4], [64.1, 0, 10, 4], [-10, -24, 8, 16], [1024, 639, 20, 5],
+  [0, 630, 1600, 10], [1500, 624, 20, 14],
+  ...Array.from({ length: 160 }, (_, i): LabelBox => [(i * 73) % 900, (i * 41) % 600, 20 + i % 100, 12]),
+];
+const referenceBoxes = [...reservedBoxes];
+const labelGrid = new LabelCollisionGrid();
+for (const box of reservedBoxes) labelGrid.add(box);
+const scanAccepted: number[] = [];
+const gridAccepted: number[] = [];
+labelBoxes.forEach((box, i) => {
+  const [x, y, w, h] = box;
+  if (!referenceBoxes.some(([rx, ry, rw, rh]) => x + w >= rx && x <= rx + rw && y + h >= ry && y <= ry + rh)) {
+    referenceBoxes.push(box);
+    scanAccepted.push(i);
+  }
+  if (!labelGrid.overlaps(box)) {
+    labelGrid.add(box);
+    gridAccepted.push(i);
+  }
+});
+assert.deepEqual(gridAccepted, scanAccepted, "the grid accepts the same labels in the same order as the scan");
+assert.deepEqual(gridAccepted.filter(i => i < 6), [1, 5], "touching edges collide, including at cell boundaries");
 
 const candidates = [
   { id: 5, bounds: [7, 0, 12, 10] as const },
@@ -84,9 +116,16 @@ assert.deepEqual([...viewportRequests({ ...selectedOverview, candidates: [] }, n
   "a selected overview district with no candidates does not start a detail request");
 assert.deepEqual([...retainDistricts(new Set([1]), selectedOverview)], [1],
   "a selected overview district already requested stays pinned");
-assert.deepEqual([...retainDistricts(new Set([0, 1, 2, 3, 4, 5, 6, 7]), view)], [1, 2, 3, 4, 5], "visible and pinned pieces can exceed the compact cap");
-assert.deepEqual([...retainDistricts(new Set([0, 1, 2, 3, 7]), { ...view, visible: new Set([3]) })], [1, 7, 3],
-  "compact maps retain at most three pieces when only one is visible");
+const districtIds = new Set([0, 1, 2, 3, 4, 5, 6, 7]);
+assert.deepEqual([...retainDistricts(districtIds, view)], [1, 3], "compact retains the pinned and centre districts");
+assert.deepEqual([...retainDistricts(districtIds, { ...view, protected: new Set(), candidates: null })], [2, 3],
+  "the highest-priority visible neighbor keeps the spare slot even on a same-camera update");
+assert.deepEqual([...retainDistricts(districtIds, { ...view, protected: new Set([0, 1]) })], [0, 1, 3],
+  "explicit pins and the centre are kept even when they fill the viewport's budget");
+assert.deepEqual([...retainDistricts(districtIds, { ...view, protected: new Set(), visible: new Set([3]) })], [7, 3],
+  "the most recent offscreen district can fill the spare slot");
+assert.deepEqual([...retainDistricts(districtIds, { ...view, limit: 3 })], [0, 1, 6, 7, 2, 3, 4, 5],
+  "desktop keeps all visible districts");
 assert.deepEqual([...retainDistricts(new Set([1, 2, 3]), { ...view, protected: new Set(), overview: true })], []);
 
 const rootRings = [[1e11, 2e11, 1e11, -1e11, -2e11, 0], [1e11, 1e11, 1e10, 0]];
@@ -209,9 +248,9 @@ assert.deepEqual(scheduleSymbolCards({
 }, new Map(), new Map([[0, top]]), failures).get(0), { files: [0, 2], depth: "full" },
 "closer zoom schedules full depth for both a loaded top card and a failed top request");
 
-const largeBatch = Array.from({ length: 30 }, (_, i) => cardFile(i, Math.floor((29 - i) / 2)));
+const largeBatch = Array.from({ length: 60 }, (_, i) => cardFile(i, Math.floor((59 - i) / 2)));
 const closest = largeBatch.map(({ file }) => file).reverse().map((file, i) => i % 2 === 0 ? file - 1 : file + 1);
-for (const [compact, cap] of [[true, 12], [false, 24]] as const) {
+for (const [compact, cap] of [[true, 12], [false, 48]] as const) {
   const demand = { ...readyDemand, compact, districts: new Map([[0, largeBatch]]) };
   assert.deepEqual(scheduleSymbolCards(demand, new Map(), new Map(), new Map()).get(0),
     { files: closest.slice(0, cap), depth: "top" }, "each batch is capped and ordered by distance, then file ID");
@@ -242,21 +281,52 @@ try {
 }
 
 const nativeWorker = globalThis.Worker;
+const nativeSetTimeout = globalThis.setTimeout;
+const nativeClearTimeout = globalThis.clearTimeout;
+const nativeMedia = Object.getOwnPropertyDescriptor(globalThis, "matchMedia");
 const parseSizes: number[] = [];
+let workersCreated = 0;
 let workersTerminated = 0;
 let abortParse: (() => void) | undefined;
+let holdReply: ((reply: () => void) => void) | undefined;
 class TestJsonWorker extends EventTarget {
+  constructor() {
+    super();
+    workersCreated++;
+  }
   postMessage({ id, text }: { id: number; text: string }) {
     parseSizes.push(text.length);
+    const reply = () => this.dispatchEvent(new MessageEvent("message", { data: { id, ok: true, data: JSON.parse(text) } }));
     if (abortParse) abortParse();
-    else this.dispatchEvent(new MessageEvent("message", { data: { id, ok: true, data: JSON.parse(text) } }));
+    else if (holdReply) holdReply(reply);
+    else reply();
   }
   terminate() {
     workersTerminated++;
   }
 }
+const workerTimers = new Map<number, { expires: number; callback: () => void }>();
+let workerTime = 0;
+let nextWorkerTimer = 0;
+function advanceWorkerClock(ms: number) {
+  workerTime += ms;
+  for (const [id, timer] of workerTimers) {
+    if (timer.expires > workerTime) continue;
+    workerTimers.delete(id);
+    timer.callback();
+  }
+}
 try {
   globalThis.Worker = TestJsonWorker as unknown as typeof Worker;
+  let compact = true;
+  Object.defineProperty(globalThis, "matchMedia", {
+    value: (query: string) => ({ matches: compact && query === "(max-width: 639px)" }), configurable: true,
+  });
+  globalThis.setTimeout = ((callback: () => void, delay: number) => {
+    workerTimers.set(++nextWorkerTimer, { expires: workerTime + delay, callback });
+    return nextWorkerTimer;
+  }) as unknown as typeof setTimeout;
+  globalThis.clearTimeout = ((id: number) => workerTimers.delete(id)) as unknown as typeof clearTimeout;
   let size = 478 * 1024;
   let receivedSignal: AbortSignal | null | undefined;
   globalThis.fetch = async (input, init) => {
@@ -275,28 +345,65 @@ try {
   assert.equal(overview.indexedCommit, "pinned");
   assert.equal(overview.repositoryId, "test-repo");
   assert.equal(getLoadProgress("map:test/pieces"), null, "completed queries clear progress");
+  advanceWorkerClock(14_999);
+  assert.equal(workersTerminated, 0, "the idle worker survives a gap between zooms");
+  await getMapPiece<"district">("snapshot/fixture", { kind: "district", district: 0 });
+  compact = false;
+  await getMapPiece<"district">("snapshot/fixture", { kind: "district", district: 0 });
   size = 1160 * 1024;
   await getMapPiece<"district">("snapshot/fixture", { kind: "district", district: 0 });
   size = 350 * 1024;
   await getMapPiece<"district">("snapshot/fixture", { kind: "district", district: 1 });
-  assert.equal(parseSizes.length, 2, "large overview and district pieces use the worker, but small pieces parse inline");
+  assert.equal(parseSizes.length, 3, "desktop parses 478 KiB district pieces inline and offloads 1160 KiB pieces");
+  assert.equal(workersCreated, 1, "successive worker parses share the same isolate");
   const abort = new AbortController();
   const reason = new DOMException("request cancelled", "AbortError");
   abortParse = () => abort.abort(reason);
+  compact = true;
   size = 440 * 1024;
   await assert.rejects(getMapPiece<"district">("snapshot/fixture", { kind: "district", district: 2 }, abort.signal),
     error => error === reason);
   assert.equal(getLoadProgress("map-piece:snapshot/fixture:2"), null, "aborted parses clear progress");
+  abortParse = undefined;
+  advanceWorkerClock(14_999);
+  assert.equal(workersTerminated, 0, "the idle countdown restarts after each parse");
+  advanceWorkerClock(1);
+  assert.equal(workersTerminated, 1, "the idle isolate exits after 15 seconds");
+  await getMapPiece<"district">("snapshot/fixture", { kind: "district", district: 2 });
+  assert.equal(workersCreated, 2, "the next qualifying parse starts one worker");
+  terminateJsonWorker();
+  assert.equal(workersTerminated, 2, "overview cleanup can release an idle worker immediately");
+  assert.equal(workerTimers.size, 0, "immediate termination clears the idle timer");
+  async function queueParse(district: number) {
+    const posted = new Promise<() => void>(resolve => { holdReply = resolve; });
+    const response = getMapPiece<"district">("snapshot/fixture", { kind: "district", district });
+    const reply = await posted;
+    return { response, reply };
+  }
+  const first = await queueParse(2);
+  terminateJsonWorker();
+  const second = await queueParse(3);
+  first.reply();
+  await first.response;
+  assert.equal(workersCreated - workersTerminated, 1, "overview release lets in-flight requests finish");
+  second.reply();
+  await second.response;
+  holdReply = undefined;
+  assert.equal(workersCreated - workersTerminated, 0, "the last reply honors an earlier overview release");
+  assert.equal(workerTimers.size, 0);
   globalThis.fetch = async () => Response.json({ error: "unavailable" }, { status: 503 });
   await assert.rejects(getMapPiece<"overview">("test/pieces", { kind: "overview" }),
     error => error instanceof ApiRequestError && error.status === 503);
-  assert.equal(parseSizes.length, 3, "error responses never enter the parser");
+  assert.equal(parseSizes.length, 7, "error responses never enter the parser");
 } finally {
   terminateJsonWorker();
   globalThis.Worker = nativeWorker;
   globalThis.fetch = nativeFetch;
+  globalThis.setTimeout = nativeSetTimeout;
+  globalThis.clearTimeout = nativeClearTimeout;
+  if (nativeMedia) Object.defineProperty(globalThis, "matchMedia", nativeMedia);
+  else Reflect.deleteProperty(globalThis, "matchMedia");
 }
-assert.equal(workersTerminated, 1, "the shared parser isolate is released");
 
 function file(district: number, x: number, path: string): MapFileDetail {
   const node: NodeRow = [district, x, 2, 12, 1, 1, 0, x, 0, 1, 1];
@@ -305,7 +412,9 @@ function file(district: number, x: number, path: string): MapFileDetail {
 
 const a = file(0, 1, "src/a.ts");
 const b = file(1, 12, "b.ts");
-const pieceA: MapDistrictDetail = { district: 0, files: { 0: a }, edges: [], uses: {}, neighbourhoods: {}, symbols: raw };
+const pieceA: MapDistrictDetail = { district: 0, files: { 0: a }, edges: [], uses: {}, symbols: raw, neighbourhoods: {
+  "0-0": { d: 0, label: "Source", size: 1, blob: [rectangle([0, 0, 4, 4])] },
+} };
 const pieceB: MapDistrictDetail = { district: 1, files: { 1: b }, edges: [[1, 0]], uses: {}, neighbourhoods: {}, symbols: null };
 
 const onlyA = buildPiecePackageLayout(new Map([[0, pieceA]]), base.districts);
@@ -319,9 +428,29 @@ assert.deepEqual(onlyA.folderLabels, [
 assert.equal(bothPieces.folderLabels[0], onlyA.folderLabels[0],
   "folder labels reuse the same geometry when another piece arrives");
 
+const outgoing = { ...pieceA, files: { 0: a, 1: b }, edges: [[0, 1], [1, 0], [0, 0]] as MapDistrictDetail["edges"] };
+let edgeReads = 0;
+const incoming = { ...pieceB, files: { 0: a, 1: b }, get edges(): MapDistrictDetail["edges"] {
+  edgeReads++;
+  return [[1, 0], [0, 1], [1, 1]];
+} };
+const pieceGraph = buildPieceAdjacency([outgoing, incoming]);
+assert.equal(edgeReads, 0, "arriving pieces don't trigger a graph walk");
+assert.deepEqual(pieceGraph.adj.get(0), [1, 0]);
+assert.deepEqual(pieceGraph.radj.get(0), [1, 0], "duplicate edges across pieces preserve the first occurrence");
+assert.deepEqual(pieceGraph.radj.get(1), [0, 1]);
+const reducedGraph = buildPieceAdjacency([incoming]);
+assert.deepEqual(reducedGraph.radj.get(0), [1], "evicted pieces contribute no edges");
+assert.deepEqual(reducedGraph.adj.get(1), [0, 1]);
+assert.equal(edgeReads, 1, "unchanged pieces reuse their adjacency across arrivals and evictions");
+const replacedGraph = buildPieceAdjacency([{ ...pieceA, edges: [[0, 0]] }]);
+assert.deepEqual(replacedGraph.adj.get(0), [0], "a different object for the same district is indexed independently");
 
 function state(parts: MapDistrictDetail[]): MapRenderState {
-  const doc = { ...base, F: new Array<string>(4), N: new Array<NodeRow>(4), P: {} as NonNullable<MapDocument["P"]>, E: parts.flatMap(part => part.edges) };
+  const doc = {
+    ...base, F: new Array<string>(4), N: new Array<NodeRow>(4), P: {} as NonNullable<MapDocument["P"]>,
+    E: parts.flatMap(part => part.edges), neighbourhoods: Object.assign({}, ...parts.map(part => part.neighbourhoods)),
+  };
   const districtSymbols = new Map<number, DistrictSymbols>();
   for (const part of parts) {
     for (const [id, row] of Object.entries(part.files)) {
@@ -366,15 +495,42 @@ function runFrame() {
   frames.delete(id);
   callback(performance.now());
 }
-const nativeSetTimeout = globalThis.setTimeout;
-const nativeClearTimeout = globalThis.clearTimeout;
+
+let openingDocument = "first";
+const opening: string[] = [];
+const open = () => openMapInFrames(
+  () => openingDocument,
+  doc => opening.push(`indexed ${doc}`),
+  () => {
+    opening.push(`painted ${openingDocument}`);
+    opening.push("onFirstPaint");
+  },
+);
+const cancelBeforeIndex = open();
+cancelBeforeIndex();
+assert.equal(frames.size, 0, "unmount cancels the first frame");
+const cancelBeforePaint = open();
+runFrame();
+assert.deepEqual(opening, ["indexed first"], "progress stays visible during indexing");
+cancelBeforePaint();
+assert.equal(frames.size, 0, "unmount cancels the pending paint and onFirstPaint");
+const cancelReplacement = open();
+runFrame();
+openingDocument = "replacement";
+runFrame();
+assert.deepEqual(opening, ["indexed first", "indexed first", "indexed replacement"],
+  "a document change discards the superseded paint and indexes the latest geometry");
+runFrame();
+assert.deepEqual(opening.slice(-2), ["painted replacement", "onFirstPaint"], "onFirstPaint follows the paint in frame two");
+cancelReplacement();
+
 let pendingStreamTimer: (() => void) | undefined;
 const performanceDescriptor = Object.getOwnPropertyDescriptor(globalThis, "performance")!;
 let timestamp = 0;
 try {
   Object.defineProperty(globalThis, "performance", { value: { now: () => timestamp }, configurable: true });
   globalThis.setTimeout = ((fn: () => void, delay: number) => {
-    assert.ok(delay > 0 && delay <= 80);
+    assert.equal(delay, 200, "streaming paints are spaced 200 ms apart");
     assert.equal(pendingStreamTimer, undefined, "arrivals share the same timer");
     pendingStreamTimer = fn;
     return 1;
@@ -389,20 +545,23 @@ try {
   const runTimer = pendingStreamTimer as (() => void) | undefined;
   assert.ok(runTimer);
   pendingStreamTimer = undefined;
-  timestamp = 80;
+  timestamp = 200;
   runTimer();
   runFrame();
   streaming.schedule(() => streamed.push("cancelled timer"));
   streaming.cancel();
   assert.equal(pendingStreamTimer, undefined);
-  timestamp = 160;
+  timestamp = 400;
   streaming.schedule(() => streamed.push("cancelled frame"));
   streaming.cancel();
   assert.equal(frames.size, 0);
   streaming.schedule(() => streamed.push("flush"));
   streaming.flush();
   assert.equal(frames.size, 0);
-  assert.deepEqual(streamed, ["first", "latest", "flush"]);
+  streaming.schedule(() => streamed.push("settled"), true);
+  assert.equal(pendingStreamTimer, undefined, "a settled gesture flushes its latest state on the next frame");
+  runFrame();
+  assert.deepEqual(streamed, ["first", "latest", "flush", "settled"]);
 } finally {
   streaming.cancel();
   globalThis.setTimeout = nativeSetTimeout;
@@ -452,6 +611,10 @@ const caches = renderer as unknown as {
   districtFiles: Map<number, number[]>;
   footprintIndexes: Map<number, FootprintIndex>;
   footprintBatches: Map<number, unknown>;
+  neighbourhoodGutters: Map<number, string>;
+  preparedDistricts: ReadonlyMap<MapDistrictDetail, unknown>;
+  holdRenders(): void;
+  releaseRenders(): boolean;
   getFootprintBatches(doc: MapDocument, district: number): unknown;
   symDecodedByDistrict: Map<number, DecodedDistrictSymbols>;
   symLocalByGlobal: Map<number, { decoded: DecodedDistrictSymbols }>;
@@ -479,6 +642,7 @@ const withA = state([pieceA]);
 renderer.render(withA);
 assert.equal(caches.districtBlobPaths.size, 0, "indexing the overview doesn't serialize its outlines");
 assert.equal(caches.footprintBatches.size, 0, "indexing a district doesn't serialize its parcels");
+assert.equal(caches.neighbourhoodGutters.size, 0, "indexing a district doesn't serialize its gutters");
 const batches = caches.getFootprintBatches(withA.doc, 0);
 assert.equal(caches.getFootprintBatches(withA.doc, 0), batches, "parcel batches are cached after the first draw");
 caches.state.pieces!.loaded.delete(0);
@@ -513,7 +677,19 @@ caches.symFullAsked.add(2);
 caches.symFullAsked.add(0);
 caches.symFilesAsked.set(0, "top");
 
-renderer.render(state([pieceA, pieceB]));
+const arrived = state([pieceA, pieceB]);
+renderer.render(arrived, true);
+assert.ok(caches.preparedDistricts.has(pieceB), "a streamed district prepares its indices before painting");
+assert.equal(caches.districtFiles.has(1), false, "hit testing stays on the displayed geometry until paint");
+caches.holdRenders();
+assert.equal(frames.size, 0, "starting a gesture cancels the scheduled streaming paint");
+assert.equal(caches.renderGate.latest, arrived);
+assert.equal(painted.at(-1), withA);
+assert.equal(caches.releaseRenders(), true);
+assert.equal(painted.at(-1), withA, "settling queues the paint after indexing");
+runFrame();
+assert.equal(painted.at(-1), arrived);
+assert.equal(caches.preparedDistricts.size, 0, "the deferred indices are consumed by the paint");
 assert.equal(loads, 0, "district arrivals do not reload the snapshot");
 assert.equal(caches.districtWorldBounds.get(0), bounds);
 assert.equal(caches.districtFiles.get(0), files);
@@ -648,7 +824,18 @@ caches.detailLayer = detail as unknown as SVGGElement;
 caches.k = caches.fitScale() * 2;
 caches.symFullAsked.add(0);
 caches.symFilesAsked.set(0, "top");
-renderer.fit(true, { ...caches.state, selD: null });
+try {
+  globalThis.Worker = TestJsonWorker as unknown as typeof Worker;
+  globalThis.fetch = async () => Response.json({ kind: "overview", data: "x".repeat(1100 * 1024) });
+  await getMapPiece<"overview">("test/pieces", { kind: "overview" });
+  assert.equal(workersCreated - workersTerminated, 1);
+  renderer.fit(true, { ...caches.state, selD: null });
+  assert.equal(workersCreated - workersTerminated, 0, "Fit Map releases the idle parser before its first frame");
+} finally {
+  terminateJsonWorker();
+  globalThis.Worker = nativeWorker;
+  globalThis.fetch = nativeFetch;
+}
 assert.equal(frames.size, 1, "overview fit still schedules the glide");
 assert.equal(detailAttributes.get("display"), "none", "zoom-out hides detail before its first frame");
 assert.equal(detail.textContent, "", "zoom-out releases detail before its first frame");
@@ -662,7 +849,7 @@ frames.delete(overviewFrame);
 stepOverview(performance.now() + 260);
 assert.equal(frames.size, 1, "the intermediate glide frame schedules only the next animation frame");
 assert.equal(detailAttributes.get("display"), "none");
-assert.match(fakeLayer.style.transform, /^translate3d\(/);
+assert.match(fakeLayer.style.transform, /^translate\(/);
 assert.equal(fakeSvg.style.transform, "", "the SVG root stays untransformed");
 assert.equal(previewClasses.has("previewing"), true);
 assert.equal(previewAttributes.get("data-map-previewing"), "1");
@@ -679,6 +866,7 @@ finishOverview(performance.now() + 1000);
 assert.equal(reportedViewports.at(-1)?.overview, true, "the settled paint releases overview district demand");
 assert.equal(fakeLayer.style.transform, "");
 assert.equal(previewAttributes.has("data-map-previewing"), false);
+assert.equal(previewClasses.has("previewing"), false);
 assert.equal(caches.symFullAsked.size, 0);
 assert.equal(caches.symFilesAsked.size, 0);
 

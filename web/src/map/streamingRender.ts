@@ -1,6 +1,6 @@
 import type { MapRenderState } from "./MapRenderer";
 
-const STREAM_INTERVAL_MS = 80;
+const STREAM_INTERVAL_MS = 200;
 
 export function isStreamingUpdate(before: MapRenderState, after: MapRenderState): boolean {
   const piecesChanged = before.pieces !== after.pieces;
@@ -20,7 +20,7 @@ export class StreamingRender {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private frame: number | undefined;
 
-  schedule(render: () => void) {
+  schedule(render: () => void, settling = false) {
     this.pending = render;
     if (this.timer !== undefined || this.frame !== undefined) return;
     const nextFrame = () => {
@@ -28,7 +28,7 @@ export class StreamingRender {
       this.frame = requestAnimationFrame(() => this.flush());
     };
     const delay = STREAM_INTERVAL_MS - (performance.now() - this.lastRender);
-    if (delay > 0) this.timer = setTimeout(nextFrame, delay);
+    if (delay > 0 && !settling) this.timer = setTimeout(nextFrame, delay);
     else nextFrame();
   }
 

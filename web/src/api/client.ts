@@ -277,7 +277,10 @@ export async function getMapPiece<K extends MapPieceRequest["kind"]>(
   } else {
     const progressKey = request.kind === "overview" ? `map:${decodeURIComponent(mapPath)}`
       : `map-piece:${mapPath}:${params.get("district")}`;
-    piece = await fetchJsonTracked<MapPiece>(url, progressKey, observe, signal);
+    const minWorkerBytes = globalThis.matchMedia?.("(max-width: 639px)").matches === false
+      ? 1024 * 1024
+      : undefined;
+    piece = await fetchJsonTracked<MapPiece>(url, progressKey, observe, signal, minWorkerBytes);
   }
   if (piece.kind !== request.kind) throw new Error("Unexpected saved map query response");
   return {

@@ -518,17 +518,13 @@ body {
   user-select: none;
   -webkit-user-select: none;
 }
-/* The HTML layer composites without relaying out the SVG root. */
+/* The map surface supplies stationary pointer coordinates during previews. */
 .map-layer {
   position: absolute;
   inset: 0;
   overflow: hidden;
   contain: strict;
   transform-origin: 0 0;
-}
-
-.map-layer.previewing {
-  will-change: transform;
 }
 
 /* Desktop hover (readable-overview PR, scope item 4): MapRenderer toggles

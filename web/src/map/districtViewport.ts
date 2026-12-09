@@ -64,6 +64,7 @@ export function rankViewportDistricts(
 }
 
 export interface DistrictViewport {
+  /** Compact viewports order visible districts by descending screen coverage. */
   visible: ReadonlySet<number>;
   protected: ReadonlySet<number>;
   centerDistrict: number | null;
@@ -103,9 +104,16 @@ export function retainDistricts(
   const { visible, protected: pinned } = view;
   const recent = new Set([...ids].filter(id => !visible.has(id)));
   for (const id of ids) if (visible.has(id)) recent.add(id);
-  const cap = view.limit === 2 ? 3 : 12;
+  if (view.limit === 2) {
+    const keep = new Set([...recent].filter(id => pinned.has(id) || id === view.centerDistrict));
+    for (const id of [...visible, ...[...recent].reverse()]) {
+      if (keep.size >= 2) break;
+      if (recent.has(id)) keep.add(id);
+    }
+    return new Set([...recent].filter(id => keep.has(id)));
+  }
   for (const id of recent) {
-    if (recent.size <= cap) break;
+    if (recent.size <= 12) break;
     if (!visible.has(id) && !pinned.has(id)) recent.delete(id);
   }
   return recent;

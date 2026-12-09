@@ -49,7 +49,7 @@ export function scheduleSymbolCards(
   const { districts, centerDistrict, centerLoading, compact } = demand;
   const next = new Map(active);
   const concurrent = compact ? 1 : 2;
-  const batchSize = compact ? 12 : 24;
+  const batchSize = compact ? 12 : 48;
   const order = [...districts.keys()].sort((a, b) => Number(b === centerDistrict) - Number(a === centerDistrict));
   for (const district of order) {
     if (next.size >= concurrent) break;

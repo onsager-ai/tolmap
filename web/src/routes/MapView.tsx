@@ -317,16 +317,16 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
   const effectiveTheme = useEffectiveTheme();
   const districtPieces = pieces?.districts;
   const districtGeometry = pieces?.base.districts;
-  const pieceLayout = useMemo(
-    () => districtPieces && districtPieces.size > 0 && districtGeometry ? buildPiecePackageLayout(districtPieces, districtGeometry) : undefined,
-    [districtPieces, districtGeometry],
-  );
   // The directory and quality cards can open while the whole map is loading.
   const layoutDocument = !pieces || search.dir || quality ? doc : undefined;
   const layoutDistricts = layoutDocument ? pieces?.loaded : undefined;
   // effectiveTheme invalidates the resolved package colours.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const wholeLayout = useMemo(() => layoutDocument ? buildPackageLayout(layoutDocument, layoutDistricts) : undefined, [layoutDocument, layoutDistricts, effectiveTheme]);
+  const pieceLayout = useMemo(
+    () => !wholeLayout && districtPieces?.size && districtGeometry ? buildPiecePackageLayout(districtPieces, districtGeometry) : undefined,
+    [wholeLayout, districtPieces, districtGeometry],
+  );
   const packageLayout = wholeLayout ?? pieceLayout ?? EMPTY_PACKAGE_LAYOUT;
 
   // Fullscreen targets the whole desktop shell so its floating command bar,
@@ -371,11 +371,8 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     else void enterFullscreen();
   }
 
-  // radj (imported-by) is new here: SelectionPanel's "links" line and
-  // MapRenderer's own selection-links feature both need it, and buildAdj
-  // already computes both from one pass over doc.E -- discarding radj and
-  // having MapRenderer separately rebuild it (it does, for the map surface
-  // itself) would be a second identical scan of doc.E on this side too.
+  // On a streamed snapshot the cards and renderer share the same
+  // per-file adjacency lookups.
   const { adj, radj } = useMemo(() => pieces?.adjacency ?? (doc ? buildAdj(doc) : { adj: new Map(), radj: new Map() }), [doc, pieces]);
   const { maxCh, maxCx } = useMemo(() => {
     if (!doc || (layer === "d" && !layersOpen)) return { maxCh: 1, maxCx: 1 };
@@ -1135,7 +1132,7 @@ function RepositoryMap({ owner, repo }: { owner: string; repo: string }) {
     );
   }
 
-  // Keep the label centered over the shell until MapCanvas paints the opening frame.
+  // Cover the shell during indexing and clear progress after the first SVG paint.
   const startupProgress = paintedMapKey !== canvasKey && (
     <div role="status" data-map-progress className="absolute inset-0 z-[80] flex items-center justify-center bg-[var(--chrome)] text-small text-[var(--dim)]">
       <LoadProgressIndicator progressKey={`map:${routeSlug}`} label={routeSlug} />
