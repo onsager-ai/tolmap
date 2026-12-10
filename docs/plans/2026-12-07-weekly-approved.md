@@ -11,7 +11,7 @@ Each repository counts once per KR.
 | KR | Current / target | Counting rule and remaining work |
 | --- | --- | --- |
 | KR1 — Reproducible findings across owned repos | 16 / 20 | Find up to four additional confirmed findings outside the existing 16, each with a source pin and reproduction. Existing next step: inspect the pinned audit scope across up to four owned repos outside the current set. |
-| KR2 — Reviewed green merged fixes across owned repos | 7 / 15 | Count only after linking a finding, review, merged PR, and green CI in an eligible repo; each repo once. Follow up audit items outside the seven counted repos, starting with tikazyq/infra F7/F17. |
+| KR2 — Reviewed green merged fixes across owned repos | 7 / 15 | Count only after linking a finding, review, merged PR, and green CI in an eligible repo; each repo once. Follow up confirmed audit items in eligible owned repos outside the seven counted repos, then count each repo only after its finding, review, merged PR, and green CI are linked. |
 | KR3 — Verified original findings gone on merged commits | 7 / 12 | Record a live phone and desktop result if verified. For each newly merged fix in an uncounted repo, replay the original finding at the exact merge SHA. |
 | KR4 — Distinct outside human authors opening issues or PRs | 0 / 3 | Recheck public Tolmap issues and PRs opened since week start; verify outside human authorship, deduplicate by GitHub login, and attach each qualifying item URL. No qualifying outside author is currently recorded. |
 
@@ -19,7 +19,7 @@ The KR counts and current mean above are the live values. Prior evidence recorde
 
 ## Tolmap performance acceptance cases
 
-Large-repository viewer work follows the approved linked priority order, on pinned T3 Code `4b819998`. The reference control had 66/74 passing gates and these eight failures. Preserve passing gates; use one cause per PR and exact-head Duhem QA before merge. These cases are not evidence of acceptance until the stated measurement is attached.
+Large-repository viewer measurements use the publicly pinned map commit `4b8199987cb63f82912b8f3dbe9de6a96cdb057b` recorded in [PR #479](https://github.com/onsager-ai/tolmap/pull/479). The reference control had 66/74 passing gates and these eight failures. Preserve passing gates; use one cause per PR and exact-head Duhem QA before merge. These cases are not evidence of acceptance until the stated measurement is attached.
 
 1. **PERF-1 — Phone cold startup task:** at most 200 ms; control 209 ms. Evidence: pinned run measurement and gate result.
 2. **PERF-2 — Phone warm task:** at most 200 ms; control 263.89 ms. Evidence: pinned run measurement and gate result. PR #492 explicitly records that its matched benchmark ended before producing a score; the target and preservation of the 66 passing gates remain unverified. Keep its stated rollback trigger: revert if Duhem observes user-visible slowness in the next regular phone journey after merge.
@@ -30,7 +30,7 @@ Large-repository viewer work follows the approved linked priority order, on pinn
 7. **PERF-7 — 1440 px desktop warm-pan FPS:** at least 50 FPS; control 41.2 FPS. Evidence: pinned run measurement and gate result.
 8. **PERF-8 — 1440 px desktop frames over 50 ms:** below 5%; control 5.11%. Evidence: pinned run measurement and gate result.
 
-Hover work is deferred; #491 is closed. #479 remains paused.
+Hover work is deferred; #491 is closed. #479 is closed unmerged, and its replacement gate remains paused.
 
 ## Held and future cases
 
@@ -39,4 +39,4 @@ Hover work is deferred; #491 is closed. #479 remains paused.
 
 ## Plan governance
 
-This plan follows the approved-plan and CODEOWNERS policy (owner decision 699c10d9, Dec 9). Review changes against the pinned plan commit. A reviewer must record every removed or narrowed line in a Contract Delta and cite the owner reversal for each; without those citations the review fails. Route any narrowing to Coase. A 0.x.0 release must list every acceptance case with evidence or an owner-approved deferral; otherwise ship as a patch release. Package, CI, and release checks do not count toward a KR.
+This plan follows the approved-plan and CODEOWNERS policy (owner decision 3342, Dec 9). Review changes against the pinned plan commit. A reviewer must record every removed or narrowed line in a Contract Delta and cite the owner reversal for each; without those citations the review fails. Route any narrowing to Coase. A 0.x.0 release must list every acceptance case with evidence or an owner-approved deferral; otherwise ship as a patch release. Package, CI, and release checks do not count toward a KR.
