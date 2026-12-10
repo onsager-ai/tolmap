@@ -139,6 +139,11 @@ Both map paths support `/symbols?district=N`, `/provenance`, `/source?commit=SHA
 registrations, `requested_commit` is the live default-branch HEAD and the
 state is `unknown` if GitHub cannot be reached or read. The response includes
 `commits_behind` and `snapshot_age_seconds` as defined in [LOCAL.md](LOCAL.md).
+`requested_commit` is the repository freshness target (current HEAD where
+available); it does not identify the commit used by a particular indexing
+attempt. Attempt-commit attribution is not exposed by this endpoint. Pinned
+snapshot views cache freshness for 15 seconds, so reconnecting within that
+window may leave an `unknown` state displayed until the next refresh.
 On `GET /api/maps/{owner}/{id}/symbols`, add `files=F[,F...]` with 1–256
 non-negative file IDs to restrict the response to those files. Add `view=cards`
 to omit relationship edges. Add `depth=top` to keep only top-level symbols and
