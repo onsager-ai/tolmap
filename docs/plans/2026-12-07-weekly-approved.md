@@ -34,8 +34,11 @@ Hover work is deferred; #491 is closed. #479 is closed unmerged, and its replace
 
 ## Held and future cases
 
-9. **MAP-463-A — Reconnect refetch:** future case for #463; define and verify the required refetch behavior after reconnect. The PR remains held for its documentation, wrong-state review, green CI, and Follett decision. Do not claim the implementation is accepted or that any persisted-format decision is approved.
-10. **MAP-463-B — Attempt attribution:** separate future case for #463; specify and verify attribution of indexing attempts. It has the same hold conditions as MAP-463-A. Persisted format remains undecided.
+#463 is parked as a reference after the independent review found incorrect freshness and interruption states. Current status behavior stays in place. Close #463 when a replacement implementation PR opens.
+
+9. **MAP-FRESHNESS — Freshness and interruption contract (decision 3484):** after the viewer priority work, write a short contract that defines freshness as a timestamped observation and derives interruption from a consistent reread after acquiring the lock. Obtain Brooks review on the contract before implementing it in a replacement PR.
+10. **MAP-463-A — Reconnect refetch (decision 3474):** define and verify when a pinned snapshot refreshes its freshness observation after reconnect. This remains a separate future case.
+11. **MAP-463-B — Attempt attribution (decision 3474):** specify and verify how an indexing attempt is attributed to the commit it targeted. This remains a separate future case, with the persisted format undecided.
 
 ## Plan governance
 
