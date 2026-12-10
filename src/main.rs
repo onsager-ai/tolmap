@@ -61,7 +61,7 @@ enum Command {
     PersonalGithubCredential { operation: String },
     /// Register and index committed local or GitHub source.
     Add(tolmap::personal::AddArgs),
-    /// List registrations and last observed freshness; never index or fetch.
+    /// List registrations and current snapshot freshness.
     Repos {
         /// Output format: `json` (default) or tab-separated `text`.
         #[arg(long, default_value = "json", value_parser = ["json", "text"])]
@@ -712,6 +712,12 @@ fn render_repos_text(rows: &[serde_json::Value]) -> String {
                 value(row, &["freshness"]),
                 short_commit,
                 value(row, &["snapshot", "indexed_at"]),
+                &row["commits_behind"]
+                    .as_u64()
+                    .map_or_else(|| "unknown".into(), |count| count.to_string()),
+                &row["snapshot_age_seconds"]
+                    .as_u64()
+                    .map_or_else(|| "unknown".into(), |age| age.to_string()),
             ]
             .join("\t")
         })
@@ -1485,6 +1491,8 @@ mod tests {
         let rows = [serde_json::json!({
             "repository": { "name": "engine", "kind": "local" },
             "freshness": "fresh",
+            "commits_behind": 0,
+            "snapshot_age_seconds": 600,
             "snapshot": {
                 "commit": "0123456789abcdef0123456789abcdef01234567",
                 "indexed_at": "2026-11-17T03:00:00Z"
@@ -1492,7 +1500,7 @@ mod tests {
         })];
         assert_eq!(
             render_repos_text(&rows),
-            "engine\tlocal\tfresh\t0123456789ab\t2026-11-17T03:00:00Z"
+            "engine\tlocal\tfresh\t0123456789ab\t2026-11-17T03:00:00Z\t0\t600"
         );
     }
 

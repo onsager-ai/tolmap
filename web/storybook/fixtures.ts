@@ -14,6 +14,7 @@ export const failedFreshness: SnapshotFreshness = {
   state: "failed", failure_code: "worker_crashed",
   failure_reason: "The worker stopped before publishing the requested snapshot. The saved map and committed source remain available while you retry indexing.",
   retryable: true, job_id: null,
+  commits_behind: null, snapshot_age_seconds: null,
 };
 const worker = setupWorker();
 let started: Promise<unknown> | undefined;

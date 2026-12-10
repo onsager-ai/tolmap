@@ -25,8 +25,26 @@ repositories to begin new history. Existing files elsewhere are left alone.
 
 `tolmap repos` prints JSON by default. Pass `--format text` for tab-separated
 rows with the repository name, kind, freshness, 12-character snapshot commit
-and `indexed_at`; missing values are shown as `-`. Listing repositories is
-read-only and never indexes or fetches them.
+and `indexed_at`, followed by commits behind and snapshot age in seconds.
+An unavailable count or age is shown as `unknown`. Other missing columns use `-`.
+
+`tolmap status` and `tolmap repos` compare the latest saved snapshot with the
+checkout HEAD for a local registration or the current default-branch HEAD for
+a GitHub registration. Registered map queries and the personal web freshness
+endpoint compare the snapshot you selected. The GitHub HEAD lookup is limited
+to three seconds per repository and uses configured Git/gh credentials if
+needed. If the lookup fails, freshness is `unknown` for saved snapshots.
+In JSON, `checkout_commit` is the HEAD used for comparison, or `null` when
+unavailable. `repository.observed_head` and `repository.observed_at` record
+the previous indexing observation.
+
+`commits_behind` counts commits reachable from HEAD but absent from the
+snapshot's history. Equal commits give zero. Tolmap uses complete local Git
+history where available and can ask GitHub's public compare endpoint with a
+two-second timeout. The count is `null` if neither can measure it. The
+`snapshot_age_seconds` field measures time since the selected snapshot was
+published, or is `null` when the timestamp is unavailable. These reads never
+index or download Git objects.
 
 Run as an ordinary user. The npm package provides its production viewer;
 source builds need an existing `web/dist` or `TOLMAP_STATIC_DIR` pointing to a

@@ -105,7 +105,7 @@ fn repository_status(
     state: &WebState,
     repo: &Repository,
 ) -> Result<Option<RepositoryStatus>, ApiError> {
-    let status = state.library.status(repo).map_err(invalid)?;
+    let attempt = state.library.index_attempt(repo).map_err(invalid)?;
     for id in state.library.store.personal_repository_jobs(&repo.id)? {
         if state.controls.lock().unwrap().contains_key(&id) {
             let job = read_job(state, &id)?;
@@ -115,16 +115,13 @@ fn repository_status(
             }));
         }
     }
-    Ok(match status["attempt"][0].as_str() {
-        Some("running") => Some(RepositoryStatus::Indexing {
+    Ok(match attempt {
+        Some((state, _)) if state == "running" => Some(RepositoryStatus::Indexing {
             phase: "Indexing committed source".into(),
             job_id: None,
         }),
-        Some("failed") => Some(RepositoryStatus::Failed {
-            message: status["attempt"][1]
-                .as_str()
-                .unwrap_or("Indexing failed")
-                .into(),
+        Some((state, error)) if state == "failed" => Some(RepositoryStatus::Failed {
+            message: error.unwrap_or_else(|| "Indexing failed".into()),
         }),
         _ => None,
     })
@@ -1359,9 +1356,31 @@ async fn map_detail(
         "debt" => Ok(Json(super::debt::debt_at(repository, snapshot.commit, snapshot.map_path)?).into_response()),
         "lenses" => Ok(Json(super::lens::list_at(repository, snapshot.source_path, snapshot.commit)?).into_response()),
         "freshness" => {
+            use crate::schema::{FreshnessState, SnapshotFreshness};
             let repo = state.repository(&snapshot.repository)?;
-            let status = state.library.status(&repo).map_err(invalid)?;
-            Ok(Json(serde_json::json!({"indexed_commit":snapshot.commit,"requested_commit":status["checkout_commit"],"state": if status["attempt"][0] == "running" {"indexing"} else if status["attempt"][0] == "failed" {"failed"} else if status["checkout_commit"] == snapshot.commit {"complete"} else {"stale"},"failure_reason":status["attempt"][1],"failure_code":null,"retryable":status["attempt"][0] == "failed","job_id":null})).into_response())
+            tokio::task::spawn_blocking(move || {
+                let status = state.library.snapshot_status(&repo, Some(&snapshot)).map_err(invalid)?;
+                let attempt = state.library.index_attempt(&repo).map_err(invalid)?;
+                let freshness = match (attempt.as_ref().map(|(state, _)| state.as_str()), status.freshness) {
+                    (_, "unknown") => FreshnessState::Unknown,
+                    (Some("running"), _) => FreshnessState::Indexing,
+                    (Some("failed"), _) => FreshnessState::Failed,
+                    (_, "fresh") => FreshnessState::Complete,
+                    _ => FreshnessState::Stale,
+                };
+                let retryable = attempt.as_ref().is_some_and(|(state, _)| state == "failed");
+                Ok(Json(SnapshotFreshness {
+                    indexed_commit: Some(snapshot.commit),
+                    requested_commit: status.head,
+                    state: freshness,
+                    failure_reason: attempt.and_then(|(_, error)| error),
+                    failure_code: None,
+                    retryable,
+                    job_id: None,
+                    commits_behind: status.commits_behind,
+                    snapshot_age_seconds: status.snapshot_age_seconds,
+                }).into_response())
+            }).await.map_err(|e| ApiError::internal(e.to_string()))?
         },
         _ if rest.starts_with("lenses/") => Ok(Json(super::lens::resolve_at(repository, snapshot.source_path, snapshot.commit, snapshot.map_path, rest[7..].into())?).into_response()),
         _ => Err(ApiError::not_found("map detail unavailable")),

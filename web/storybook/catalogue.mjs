@@ -32,7 +32,7 @@ export const cases = [
   ...[['first', 1], ['middle', 2], ['unresolved', 3], ['last', 5]].map(([state, step]) => [`map-lens-walk-${state}`, `Lens walkthrough · ${state}`, `/onsager-ai/tolmap?lens=overview&path=request-flow&step=${step}`, 'lens-walk', 'lens-walk']),
   ...['search', 'search-empty', 'layers', 'repositories', 'quality', 'keyboard', 'path'].map(overlay => [`map-${overlay}`, `Map · ${overlay}`, overlay === 'path' ? 'file' : '/onsager-ai/tolmap', 'map-ready', overlay]),
   ...['ready', 'loading', 'unavailable', 'missing', 'expired', 'binary', 'large', 'unsupported', 'long-line', 'search', 'search-empty'].map(state => [`source-${state}`, `Source · ${state}`, 'source', `source-${state}`]),
-  ...['queued', 'indexing', 'failed', 'stale', 'complete'].map(state => [
+  ...['queued', 'indexing', 'failed', 'stale', 'unknown', 'complete'].map(state => [
     `freshness-${state}`, `Snapshot freshness · ${state}`, '/', 'freshness', '',
     `tolmap-snapshot-freshness--${state}`,
   ]),

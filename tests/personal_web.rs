@@ -417,6 +417,51 @@ async fn legacy_queries_are_pinned_and_cannot_open_symlinked_artifacts() {
 }
 
 #[tokio::test]
+async fn saved_map_artifacts_remain_readable_when_live_github_probe_is_unavailable() {
+    let (dir, app, state) = setup();
+    let repository = Repository {
+        id: "repo-id".into(),
+        name: "example".into(),
+        kind: "github".into(),
+        location: "tolmap-probe-unavailable.invalid/example/repo".into(),
+        observed_head: None,
+        observed_at: None,
+    };
+    state.library.store.register(&repository).unwrap();
+    publish(&state.library.store, dir.path(), "offline");
+
+    let (status, map) = request(&app, "GET", "/api/maps/snapshot/offline", "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(map.contains("httpx/_client.py"));
+
+    let (status, freshness) = request(
+        &app,
+        "GET",
+        &format!(
+            "/api/maps/snapshot/offline/freshness?commit={}",
+            "a".repeat(40)
+        ),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{freshness}");
+    let freshness: serde_json::Value = serde_json::from_str(&freshness).unwrap();
+    assert_eq!(freshness["state"], "unknown");
+    assert!(freshness["requested_commit"].is_null());
+
+    let (status, piece) = request(
+        &app,
+        "GET",
+        "/api/maps/snapshot/offline/query?kind=search&q=httpx%2F_client.py",
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{piece}");
+    let piece: serde_json::Value = serde_json::from_str(&piece).unwrap();
+    assert_eq!(piece["data"][0]["path"], "httpx/_client.py");
+}
+
+#[tokio::test]
 async fn malformed_personal_index_bodies_return_json_api_errors() {
     let (_dir, app, _state) = setup();
 
@@ -1168,6 +1213,12 @@ fn real_local_repository_add_poll_done() {
         )
     );
     assert_eq!(rows[0]["snapshot_count"], 1);
+    let indexed_commit = rows[0]["commit"].as_str().unwrap();
+    let freshness_path = format!(
+        "/api/maps/{}/{}/freshness?commit={indexed_commit}",
+        rows[0]["owner"].as_str().unwrap(),
+        rows[0]["repo"].as_str().unwrap()
+    );
     let slug = done["slug"].as_str().unwrap();
     let snapshot = rows[0]["latest_snapshot_id"].as_str().unwrap();
     let repo = rows[0]["repository_id"].as_str().unwrap();
@@ -1234,21 +1285,37 @@ fn real_local_repository_add_poll_done() {
     assert_eq!(status, 404);
     assert_eq!(error["message"], "saved map piece unavailable");
     // A complete snapshot offers no retry; only a failed attempt does.
-    let (status, freshness) = http(
-        address,
-        "GET",
-        &format!(
-            "/api/maps/{}/{}/freshness?commit={}",
-            rows[0]["owner"].as_str().unwrap(),
-            rows[0]["repo"].as_str().unwrap(),
-            rows[0]["commit"].as_str().unwrap()
-        ),
-        "",
-    )
-    .unwrap();
+    let (status, freshness) = http(address, "GET", &freshness_path, "").unwrap();
     assert_eq!(status, 200, "{freshness}");
     assert_eq!(freshness["state"], "complete", "{freshness}");
     assert_eq!(freshness["retryable"], false, "{freshness}");
+    assert_eq!(freshness["commits_behind"], 0, "{freshness}");
+    assert!(freshness["snapshot_age_seconds"].is_u64(), "{freshness}");
+
+    let advance = Command::new("git")
+        .arg("-C")
+        .arg(&checkout)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "advance checkout",
+        ])
+        .output()
+        .unwrap();
+    assert!(advance.status.success(), "{advance:?}");
+    let (status, freshness) = http(address, "GET", &freshness_path, "").unwrap();
+    assert_eq!(status, 200, "{freshness}");
+    assert_eq!(freshness["state"], "stale", "{freshness}");
+    assert_eq!(freshness["indexed_commit"], indexed_commit, "{freshness}");
+    assert_eq!(freshness["commits_behind"], 1, "{freshness}");
+    assert!(freshness["snapshot_age_seconds"].is_u64(), "{freshness}");
 }
 /// Index two commits of a tiny repository through the CLI, then compare them
 /// through the web routes against the retained base snapshot.
