@@ -283,6 +283,7 @@ const nativeWorker = globalThis.Worker;
 const nativeSetTimeout = globalThis.setTimeout;
 const nativeClearTimeout = globalThis.clearTimeout;
 const nativeMedia = Object.getOwnPropertyDescriptor(globalThis, "matchMedia");
+const nativeWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
 const parseSizes: number[] = [];
 let workersCreated = 0;
 let workersTerminated = 0;
@@ -317,9 +318,10 @@ function advanceWorkerClock(ms: number) {
 }
 try {
   globalThis.Worker = TestJsonWorker as unknown as typeof Worker;
-  let compact = true;
+  const viewport = { innerWidth: 390, innerHeight: 844 };
+  Object.defineProperty(globalThis, "window", { value: viewport, configurable: true });
   Object.defineProperty(globalThis, "matchMedia", {
-    value: (query: string) => ({ matches: compact && query === "(max-width: 639px)" }), configurable: true,
+    value: (query: string) => ({ matches: query === "(max-width: 639px)" && viewport.innerWidth <= 639 }), configurable: true,
   });
   globalThis.setTimeout = ((callback: () => void, delay: number) => {
     workerTimers.set(++nextWorkerTimer, { expires: workerTime + delay, callback });
@@ -337,6 +339,12 @@ try {
       "x-tolmap-repository-id": "test-repo",
     } });
   };
+  async function queueParse(district: number) {
+    const posted = new Promise<() => void>(resolve => { holdReply = resolve; });
+    const response = getMapPiece<"district">("snapshot/fixture", { kind: "district", district });
+    const reply = await posted;
+    return { response, reply };
+  }
   const next = new AbortController();
   const overview = await getMapPiece<"overview">("test/pieces", { kind: "overview", commit: "pinned" }, next.signal);
   assert.equal(receivedSignal, next.signal);
@@ -344,41 +352,51 @@ try {
   assert.equal(overview.indexedCommit, "pinned");
   assert.equal(overview.repositoryId, "test-repo");
   assert.equal(getLoadProgress("map:test/pieces"), null, "completed queries clear progress");
-  advanceWorkerClock(14_999);
-  assert.equal(workersTerminated, 0, "the idle worker survives a gap between zooms");
-  await getMapPiece<"district">("snapshot/fixture", { kind: "district", district: 0 });
-  compact = false;
+  advanceWorkerClock(499);
+  assert.equal(workersTerminated, 0, "the compact worker stays alive before 500 ms");
+  const district = await queueParse(0);
+  assert.equal(workersCreated, 1, "a new compact parse reuses the idle worker");
+  assert.equal(workerTimers.size, 0, "starting a parse cancels the idle timer");
+  advanceWorkerClock(1);
+  assert.equal(workersTerminated, 0, "the previous deadline leaves the in-flight parse alone");
+  district.reply();
+  await district.response;
+  holdReply = undefined;
+  advanceWorkerClock(499);
+  assert.equal(workersTerminated, 0, "the idle countdown starts when the compact parse finishes");
+  advanceWorkerClock(1);
+  assert.equal(workersTerminated, 1, "the compact worker exits after 500 ms idle");
+  viewport.innerWidth = 1440;
+  viewport.innerHeight = 900;
   await getMapPiece<"district">("snapshot/fixture", { kind: "district", district: 0 });
   size = 1160 * 1024;
   await getMapPiece<"district">("snapshot/fixture", { kind: "district", district: 0 });
   size = 350 * 1024;
   await getMapPiece<"district">("snapshot/fixture", { kind: "district", district: 1 });
   assert.equal(parseSizes.length, 3, "desktop parses 478 KiB district pieces inline and offloads 1160 KiB pieces");
-  assert.equal(workersCreated, 1, "successive worker parses share the same isolate");
+  assert.equal(workersCreated, 2, "the next qualifying parse creates a worker");
+  advanceWorkerClock(14_999);
+  assert.equal(workersTerminated, 1, "the desktop worker stays alive before 15 seconds");
+  advanceWorkerClock(1);
+  assert.equal(workersTerminated, 2, "the desktop worker exits after 15 seconds idle");
   const abort = new AbortController();
   const reason = new DOMException("request cancelled", "AbortError");
   abortParse = () => abort.abort(reason);
-  compact = true;
-  size = 440 * 1024;
+  viewport.innerWidth = 844;
+  viewport.innerHeight = 390;
+  size = 1160 * 1024;
   await assert.rejects(getMapPiece<"district">("snapshot/fixture", { kind: "district", district: 2 }, abort.signal),
     error => error === reason);
   assert.equal(getLoadProgress("map-piece:snapshot/fixture:2"), null, "aborted parses clear progress");
   abortParse = undefined;
-  advanceWorkerClock(14_999);
-  assert.equal(workersTerminated, 0, "the idle countdown restarts after each parse");
+  advanceWorkerClock(499);
+  assert.equal(workersTerminated, 2, "an aborted compact parse starts an idle countdown");
   advanceWorkerClock(1);
-  assert.equal(workersTerminated, 1, "the idle isolate exits after 15 seconds");
+  assert.equal(workersTerminated, 3, "a short landscape viewport also uses 500 ms");
   await getMapPiece<"district">("snapshot/fixture", { kind: "district", district: 2 });
-  assert.equal(workersCreated, 2, "the next qualifying parse starts one worker");
   terminateJsonWorker();
-  assert.equal(workersTerminated, 2, "overview cleanup can release an idle worker immediately");
+  assert.equal(workersTerminated, 4, "overview cleanup can release an idle worker immediately");
   assert.equal(workerTimers.size, 0, "immediate termination clears the idle timer");
-  async function queueParse(district: number) {
-    const posted = new Promise<() => void>(resolve => { holdReply = resolve; });
-    const response = getMapPiece<"district">("snapshot/fixture", { kind: "district", district });
-    const reply = await posted;
-    return { response, reply };
-  }
   const first = await queueParse(2);
   terminateJsonWorker();
   const second = await queueParse(3);
@@ -402,6 +420,8 @@ try {
   globalThis.clearTimeout = nativeClearTimeout;
   if (nativeMedia) Object.defineProperty(globalThis, "matchMedia", nativeMedia);
   else Reflect.deleteProperty(globalThis, "matchMedia");
+  if (nativeWindow) Object.defineProperty(globalThis, "window", nativeWindow);
+  else Reflect.deleteProperty(globalThis, "window");
 }
 
 function file(district: number, x: number, path: string): MapFileDetail {
