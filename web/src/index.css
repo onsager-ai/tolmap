@@ -567,6 +567,10 @@ body {
   max-width: 300px;
   padding: 8px 10px;
   border-radius: 10px;
+  /* Chromium traces showed long Commit stalls with backdrop blur over the detailed desktop SVG. */
+  background: var(--chrome);
+  border: 1px solid var(--chrome-glass-border);
+  box-shadow: var(--chrome-shadow);
   color: var(--on);
   /* docs/UX.md §8.1 and the prototype's hover card: sans for the words, mono
    * only for the data inside them (paths, names, counts). The card used to

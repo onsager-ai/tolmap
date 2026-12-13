@@ -215,7 +215,7 @@ export class HoverCard {
   private ensureCard(): HTMLDivElement {
     if (this.hoverCard) return this.hoverCard;
     const card = document.createElement("div");
-    card.className = "tolmap-hover-card glass";
+    card.className = "tolmap-hover-card";
     (this.host ?? this.svg.ownerDocument!.body).appendChild(card);
     this.hoverCard = card;
     return card;

@@ -8,6 +8,7 @@ import { rankViewportDistricts, retainDistricts, viewportRequests, type Bounds, 
 import { buildFootprintIndex, hitTestFootprint, MAX_CELLS_PER_POLY, type FootprintIndex } from "../src/map/footprints";
 import { buildAdj, buildPieceAdjacency } from "../src/map/graph";
 import { MapRenderer, worldRingPath, type MapRenderState } from "../src/map/MapRenderer";
+import { HoverCard } from "../src/map/hoverCard";
 import { LabelCollisionGrid, type LabelBox } from "../src/map/labelCollisionGrid";
 import { openMapInFrames } from "../src/map/openMapInFrames";
 import type { RenderGate } from "../src/map/renderGate";
@@ -628,6 +629,24 @@ const fakeSvg = {
   getBoundingClientRect: () => ({ left: 0, top: 0, width: 600, height: 400 }),
 };
 const svg = fakeSvg as unknown as SVGSVGElement;
+{
+  const appendedClasses: string[] = [];
+  const host = {
+    appendChild: (node: { className: string }) => appendedClasses.push(node.className),
+  } as unknown as Element;
+  const nativeDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: { createElement: () => ({ className: "", style: {}, replaceChildren() {} }) },
+  });
+  try {
+    new HoverCard(svg, true, host).showCard({ title: "District A", rows: [] });
+    assert.deepEqual(appendedClasses, ["tolmap-hover-card"], "desktop hover creates a card without the glass class");
+  } finally {
+    if (nativeDocument) Object.defineProperty(globalThis, "document", nativeDocument);
+    else Reflect.deleteProperty(globalThis, "document");
+  }
+}
 const renderer = new MapRenderer(svg, {
   onSelectDistrict: noop, onSelectFile: noop, onSelectSymbol: noop, onSelectHierSymbol: noop,
   onClearSelection: noop, onSelectDirectory: noop, onPreviewDirectory: noop, onNeedSymbols: noop,
