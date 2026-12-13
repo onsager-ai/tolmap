@@ -164,7 +164,7 @@ export function MapCanvas({
   const insetsRef = useRef(insets);
   insetsRef.current = insets;
 
-  // Commit the shell first, then index and paint in separate frames.
+  // Commit the shell first and keep progress visible through the paint frame.
   // Deep-link camera moves can arrive before the first paint.
   const repoKey = doc.repo;
   useLayoutEffect(() => {
@@ -175,7 +175,7 @@ export function MapCanvas({
     openingMoves.current = moves;
     const paint = () => {
       openingMoves.current = null;
-      const { state: next, chromeLayoutKey, onFirstPaint } = latest.current;
+      const { state: next, chromeLayoutKey } = latest.current;
       const size = lastSizeRef.current;
       if (size) {
         renderer.resize(size.w, size.h);
@@ -189,12 +189,12 @@ export function MapCanvas({
       else if (next.selD != null) renderer.panToDistrict(next.selD, false);
       rendered.current = { state: next, chromeLayoutKey };
       for (const move of moves) move(renderer);
-      onFirstPaint?.();
     };
     const cancelOpen = openMapInFrames(
       () => latest.current.mapDocument,
       ({ doc, pieces }) => renderer.loadDocument(doc, pieces),
       paint,
+      () => latest.current.onFirstPaint?.(),
     );
     return () => {
       cancelOpen();

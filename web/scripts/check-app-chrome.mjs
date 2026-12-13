@@ -506,6 +506,7 @@ try {
         ]) {
           await page.goto(base + path);
           await page.locator(ready).first().waitFor();
+          if (name === "map") await page.locator("#root [data-map-progress]").waitFor({ state: "detached" });
           if (revision === "head") {
             if (host === "embedded") await assertEmbeddedChrome(page);
             else await assertChrome(page, host);

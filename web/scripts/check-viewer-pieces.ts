@@ -500,28 +500,42 @@ const opening: string[] = [];
 const open = () => openMapInFrames(
   () => openingDocument,
   doc => opening.push(`indexed ${doc}`),
-  () => {
-    opening.push(`painted ${openingDocument}`);
-    opening.push("onFirstPaint");
-  },
+  () => opening.push(`painted ${openingDocument}`),
+  () => opening.push("onFirstPaint"),
 );
-const cancelBeforeIndex = open();
-cancelBeforeIndex();
-assert.equal(frames.size, 0, "unmount cancels the first frame");
-const cancelBeforePaint = open();
-runFrame();
-assert.deepEqual(opening, ["indexed first"], "progress stays visible during indexing");
-cancelBeforePaint();
-assert.equal(frames.size, 0, "unmount cancels the pending paint and onFirstPaint");
-const cancelReplacement = open();
-runFrame();
-openingDocument = "replacement";
-runFrame();
-assert.deepEqual(opening, ["indexed first", "indexed first", "indexed replacement"],
-  "a document change discards the superseded paint and indexes the latest geometry");
-runFrame();
-assert.deepEqual(opening.slice(-2), ["painted replacement", "onFirstPaint"], "onFirstPaint follows the paint in frame two");
-cancelReplacement();
+let cancelOpen = open();
+try {
+  cancelOpen();
+  assert.equal(frames.size, 0, "unmount cancels the first frame");
+
+  cancelOpen = open();
+  runFrame();
+  assert.deepEqual(opening, ["indexed first"], "progress stays visible during indexing");
+  cancelOpen();
+  assert.equal(frames.size, 0, "unmount cancels the pending paint");
+
+  cancelOpen = open();
+  runFrame();
+  runFrame();
+  assert.deepEqual(opening.slice(-2), ["indexed first", "painted first"], "progress stays visible through the paint frame");
+  cancelOpen();
+  assert.equal(frames.size, 0, "unmount after paint cancels the pending onFirstPaint");
+
+  opening.length = 0;
+  cancelOpen = open();
+  runFrame();
+  openingDocument = "replacement";
+  runFrame();
+  assert.deepEqual(opening, ["indexed first", "indexed replacement"],
+    "a document change discards the superseded paint and indexes the latest geometry");
+  runFrame();
+  assert.deepEqual(opening, ["indexed first", "indexed replacement", "painted replacement"]);
+  runFrame();
+  assert.deepEqual(opening.slice(-2), ["painted replacement", "onFirstPaint"], "onFirstPaint runs in the frame after paint");
+  assert.equal(frames.size, 0, "the first-paint callback runs once");
+} finally {
+  cancelOpen();
+}
 
 let pendingStreamTimer: (() => void) | undefined;
 const performanceDescriptor = Object.getOwnPropertyDescriptor(globalThis, "performance")!;
