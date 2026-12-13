@@ -341,6 +341,7 @@ export class MapRenderer {
   private districtWorldBounds = new Map<number, Bounds>();
   private fileRank = new Map<number, number>();
   private fileProminence = new Map<number, number>();
+  private fileProminenceOrder: number[] = [];
   // Look up district membership without resolving classes per file.
   private unconnectedDistricts = new Set<number>();
   private districtFiles = new Map<number, number[]>();
@@ -666,6 +667,7 @@ export class MapRenderer {
 
   destroy() {
     this.discardStreaming();
+    this.fileProminenceOrder = [];
     if (this.animId != null) cancelAnimationFrame(this.animId);
     this.cancelPendingGestureWork();
     this.clearPreview();
@@ -734,6 +736,7 @@ export class MapRenderer {
     this.districtBlobPaths.clear();
     this.fileRank.clear();
     this.fileProminence.clear();
+    this.fileProminenceOrder = [];
     this.fileBasenames = [];
     this.repeatedBasenames.clear();
     this.unconnectedDistricts = new Set(Object.keys(doc.districts).map(Number)
@@ -794,6 +797,7 @@ export class MapRenderer {
       for (const [d, files] of members) {
         this.installDistrictIndex(d, this.buildDistrictIndex(doc, files, neighbourhoods.get(d) ?? []));
       }
+      this.rebuildFileProminenceOrder(doc);
       this.updateDocumentGraph(buildAdj(doc));
     }
     for (const key in doc.districts) {
@@ -812,7 +816,9 @@ export class MapRenderer {
     next: NonNullable<MapRenderState["pieces"]>,
     indexes?: ReadonlyMap<number, DistrictIndex>,
   ) {
+    let districtsChanged = false;
     for (const d of changedDistricts(previous?.districts ?? new Map(), next.districts)) {
+      districtsChanged = true;
       for (const i of this.districtFiles.get(d) ?? []) {
         this.fileRank.delete(i);
         this.fileProminence.delete(i);
@@ -839,6 +845,7 @@ export class MapRenderer {
       const piece = next.districts.get(d);
       if (piece) this.installDistrictIndex(d, indexes?.get(d) ?? this.indexPiece(doc, piece));
     }
+    if (districtsChanged) this.rebuildFileProminenceOrder(doc);
     this.updateDocumentGraph(next.adjacency);
   }
 
@@ -925,6 +932,11 @@ export class MapRenderer {
       this.fileFootprintArea.set(file, area);
       this.fileFootprintBounds.set(file, box);
     }
+  }
+
+  private rebuildFileProminenceOrder(doc: MapDocument) {
+    // The district indexes include all loaded files, even those without parcels.
+    this.fileProminenceOrder = [...this.fileProminence.keys()].sort((a, b) => this.compareFileProminence(doc, a, b));
   }
 
   private compareFileProminence(doc: MapDocument, a: number, b: number, prominence = this.fileProminence): number {
@@ -2582,7 +2594,7 @@ export class MapRenderer {
       // Keep lower-priority labels clear of symbol hit targets as well as
       // the card text, while district names only reserve the card text.
       for (const [x0, y0, x1, y1] of this.cardedFileBBox.values()) placed.push([x0, y0, x1 - x0, y1 - y0]);
-      if (!outlinesOnly) this.placeContentLabels(contentLabels, placed, alwaysDrawn, zf0, hubCandidates, desktopLabels, reserveMarkers, desktopRoomDistricts, desktopRoomExceptions, filesInView, detailDistricts);
+      if (!outlinesOnly) this.placeContentLabels(contentLabels, placed, alwaysDrawn, zf0, hubCandidates, desktopLabels, reserveMarkers, desktopRoomDistricts, desktopRoomExceptions, paintFiles, detailDistricts);
     };
     detail.appendChild(contentLabels);
     drawLabels(reservedChromeBoxes);
@@ -4722,7 +4734,7 @@ export class MapRenderer {
     reserveMarkers: boolean,
     desktopRoomDistricts: Set<number>,
     desktopRoomExceptions: Set<number>,
-    filesInView: readonly number[],
+    filesInView: ReadonlySet<number>,
     visible: ReadonlySet<number>,
   ) {
     const { doc, geo } = this.state!;
@@ -4842,9 +4854,11 @@ export class MapRenderer {
     if (geo === "p" && zf > BUILD_ZOOM) return; // plots label themselves
     const budget = Math.round(Math.min(compact ? 18 : 60, Math.max(0, (zf - 1.5) * (compact ? 10 : 26))));
     if (budget > 0) {
-      const candidates: { i: number; district: number; basename: string; x: number; y: number }[] = [];
-      for (const i of filesInView) {
-        if (!this.hasFileGeometry(i)) continue;
+      const shownRepeated = new Set<string>();
+      let n = 0;
+      for (const i of this.fileProminenceOrder) {
+        if (n >= budget) break;
+        if (!filesInView.has(i) || !this.hasFileGeometry(i)) continue;
         const district = D_(doc, i);
         if (this.unconnectedDistricts.has(district)) continue;
         // Desktop/tablet file labels share the same district-room gate as
@@ -4861,6 +4875,9 @@ export class MapRenderer {
         // footprint is actually on screen, hiding labels for no reason.
         if (!this.hasFootprints && geo !== "t" && !alwaysDrawn.has(i) && this.dotFactor(i) <= 0) continue;
         const basename = this.fileBasenames[i];
+        const repeatKey = `${district}\0${basename}`;
+        const repeated = this.repeatedBasenames.has(repeatKey);
+        if (repeated && shownRepeated.has(repeatKey)) continue;
         const p = this.anchor(i);
         const x = this.X(p[0]);
         const y = this.Y(p[1]);
@@ -4871,16 +4888,6 @@ export class MapRenderer {
           const halfWidth = (basename.length * MONO_LABEL_PX * 0.62) / 2;
           if (x - halfWidth < 0 || x + halfWidth > this.VW || y - 9 - MONO_LABEL_PX * 1.25 < 0) continue;
         }
-        candidates.push({ i, district, basename, x, y });
-      }
-      candidates.sort((a, b) => this.compareFileProminence(doc, a.i, b.i));
-      const shownRepeated = new Set<string>();
-      let n = 0;
-      for (const { i, district, basename, x, y } of candidates) {
-        if (n >= budget) break;
-        const repeatKey = `${district}\0${basename}`;
-        const repeated = this.repeatedBasenames.has(repeatKey);
-        if (repeated && shownRepeated.has(repeatKey)) continue;
         if (put(x, y - 9, basename, MONO_LABEL_PX, 0.82, undefined, undefined, i)) {
           n++;
           if (repeated) shownRepeated.add(repeatKey);
