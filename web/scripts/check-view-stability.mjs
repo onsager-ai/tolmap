@@ -798,9 +798,15 @@ async function checkMultiPolygonHover(browser, base) {
   await page.waitForTimeout(150);
   const after = await page.evaluate((d) => {
     const els = [...document.querySelectorAll(`svg.map-svg [data-k="d:${d}"]`)];
-    return { total: els.length, hovered: els.filter((e) => e.classList.contains("hovered")).length };
+    const shapes = els.filter((e) => e instanceof SVGPathElement);
+    const outlined = shapes.filter((e) => {
+      const style = getComputedStyle(e);
+      return style.filter === "none" && style.vectorEffect === "non-scaling-stroke" && style.strokeWidth === "2.6px";
+    }).length;
+    return { total: els.length, hovered: els.filter((e) => e.classList.contains("hovered")).length, shapes: shapes.length, outlined };
   }, districtId);
   report(after.total === before && after.hovered === after.total, `${label}: hovering one polygon highlights every polygon (and the label)`, JSON.stringify(after));
+  report(after.shapes > 0 && after.outlined === after.shapes, `${label}: highlighted paths use a non-scaling stroke without an SVG filter`, JSON.stringify(after));
   await context.close();
 }
 
