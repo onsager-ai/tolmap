@@ -1818,7 +1818,7 @@ export class MapRenderer {
         const key = `lh:${pathIndex}:${hopIndex}`;
         const stroke = hop.source === "declared" ? "var(--lens-declared)" : "var(--lens-computed)";
         overlay.appendChild(el("path", { d, fill: "none", stroke: "var(--canvas)", "stroke-width": 6, "pointer-events": "none" }));
-        overlay.appendChild(el("path", { d, fill: "none", stroke, "stroke-width": 2.5, "stroke-linecap": "round", "stroke-linejoin": "round", "stroke-dasharray": hop.source === "declared" ? "7 5" : "none", "pointer-events": "none", "data-lens-hop": hop.source }));
+        overlay.appendChild(el("path", { d, fill: "none", stroke, "stroke-width": 2.5, "stroke-linecap": "round", "stroke-linejoin": "round", "stroke-dasharray": hop.source === "declared" ? "7 5" : "none", "pointer-events": "none", "data-lens-hop": hop.source, "data-k": key }));
         overlay.appendChild(el("path", { d, fill: "none", stroke: "transparent", "stroke-width": 16, "pointer-events": "stroke", "data-k": key, "data-lens-hop-hit": hop.source }));
       });
       path.stops.forEach((stop, index) => {
@@ -2625,11 +2625,12 @@ export class MapRenderer {
     this.applyOverviewDistrictHighlight();
     // Comparison outlines only decorate geometry that passed the existing
     // visibility gates. Pointer targets and symbol budgets remain untouched.
+    // Hub rings share the file key for hover only.
     if (state.impactFiles?.length || state.impactDistricts?.length) {
       const paths = new Set(state.impactFiles);
       const districts = new Set(state.impactDistricts);
       const outlines = el("g", { "pointer-events": "none", "data-comparison-outlines": "" });
-      for (const node of Array.from(g.querySelectorAll<SVGElement>("path[data-k],rect[data-k],circle[data-k]"))) {
+      for (const node of Array.from(g.querySelectorAll<SVGElement>("path[data-k],rect[data-k],circle[data-k]:not([data-hub-ring])"))) {
         const [kind, raw] = (node.getAttribute("data-k") ?? "").split(":");
         if (!(kind === "f" && paths.has(doc.F[Number(raw)])) && !(kind === "d" && districts.has(Number(raw)))) continue;
         const copy = node.cloneNode(false) as SVGElement;
@@ -3368,6 +3369,7 @@ export class MapRenderer {
           // hubRingRadius), so this one has to be too.
           "stroke-width": 1.6,
           "pointer-events": "none",
+          "data-k": "f:" + hub.i,
           // Test marker only (no visual/behavioural effect): lets
           // check-view-stability.mjs count actual decluttered hub rings
           // directly, instead of relying on stroke/fill coincidence with
@@ -3533,11 +3535,7 @@ export class MapRenderer {
           // Carries the SAME data-k as the invisible hit path below (the
           // multi-polygon-district pattern this file already uses -- see
           // paint()'s district loop, one path per polygon, same data-k) so
-          // hovering the road's hit path also brightens the VISIBLE ribbon
-          // (index.css's ".hovered" filter toggles every element sharing a
-          // key, not just the one the pointer resolved to) -- without this,
-          // "the ribbon brightens" on hover would only affect the
-          // transparent hit stroke, never anything a person can see.
+          // hovering the road's hit path highlights the visible ribbon.
           "data-k": key,
         }),
       );
@@ -3729,6 +3727,7 @@ export class MapRenderer {
           "stroke-opacity": 0.32,
           "stroke-dasharray": "5 4",
           "pointer-events": "none",
+          "data-k": key,
         }),
       );
       const hit = el("path", {
@@ -5273,8 +5272,7 @@ export class MapRenderer {
     }
     // A3 (road hover, issue #82): "the outlines of both districts it
     // connects are highlighted" -- reuses the SAME .hovered class toggle
-    // every other hoverable shape already gets (index.css's
-    // `filter: brightness(1.3) drop-shadow(...)`), just applied to two more
+    // every other hoverable shape already gets, just applied to two more
     // elements (each district's own `d:N` path(s)) in addition to the
     // road's own hit path, rather than a second highlight mechanism.
     if (key?.startsWith("r:")) {
