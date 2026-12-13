@@ -616,6 +616,7 @@ const fakeLayer = {
 };
 const fakeSvg = {
   firstChild: null as object | null,
+  contains(node: object) { return this.firstChild === node; },
   isConnected: true,
   textContent: "",
   style: { transform: "" },
@@ -635,7 +636,11 @@ const renderer = new MapRenderer(svg, {
 const caches = renderer as unknown as {
   state: MapRenderState;
   draw(): void;
-  redrawSymbolDetail: (() => boolean) | null;
+  paintedSymbolDetail: {
+    groups: readonly SVGGElement[];
+    cardDistricts: readonly number[];
+    redraw: (() => void) | null;
+  } | null;
   reservedChromeBoxes: Array<[number, number, number, number]> | null;
   repaintWhenChromeSettles(animations: Animation[]): void;
   refreshDecodedSymbols(symbols: ReadonlyMap<number, DistrictSymbols>, filesNeedingCards: readonly number[]): void;
@@ -665,6 +670,9 @@ const caches = renderer as unknown as {
   k: number;
   tx: number;
   ty: number;
+  drawnK: number;
+  drawnTx: number;
+  drawnTy: number;
   loadedFilesByDistrict: Map<number, Set<number>>;
   outAdj: Map<number, number[]>;
   lensStepGeometry(target: LensTarget): { point: [number, number]; sides: number[]; pending: boolean };
@@ -779,13 +787,53 @@ renderer.render(both);
 assert.equal(caches.symDecodedByDistrict.get(0), decoded, "full upgrades refresh the renderer's decoded reference edges");
 
 const detailUpdates: MapRenderState[] = [];
+const mountedDetail = {} as SVGGElement;
+const mountedGroups = [{ parentNode: mountedDetail }, { parentNode: mountedDetail }] as unknown as SVGGElement[];
+fakeSvg.firstChild = mountedDetail;
+caches.detailLayer = mountedDetail;
+caches.drawnK = caches.k;
+caches.drawnTx = caches.tx;
+caches.drawnTy = caches.ty;
 caches.reservedChromeBoxes = [];
-caches.redrawSymbolDetail = () => {
-  assert.equal(caches.reservedChromeBoxes, null, "detail redraw receives invalidated chrome bounds");
+const redraw = () => {
   detailUpdates.push(caches.state);
+  caches.refreshDecodedSymbols(caches.state.districtSymbols, [0]);
   caches.reservedChromeBoxes = [];
-  return true;
 };
+const paintedWithCards = { groups: mountedGroups, cardDistricts: [0], redraw };
+caches.paintedSymbolDetail = paintedWithCards;
+const paintsBeforeSymbols = painted.length;
+const withNeighbor = { ...both, districtSymbols: new Map([[0, raw], [1, neighborCard]]) };
+renderer.render(withNeighbor);
+assert.equal(caches.state, withNeighbor, "unrelated arrivals still reach renderer state");
+assert.equal(caches.symLocalByGlobal.get(20)?.decoded.raw, neighborCard);
+assert.deepEqual(detailUpdates, [], "an unrelated district arrival leaves cards and labels in place");
+const withVisibleUpgrade = { ...both, districtSymbols: new Map([[0, firstCard], [1, neighborCard]]) };
+renderer.render(withVisibleUpgrade);
+renderer.render({ ...withVisibleUpgrade, districtSymbols: new Map([[0, firstCard]]) });
+assert.deepEqual(detailUpdates, [withVisibleUpgrade], "the card district refreshes detail and the next unrelated update skips it");
+assert.equal(caches.symDecodedByDistrict.get(0)?.raw, firstCard);
+assert.equal(painted.length, paintsBeforeSymbols, "symbol updates keep the mounted outlines and footprints");
+assert.equal(fakeSvg.firstChild, mountedDetail);
+
+caches.paintedSymbolDetail = { groups: mountedGroups, cardDistricts: [], redraw: null };
+renderer.render(withNeighbor);
+assert.equal(caches.state, withNeighbor);
+assert.equal(painted.length, paintsBeforeSymbols, "a view without cards skips paint on a symbol-only update");
+assert.equal(fakeSvg.firstChild, mountedDetail);
+const selectedWithoutOwner = { ...both, selHSym: 20 };
+renderer.render(selectedWithoutOwner);
+const selectedWithOwner = { ...withNeighbor, selHSym: 20 };
+renderer.render(selectedWithOwner);
+assert.equal(painted.length, paintsBeforeSymbols + 2, "an arriving selected symbol redraws refs even without cards");
+assert.equal(painted.at(-1), selectedWithOwner);
+
+renderer.render(both);
+caches.paintedSymbolDetail = { ...paintedWithCards, redraw: () => {
+  assert.equal(caches.reservedChromeBoxes, null, "detail redraw receives invalidated chrome bounds");
+  redraw();
+} };
+detailUpdates.length = 0;
 const paintsBeforeChrome = painted.length;
 renderer.invalidateChromeBounds();
 renderer.render(both);
@@ -800,7 +848,9 @@ assert.deepEqual(detailUpdates, [both, symbolsWithNewChrome, symbolsWithNewChrom
 assert.equal(painted.length, paintsBeforeChrome, "a detail redraw leaves the existing geometry in place");
 renderer.render({ ...symbolsWithNewChrome, sel: 0 });
 assert.equal(painted.length, paintsBeforeChrome + 1, "a selection change still paints the full map");
-caches.redrawSymbolDetail = null;
+caches.paintedSymbolDetail = null;
+caches.detailLayer = null;
+fakeSvg.firstChild = null;
 
 renderer.render(state([pieceB]));
 assert.equal(loads, 0, "district eviction does not reload the snapshot");
