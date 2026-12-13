@@ -654,8 +654,10 @@ const caches = renderer as unknown as {
   districtBlobPaths: Map<number, readonly string[]>;
   districtFiles: Map<number, number[]>;
   fileProminence: Map<number, number>;
+  fileProminenceOrder: readonly number[];
   compareFileProminence: MapRenderer["compareFileProminence"];
   placeContentLabels: MapRenderer["placeContentLabels"];
+  anchor: MapRenderer["anchor"];
   footprintIndexes: Map<number, FootprintIndex>;
   footprintBatches: Map<number, unknown>;
   neighbourhoodGutters: Map<number, string>;
@@ -690,6 +692,7 @@ caches.draw = () => {
 };
 const withA = state([pieceA]);
 renderer.render(withA);
+assert.deepEqual(caches.fileProminenceOrder, [0], "only the first loaded district contributes file IDs");
 assert.equal(caches.districtBlobPaths.size, 0, "indexing the overview doesn't serialize its outlines");
 assert.equal(caches.footprintBatches.size, 0, "indexing a district doesn't serialize its parcels");
 assert.equal(caches.neighbourhoodGutters.size, 0, "indexing a district doesn't serialize its gutters");
@@ -752,6 +755,7 @@ assert.equal(painted.at(-1), withA, "district preparation has its own frame");
 assert.deepEqual(indexedPieces, [pieceB], "the first frame prepares the arriving district");
 assert.equal(caches.districtFiles.has(1), false, "prepared indexes are not visible to hit tests");
 assert.equal(caches.fileProminence.has(1), false, "prepared scores stay off the displayed state");
+assert.deepEqual(caches.fileProminenceOrder, [0], "prepared files stay out of the displayed order");
 renderer.render(arrivedWithSymbols, true);
 runFrame();
 assert.equal(painted.at(-1), arrivedWithSymbols, "the paint includes symbols that arrived after indexing");
@@ -760,6 +764,7 @@ caches.indexPiece = indexPiece;
 assert.equal(loads, 0, "district arrivals do not reload the snapshot");
 assert.equal(caches.districtWorldBounds.get(0), bounds);
 assert.equal(caches.districtFiles.get(0), files);
+assert.deepEqual(caches.fileProminenceOrder, [0, 1], "the arriving district joins the global order");
 assert.equal(caches.footprintIndexes.get(0), oldIndex);
 assert.equal(caches.symDecodedByDistrict.get(0), decoded);
 assert.equal(caches.symFullAsked.has(2), true);
@@ -869,6 +874,7 @@ assert.equal(caches.symFullAsked.has(0), false);
 assert.equal(caches.symFilesAsked.has(0), false);
 assert.equal(caches.districtFiles.has(0), false);
 assert.deepEqual([...caches.fileProminence.keys()], [1], "eviction removes the departed district's scores");
+assert.deepEqual(caches.fileProminenceOrder, [1], "eviction removes the departed district's file IDs from the order");
 
 const nextSnapshot = state([pieceB]);
 nextSnapshot.pieces = { ...nextSnapshot.pieces!, base: { ...base } };
@@ -1071,14 +1077,18 @@ const labelIds = Object.keys(labelFiles).map(Number);
 assert.deepEqual(caches.fileProminence, new Map(labelIds.map(i => [i, FI(labelState.doc, i) + LOC(labelState.doc, i) / 50])));
 assert.equal(caches.compareFileProminence(labelState.doc, 1, 3), -2);
 assert.equal(caches.compareFileProminence(labelState.doc, 3, 1), 2);
+const labelOrder = caches.fileProminenceOrder;
+assert.deepEqual(labelOrder, labelIds.slice().sort((a, b) => caches.compareFileProminence(labelState.doc, a, b)),
+  "the global order matches the existing score and file ID tie-break across districts");
 
 Object.assign(caches, { state: labelState, k: 2, tx: 0, ty: 60, fitScale: () => 1, mapBoxW: 1280, mapBoxH: 720 });
-const compared = new Set<number>();
-const compareLabels = caches.compareFileProminence.bind(caches);
-caches.compareFileProminence = (doc, a, b) => {
-  compared.add(a);
-  compared.add(b);
-  return compareLabels(doc, a, b);
+renderer.render({ ...labelState, pieces: { ...labelState.pieces!, districts: new Map(labelState.pieces!.districts) } });
+assert.equal(caches.fileProminenceOrder, labelOrder, "a piece sync with unchanged districts reuses the order");
+const projectedFileLabels: number[] = [];
+const anchor = caches.anchor;
+caches.anchor = (i) => {
+  projectedFileLabels.push(i);
+  return anchor.call(caches, i);
 };
 const placedFileLabels: number[] = [];
 const labelGroup = { appendChild: ({ attributes }: { attributes: Map<string, string> }) => {
@@ -1092,21 +1102,41 @@ Object.defineProperty(globalThis, "document", { configurable: true, value: {
   },
 } });
 try {
-  const placeLabels = () => caches.placeContentLabels(labelGroup, [[60, 40, 40, 20]], new Set(), 2, [], true, true,
-    new Set([0]), new Set(), [...labelIds].reverse(), new Set());
+  const placeLabels = (inView = new Set([...labelIds].reverse())) => caches.placeContentLabels(
+    labelGroup, [[60, 40, 40, 20]], new Set(), 2, [], true, true, new Set([0]), new Set(), inView, new Set(),
+  );
   placeLabels();
-  assert.deepEqual([...compared].sort((a, b) => a - b), [0, 1, 2, 3, 4], "only geometrically eligible files reach the sort");
   assert.deepEqual(placedFileLabels, [1, 4], "a collision leaves the basename available, a tie favors the lower file id, and later repeats are suppressed");
   placedFileLabels.length = 0;
+  placeLabels(new Set(labelIds.filter(i => i !== 1)));
+  assert.deepEqual(placedFileLabels, [3, 2, 4], "higher-ranked files outside the paint set do not block other labels");
+  placedFileLabels.length = 0;
+  projectedFileLabels.length = 0;
   caches.fitScale = () => 2 / 1.54;
   placeLabels();
   assert.deepEqual(placedFileLabels, [1], "only successful placements count against the budget");
+  assert.deepEqual(projectedFileLabels, [7, 8, 0, 1], "the placement pass stops projecting files as soon as the budget fills");
+
+  renderer.loadDocument(labelState.doc);
+  assert.deepEqual(caches.fileProminenceOrder, labelOrder, "full documents also index every file, including those without a parcel");
+  caches.fitScale = () => 1;
+  for (const geo of ["r", "p", "t"] as const) {
+    caches.state = { ...labelState, pieces: undefined, geo };
+    placedFileLabels.length = 0;
+    placeLabels(new Set([5]));
+    assert.deepEqual(placedFileLabels, [5], `a file without a parcel can be labelled in full-document mode ${geo}`);
+  }
 } finally {
-  caches.compareFileProminence = compareLabels;
+  caches.anchor = anchor;
   if (documentDescriptor) Object.defineProperty(globalThis, "document", documentDescriptor);
   else Reflect.deleteProperty(globalThis, "document");
 }
 
+const empty = state([]);
+renderer.loadDocument(empty.doc, empty.pieces);
+assert.deepEqual(caches.fileProminenceOrder, [], "an empty snapshot clears the previous order");
+renderer.loadDocument(withA.doc, withA.pieces);
 renderer.destroy();
+assert.deepEqual(caches.fileProminenceOrder, [], "destroy clears the order");
 
 console.log("viewer piece caches, viewport requests, symbol card batches, eviction, references and wheel interruptions passed");
