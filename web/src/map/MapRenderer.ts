@@ -331,7 +331,11 @@ export class MapRenderer {
   private districtBlobPaths = new Map<number, readonly string[]>();
   private districtPaths = new Map<number, SVGPathElement[]>();
   private detailLayer: SVGGElement | null = null;
-  private redrawSymbolDetail: (() => boolean) | null = null;
+  private paintedSymbolDetail: {
+    groups: readonly SVGGElement[];
+    cardDistricts: readonly number[];
+    redraw: (() => void) | null;
+  } | null = null;
   private overviewGlide: "hidden" | "released" | null = null;
   private districtWorldBounds = new Map<number, Bounds>();
   private fileRank = new Map<number, number>();
@@ -708,7 +712,7 @@ export class MapRenderer {
     this.keyElements.clear();
     this.svg.textContent = "";
     this.detailLayer = null;
-    this.redrawSymbolDetail = null;
+    this.paintedSymbolDetail = null;
     this.lastDistrictViewport = undefined;
     this.lastDistrictCamera = undefined;
     const base = pieces?.base ?? doc;
@@ -1357,7 +1361,7 @@ export class MapRenderer {
       this.clearOverviewDistrictHighlight();
       if (this.detailLayer) this.detailLayer.textContent = "";
       this.keyElements.clear();
-      this.redrawSymbolDetail = null;
+      this.paintedSymbolDetail = null;
       this.finishOverviewFit(nk);
       this.reportGlideViewport(nk, ntx, nty);
     }
@@ -1565,7 +1569,7 @@ export class MapRenderer {
       this.chromeSettlePending = false;
       this.invalidateChromeBounds();
       if (this.state && this.svg.isConnected && !this.gestures.active && !this.wheelActive && this.animId == null &&
-          !this.redrawSymbolDetail?.()) this.draw();
+          !this.updatePaintedSymbolDetail()) this.draw();
     });
   }
   /** docs/UX.md §3.3: the chrome's real extent, from MapCanvas. A new
@@ -1931,7 +1935,7 @@ export class MapRenderer {
     const svg = this.svg;
     if (!state) return;
     this.overviewFastSelected = false;
-    this.redrawSymbolDetail = null;
+    this.paintedSymbolDetail = null;
     const { doc, geo, layer, sel, selSym, selD, selHSym, route, folderFiles, folderOnlyIslands } = state;
     const profile = layoutProfile(this.mapBoxW, this.mapBoxH);
     const desktopLabels = hasDesktopMapLabels(profile);
@@ -2633,13 +2637,10 @@ export class MapRenderer {
     // Labels share the card collision budget. Keep their original slots
     // around the hub rings, so refreshing cards keeps the full paint's
     // placement and hit order without touching the stable map geometry.
-    if (symbolCards && filesNeedingCards.length && !state.lens && !state.lensComparison) {
-      const groups = [symbolCards, districtLabelLayer, contentLabels, symbolRefs];
-      this.redrawSymbolDetail = () => {
-        if (this.previewing || this.hoverKey?.startsWith("hs:") ||
-            this.k !== this.drawnK || this.tx !== this.drawnTx || this.ty !== this.drawnTy ||
-            !svg.contains(detail) ||
-            groups.some(group => group.parentNode !== detail)) return false;
+    if (!state.lens && !state.lensComparison) {
+      const groups = [districtLabelLayer, contentLabels, symbolRefs];
+      if (symbolCards) groups.unshift(symbolCards);
+      const redraw = symbolCards && filesNeedingCards.length ? () => {
         const chromeBoxes = this.chromeBoxes();
         for (const group of groups) {
           if (this.HOVER) this.indexHoverKeys(group, true);
@@ -2654,7 +2655,11 @@ export class MapRenderer {
           if (this.hoverKey) this.reapplyHover();
         }
         this.applyOverviewDistrictHighlight();
-        return true;
+      } : null;
+      this.paintedSymbolDetail = {
+        groups,
+        cardDistricts: [...new Set(filesNeedingCards.map(file => D_(doc, file)))],
+        redraw,
       };
     }
   }
@@ -2675,11 +2680,34 @@ export class MapRenderer {
   }
 
   private updateSymbolDetail(previous: MapRenderState | null, state: MapRenderState): boolean {
-    if (!previous || !this.redrawSymbolDetail ||
+    if (!previous || !this.paintedSymbolDetail ||
         (previous.districtSymbols === state.districtSymbols && this.reservedChromeBoxes !== null)) return false;
     const keys = [...Object.keys(previous), ...Object.keys(state)] as (keyof MapRenderState)[];
     if (keys.some(key => key !== "districtSymbols" && previous[key] !== state[key])) return false;
-    return this.redrawSymbolDetail();
+    return this.updatePaintedSymbolDetail(previous.districtSymbols);
+  }
+
+  private updatePaintedSymbolDetail(previousSymbols?: ReadonlyMap<number, DistrictSymbols>): boolean {
+    const painted = this.paintedSymbolDetail;
+    const detail = this.detailLayer;
+    if (!painted || !detail || this.previewing || this.hoverKey?.startsWith("hs:") ||
+        this.k !== this.drawnK || this.tx !== this.drawnTx || this.ty !== this.drawnTy ||
+        !this.svg.isConnected || !this.svg.contains(detail) ||
+        painted.groups.some(group => group.parentNode !== detail)) return false;
+
+    const { districtSymbols, selHSym } = this.state!;
+    if (previousSymbols && this.reservedChromeBoxes !== null &&
+        painted.cardDistricts.every(d => previousSymbols.get(d) === districtSymbols.get(d))) {
+      // Selected reference lines can read a district outside the card gate.
+      // Sync ownership so arrivals and removals of that symbol are detected,
+      // while remote endpoint rows in other districts leave it alone.
+      const selected = selHSym == null ? undefined : this.symLocalByGlobal.get(selHSym);
+      this.syncDecodedSymbols(districtSymbols);
+      if (selHSym == null || selected === this.symLocalByGlobal.get(selHSym)) return true;
+    }
+    if (!painted.redraw) return false;
+    painted.redraw();
+    return true;
   }
 
   private styleDistrictPath(path: SVGPathElement, district: number, selected: boolean, faint: boolean, faded: boolean, fade: number) {
@@ -4042,12 +4070,11 @@ export class MapRenderer {
 
   /** Decode every district React currently has symbols for (cheap: it's
    * just walking already-fetched, already-parsed JSON into lookup maps --
-   * see symbolCards.ts's decodeDistrictSymbols), and request any district a
-   * gated file needs but doesn't have yet. Populates symDecodedByDistrict/
+   * see symbolCards.ts's decodeDistrictSymbols). Populates symDecodedByDistrict/
    * symLocalByGlobal for every loaded district's own symbols, including
    * files outside the current card gate. Full documents also carry remote
    * endpoint rows, which must not replace an endpoint's own symbol entry. */
-  private refreshDecodedSymbols(districtSymbols: ReadonlyMap<number, DistrictSymbols>, filesNeedingCards: readonly number[]): void {
+  private syncDecodedSymbols(districtSymbols: ReadonlyMap<number, DistrictSymbols>): void {
     if (districtSymbols !== this.symbolSource) {
       for (const d of changedDistricts(this.symbolSource ?? new Map(), districtSymbols)) {
         const previous = this.symDecodedByDistrict.get(d);
@@ -4072,6 +4099,10 @@ export class MapRenderer {
       }
       this.symbolSource = districtSymbols;
     }
+  }
+
+  private refreshDecodedSymbols(districtSymbols: ReadonlyMap<number, DistrictSymbols>, filesNeedingCards: readonly number[]): void {
+    this.syncDecodedSymbols(districtSymbols);
     const cardFiles = new Set(filesNeedingCards);
     for (const decoded of this.symDecodedByDistrict.values()) decoded.retainContourFiles(cardFiles);
     if (this.gestures.active || this.wheelActive || this.animId != null) return;
