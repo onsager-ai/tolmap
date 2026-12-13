@@ -1,5 +1,8 @@
 import { polygonArea } from "./geometry";
 
+const DESKTOP_RETAIN_MIN = 12;
+const DESKTOP_OFFSCREEN_HEADROOM = 8;
+
 export type Bounds = readonly [left: number, top: number, right: number, bottom: number];
 
 export function viewportOverlap(bounds: Bounds, view: Bounds): readonly [number, number] | null {
@@ -112,8 +115,12 @@ export function retainDistricts(
     }
     return new Set([...recent].filter(id => keep.has(id)));
   }
+  // Keep room for recently visible districts even when the current view fills the cache.
+  let protectedCount = 0;
+  for (const id of recent) if (visible.has(id) || pinned.has(id)) protectedCount++;
+  const desktopCap = Math.max(DESKTOP_RETAIN_MIN, protectedCount + DESKTOP_OFFSCREEN_HEADROOM);
   for (const id of recent) {
-    if (recent.size <= 12) break;
+    if (recent.size <= desktopCap) break;
     if (!visible.has(id) && !pinned.has(id)) recent.delete(id);
   }
   return recent;

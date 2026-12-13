@@ -128,6 +128,25 @@ assert.deepEqual([...retainDistricts(districtIds, { ...view, limit: 3 })], [0, 1
   "desktop keeps all visible districts");
 assert.deepEqual([...retainDistricts(new Set([1, 2, 3]), { ...view, protected: new Set(), overview: true })], []);
 
+const smallDesktop = { ...view, visible: new Set([0, 4, 7]), protected: new Set([1, 4, 99]), limit: 3 };
+const smallDesktopIds = new Set([0, 1, 9, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14]);
+assert.deepEqual([...retainDistricts(smallDesktopIds, smallDesktop)], [1, 5, 6, 8, 10, 11, 12, 13, 14, 0, 4, 7],
+  "desktop with four protected pieces keeps a twelve-piece cap and evicts the oldest unpinned pieces");
+
+const visibleDesktopIds = Array.from({ length: 15 }, (_, id) => id);
+const largeDesktop = { ...view, visible: new Set(visibleDesktopIds), protected: new Set<number>(), limit: 3 };
+const boundaryIds = [15, 16, 17, 18];
+assert.deepEqual([...retainDistricts(new Set([...visibleDesktopIds, ...boundaryIds]), largeDesktop)],
+  [...boundaryIds, ...visibleDesktopIds], "desktop keeps all four boundary districts warm after zooming in");
+const offscreenIds = [...boundaryIds, 19, 20, 21, 22, 23, 24];
+const largeDesktopIds = new Set([...visibleDesktopIds, ...offscreenIds]);
+assert.deepEqual([...retainDistricts(largeDesktopIds, largeDesktop)], [...offscreenIds.slice(2), ...visibleDesktopIds],
+  "desktop keeps fifteen visible districts and the eight most recent offscreen districts");
+assert.deepEqual([...retainDistricts(largeDesktopIds, { ...largeDesktop, overview: true })], [],
+  "returning to the overview releases the full desktop cache");
+assert.deepEqual([...retainDistricts(largeDesktopIds, { ...largeDesktop, protected: new Set([1]), limit: 2 })], [1, 3],
+  "compact retention still keeps only the pin and centre even with a full desktop cache");
+
 const rootRings = [[1e11, 2e11, 1e11, -1e11, -2e11, 0], [1e11, 1e11, 1e10, 0]];
 const remoteRings = [[7e11, 8e11, -1e11, 0]];
 const headerRings = { 10: [[2e11, 3e11, 0, 1e11]] };
