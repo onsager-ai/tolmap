@@ -5239,8 +5239,8 @@ export class MapRenderer {
       return;
     }
     const key = this.resolveKey(e.target as Element, e.clientX, e.clientY);
-    if (key !== this.hoverKey) this.setHover(key);
-    this.hoverCard.positionCard(e.clientX, e.clientY, e.target as Element, this.keyElements);
+    if (key !== this.hoverKey) this.setHover(key, e);
+    else this.hoverCard.positionCard(e.clientX, e.clientY, e.target as Element, this.keyElements);
   }
 
   /** Every hoverable element genuinely under this file is already selected
@@ -5254,7 +5254,17 @@ export class MapRenderer {
     return !!s && s.sel === i && s.selSym == null && !s.route;
   }
 
-  private setHover(key: string | null) {
+  private setHover(key: string | null, pointer?: PointerEvent) {
+    const content = key ? this.hoverContent(key) : null;
+    // Measure and position the card before highlight and preview writes dirty the SVG.
+    if (!content) {
+      this.hoverCard.hideCard();
+    } else if (pointer) {
+      this.hoverCard.positionCard(pointer.clientX, pointer.clientY, pointer.target as Element, this.keyElements, content);
+    } else {
+      this.hoverCard.showCard(content);
+    }
+
     if (this.hoverKey?.startsWith("dir:") || key?.startsWith("dir:"))
       this.callbacks.onPreviewDirectory(key?.startsWith("dir:") ? key.slice(4) : undefined);
     for (const e of this.hoverEls) e.classList.remove("hovered");
@@ -5303,17 +5313,7 @@ export class MapRenderer {
     }
     for (const e of this.hoverEls) e.classList.add("hovered");
     this.applyOverviewDistrictHighlight();
-    if (!key) {
-      this.hoverCard.hideCard();
-      return;
-    }
-    const content = this.hoverContent(key);
-    if (!content) {
-      this.hoverCard.hideCard();
-      return;
-    }
-    this.hoverCard.showCard(content);
-    if (key.startsWith("f:")) {
+    if (content && key?.startsWith("f:")) {
       const i = +key.slice(2);
       if (!this.isSelectionLinksTarget(i)) {
         this.hoverImportTimer = setTimeout(() => this.drawImportPreview(i), MapRenderer.IMPORT_PREVIEW_DELAY_MS);
@@ -5862,8 +5862,7 @@ export class MapRenderer {
         return;
       }
       if (content) {
-        this.hoverCard.showCard(content);
-        this.hoverCard.positionCard(e.clientX, e.clientY, e.target as Element, this.keyElements);
+        this.hoverCard.positionCard(e.clientX, e.clientY, e.target as Element, this.keyElements, content);
       }
       return;
     }

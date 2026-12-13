@@ -7240,6 +7240,33 @@ async function checkDesktopOverviewKeyboardAndHover(browser, base) {
   `${label}: district hover shows name, files and mostly-folder`, JSON.stringify({ districtText, districtFields }));
   report(districtPointClear, `${label}: the district hover card stays away from the pointer target`, JSON.stringify({ districtPoint, districtBox }));
 
+  // Give the same district a hit area at the right edge so neither move depends on the map's packing.
+  const edge = await page.locator("svg.map-svg").evaluate((svg, key) => {
+    const target = document.createElementNS(svg.namespaceURI, "rect");
+    const { width, height } = svg.viewBox.baseVal;
+    for (const [name, value] of Object.entries({
+      x: width - 24, y: height / 2 - 32, width: 24, height: 64, fill: "transparent", "pointer-events": "all", "data-k": key,
+    })) target.setAttribute(name, value);
+    svg.append(target);
+    const { left, top } = target.getBoundingClientRect();
+    return { x: left + 8, y: top + 48 };
+  }, `d:${districtId}`);
+  await page.mouse.move(edge.x, edge.y - 40);
+  const before = await districtCard.evaluate((card) => card.getBoundingClientRect().toJSON());
+  await page.mouse.move(edge.x, edge.y);
+  const after = await districtCard.evaluate((card) => {
+    const box = card.getBoundingClientRect().toJSON();
+    const shell = card.closest("[data-map-area]");
+    const area = shell.getBoundingClientRect();
+    const panel = shell.querySelector('[data-desktop-panel][aria-hidden="false"]')?.getBoundingClientRect();
+    const inside = box.left >= (panel?.right ?? area.left) + 7 && box.right <= area.right - 7 &&
+      box.top >= area.top + 7 && box.bottom <= area.bottom - 7;
+    return { box, inside };
+  });
+  report(after.inside && after.box.height > 0 && after.box.width > 0 && after.box.width <= 301 &&
+    Math.abs(after.box.width - before.width) <= 1 && Math.abs(after.box.top - before.top - 40) <= 1 && after.box.right < edge.x,
+  `${label}: the district hover card follows the pointer along the map edge`, JSON.stringify({ edge, before, after }));
+
   const map = await (await fetch(`${base}/maps/langgenius/dify.json`)).json();
   const file = map.F.findIndex((path) => path === "web/app/components/workflow/types.ts");
   await page.goto(`${base}/langgenius/dify?file=${encodeURIComponent(map.F[file])}`, { waitUntil: "domcontentloaded" });

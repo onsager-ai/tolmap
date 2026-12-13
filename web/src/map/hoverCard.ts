@@ -260,14 +260,21 @@ export class HoverCard {
       }),
     );
     card.style.display = "block";
+    return card;
   }
 
   hideCard() {
     if (this.hoverCard) this.hoverCard.style.display = "none";
   }
 
-  positionCard(clientX: number, clientY: number, target: Element, keyElements: ReadonlyMap<string, Element[]>) {
-    if (!this.hoverCard || this.hoverCard.style.display === "none") return;
+  positionCard(
+    clientX: number,
+    clientY: number,
+    target: Element,
+    keyElements: ReadonlyMap<string, Element[]>,
+    content?: HoverCardContent,
+  ) {
+    if (!this.HOVER || (!content && (!this.hoverCard || this.hoverCard.style.display === "none"))) return;
     const host = this.host;
     const origin = host ? host.getBoundingClientRect() : this.svg.getBoundingClientRect();
     const width = host?.clientWidth ?? origin.width;
@@ -275,9 +282,6 @@ export class HoverCard {
     const inspector = host?.closest("[data-desktop-shell]")?.querySelector<HTMLElement>('[data-desktop-panel][aria-hidden="false"]');
     const inspectorBox = inspector?.getBoundingClientRect();
     const leftEdge = inspectorBox ? Math.max(8, inspectorBox.right - origin.left + 8) : 8;
-    this.hoverCard.style.maxWidth = `${Math.min(300, width - leftEdge - 8)}px`;
-    const cardW = this.hoverCard.offsetWidth;
-    const cardH = this.hoverCard.offsetHeight;
     const px = clientX - origin.left;
     const py = clientY - origin.top;
     const gap = 16;
@@ -297,6 +301,13 @@ export class HoverCard {
       }
       targetBox = new DOMRect(l, t, r - l, b - t);
     }
+    // Read the map geometry above before updating the card and measuring its own box.
+    const card = content ? this.showCard(content) : this.hoverCard;
+    if (!card) return;
+    const maxWidth = `${Math.min(300, width - leftEdge - 8)}px`;
+    if (card.style.maxWidth !== maxWidth) card.style.maxWidth = maxWidth;
+    const cardW = card.offsetWidth;
+    const cardH = card.offsetHeight;
     const tx = targetBox.left - origin.left;
     const ty = targetBox.top - origin.top;
     const tr = tx + targetBox.width;
@@ -329,8 +340,8 @@ export class HoverCard {
       if (above >= margin) y = above;
       else if (below + cardH <= height - margin) y = below;
     }
-    this.hoverCard.style.left = `${Math.round(x)}px`;
-    this.hoverCard.style.top = `${Math.round(y)}px`;
+    const transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0px)`;
+    if (card.style.transform !== transform) card.style.transform = transform;
   }
 
 }

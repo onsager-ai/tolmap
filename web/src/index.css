@@ -569,6 +569,9 @@ body {
    wrapper. */
 .tolmap-hover-card {
   position: absolute;
+  left: 0;
+  top: 0;
+  contain: layout style;
   z-index: 20;
   display: none;
   pointer-events: none;
