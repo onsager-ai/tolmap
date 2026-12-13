@@ -8,6 +8,7 @@ import { rankViewportDistricts, retainDistricts, viewportRequests, type Bounds, 
 import { buildFootprintIndex, hitTestFootprint, MAX_CELLS_PER_POLY, type FootprintIndex } from "../src/map/footprints";
 import { buildAdj, buildPieceAdjacency } from "../src/map/graph";
 import { FI, LOC } from "../src/map/geometry";
+import { HoverCard } from "../src/map/hoverCard";
 import { MapRenderer, worldRingPath, type MapRenderState } from "../src/map/MapRenderer";
 import { LabelCollisionGrid, type LabelBox } from "../src/map/labelCollisionGrid";
 import { openMapInFrames } from "../src/map/openMapInFrames";
@@ -1108,5 +1109,108 @@ try {
 }
 
 renderer.destroy();
+
+{
+  const reads = { host: 0, inspector: 0, firstTarget: 0, secondTarget: 0, width: 0, height: 0, maxWidth: 0 };
+  let origin = { left: 40, top: 20, width: 600, height: 400 };
+  let inspectorRight = 100;
+  let secondBox = { left: 340, top: 180, right: 390, bottom: 210, width: 50, height: 30 };
+  let cardHeight = 60;
+  let maxWidth = "";
+  let removed = false;
+  const style = {
+    display: "", left: "", top: "",
+    get maxWidth() { return maxWidth; },
+    set maxWidth(value: string) { reads.maxWidth++; maxWidth = value; },
+  };
+  const cardElement = {
+    style,
+    get offsetWidth() { reads.width++; return 120; },
+    get offsetHeight() { reads.height++; return cardHeight; },
+    replaceChildren: noop,
+    remove: () => { removed = true; },
+  };
+  const inspector = {
+    getBoundingClientRect: () => { reads.inspector++; return { right: inspectorRight }; },
+    getAnimations: () => [],
+  };
+  const host = {
+    get clientWidth() { return origin.width; },
+    get clientHeight() { return origin.height; },
+    getBoundingClientRect: () => { reads.host++; return origin; },
+    closest: () => ({ querySelector: () => inspector }),
+    appendChild: noop,
+  } as unknown as Element;
+  const first = {
+    closest: () => null,
+    getBoundingClientRect: () => {
+      reads.firstTarget++;
+      return { left: 260, top: 160, right: 300, bottom: 190, width: 40, height: 30 };
+    },
+  } as unknown as Element;
+  const second = {
+    closest: () => null,
+    getBoundingClientRect: () => { reads.secondTarget++; return secondBox; },
+  } as unknown as Element;
+  const hover = new HoverCard(svg, true, host);
+  const cache = hover as unknown as { targetBounds: { target: Element } | null };
+  const keys = new Map<string, Element[]>();
+  const svgTextDescriptor = Object.getOwnPropertyDescriptor(globalThis, "SVGTextElement");
+  let elementsCreated = 0;
+  Object.defineProperties(globalThis, {
+    document: { configurable: true, value: { createElement: () => elementsCreated++ === 0 ? cardElement : {} } },
+    SVGTextElement: { configurable: true, value: class {} },
+  });
+  try {
+    hover.showCard({ title: "District A", rows: [] });
+    hover.positionCard(270, 175, first, keys);
+    assert.deepEqual([style.left, style.top], ["276px", "125px"]);
+    hover.positionCard(280, 190, first, keys);
+    assert.deepEqual([style.left, style.top], ["276px", "140px"], "cached metrics still follow the pointer");
+    hover.positionCard(350, 180, first, keys);
+    assert.deepEqual([style.left, style.top], ["84px", "130px"], "cached metrics still let the card switch sides");
+    assert.deepEqual(reads, { host: 1, inspector: 1, firstTarget: 1, secondTarget: 0, width: 1, height: 1, maxWidth: 1 });
+
+    cardHeight = 80;
+    hover.showCard({ title: "New content", rows: [] });
+    hover.positionCard(280, 190, first, keys);
+    assert.equal(style.top, "130px");
+    assert.deepEqual(reads, { host: 1, inspector: 1, firstTarget: 1, secondTarget: 0, width: 2, height: 2, maxWidth: 1 },
+      "new content only refreshes card size");
+
+    hover.positionCard(360, 195, second, keys);
+    assert.equal(style.left, "366px");
+    assert.equal(cache.targetBounds?.target, second);
+    assert.deepEqual(reads, { host: 1, inspector: 1, firstTarget: 1, secondTarget: 1, width: 2, height: 2, maxWidth: 1 },
+      "a different element only refreshes target bounds");
+
+    hover.invalidateLayout();
+    assert.equal(cache.targetBounds, null, "layout invalidation releases the old target");
+    origin = { left: 70, top: 25, width: 440, height: 400 };
+    inspectorRight = 275;
+    secondBox = { ...secondBox, left: 260, right: 310 };
+    hover.positionCard(285, 195, second, keys);
+    assert.deepEqual([style.left, style.top, style.maxWidth], ["256px", "130px", "219px"]);
+    assert.deepEqual(reads, { host: 2, inspector: 2, firstTarget: 1, secondTarget: 2, width: 3, height: 3, maxWidth: 2 });
+
+    hover.hideCard();
+    assert.equal(cache.targetBounds, null, "hiding releases the old target");
+    hover.positionCard(285, 195, second, keys);
+    assert.equal(reads.secondTarget, 2, "hidden cards perform no measurements");
+    hover.showCard({ title: "Shown again", rows: [] });
+    hover.positionCard(285, 195, second, keys);
+    assert.deepEqual(reads, { host: 3, inspector: 3, firstTarget: 1, secondTarget: 3, width: 4, height: 4, maxWidth: 2 },
+      "showing again refreshes layout without rewriting the same max width");
+
+    hover.destroy();
+    assert.equal(cache.targetBounds, null, "destroying releases the old target");
+    assert.equal(removed, true);
+  } finally {
+    if (documentDescriptor) Object.defineProperty(globalThis, "document", documentDescriptor);
+    else Reflect.deleteProperty(globalThis, "document");
+    if (svgTextDescriptor) Object.defineProperty(globalThis, "SVGTextElement", svgTextDescriptor);
+    else Reflect.deleteProperty(globalThis, "SVGTextElement");
+  }
+}
 
 console.log("viewer piece caches, viewport requests, symbol card batches, eviction, references and wheel interruptions passed");

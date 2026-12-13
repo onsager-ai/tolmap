@@ -195,6 +195,10 @@ export function hoverContent(key: string, context: HoverContentContext): HoverCa
 
 export class HoverCard {
   private hoverCard: HTMLDivElement | null = null;
+  private layout: { origin: DOMRect; width: number; height: number; leftEdge: number; maxWidth: string } | null = null;
+  private cardSize: { cardW: number; cardH: number } | null = null;
+  private targetBounds: { target: Element; box: DOMRect } | null = null;
+  private appliedMaxWidth: string | null = null;
 
   private readonly svg: SVGSVGElement;
   private readonly HOVER: boolean;
@@ -208,8 +212,16 @@ export class HoverCard {
   }
 
   destroy() {
+    this.invalidateLayout();
     this.hoverCard?.remove();
     this.hoverCard = null;
+    this.appliedMaxWidth = null;
+  }
+
+  invalidateLayout() {
+    this.layout = null;
+    this.cardSize = null;
+    this.targetBounds = null;
   }
 
   private ensureCard(): HTMLDivElement {
@@ -260,14 +272,15 @@ export class HoverCard {
       }),
     );
     card.style.display = "block";
+    this.cardSize = null;
   }
 
   hideCard() {
     if (this.hoverCard) this.hoverCard.style.display = "none";
+    this.invalidateLayout();
   }
 
-  positionCard(clientX: number, clientY: number, target: Element, keyElements: ReadonlyMap<string, Element[]>) {
-    if (!this.hoverCard || this.hoverCard.style.display === "none") return;
+  private measureLayout() {
     const host = this.host;
     const origin = host ? host.getBoundingClientRect() : this.svg.getBoundingClientRect();
     const width = host?.clientWidth ?? origin.width;
@@ -275,13 +288,13 @@ export class HoverCard {
     const inspector = host?.closest("[data-desktop-shell]")?.querySelector<HTMLElement>('[data-desktop-panel][aria-hidden="false"]');
     const inspectorBox = inspector?.getBoundingClientRect();
     const leftEdge = inspectorBox ? Math.max(8, inspectorBox.right - origin.left + 8) : 8;
-    this.hoverCard.style.maxWidth = `${Math.min(300, width - leftEdge - 8)}px`;
-    const cardW = this.hoverCard.offsetWidth;
-    const cardH = this.hoverCard.offsetHeight;
-    const px = clientX - origin.left;
-    const py = clientY - origin.top;
-    const gap = 16;
-    const margin = 8;
+    const layout = { origin, width, height, leftEdge, maxWidth: `${Math.min(300, width - leftEdge - 8)}px` };
+    // Opening the inspector animates its right edge. Sample it until it settles.
+    if (!inspector?.getAnimations().some((animation) => animation.playState === "running")) this.layout = layout;
+    return layout;
+  }
+
+  private measureTarget(target: Element, keyElements: ReadonlyMap<string, Element[]>): DOMRect {
     // A district's name and its "N files" subtitle are one placed unit
     // (7d); hovering either keeps the card clear of both, not only of the
     // line under the pointer (the card used to clip the subtitle's end).
@@ -297,6 +310,27 @@ export class HoverCard {
       }
       targetBox = new DOMRect(l, t, r - l, b - t);
     }
+    return targetBox;
+  }
+
+  positionCard(clientX: number, clientY: number, target: Element, keyElements: ReadonlyMap<string, Element[]>) {
+    const card = this.hoverCard;
+    if (!card || card.style.display === "none") return;
+    const { origin, width, height, leftEdge, maxWidth } = this.layout ?? this.measureLayout();
+    if (this.appliedMaxWidth !== maxWidth) {
+      card.style.maxWidth = maxWidth;
+      this.appliedMaxWidth = maxWidth;
+      this.cardSize = null;
+    }
+    const { cardW, cardH } = this.cardSize ??= { cardW: card.offsetWidth, cardH: card.offsetHeight };
+    if (!this.targetBounds || this.targetBounds.target !== target) {
+      this.targetBounds = { target, box: this.measureTarget(target, keyElements) };
+    }
+    const targetBox = this.targetBounds.box;
+    const px = clientX - origin.left;
+    const py = clientY - origin.top;
+    const gap = 16;
+    const margin = 8;
     const tx = targetBox.left - origin.left;
     const ty = targetBox.top - origin.top;
     const tr = tx + targetBox.width;
@@ -329,8 +363,16 @@ export class HoverCard {
       if (above >= margin) y = above;
       else if (below + cardH <= height - margin) y = below;
     }
-    this.hoverCard.style.left = `${Math.round(x)}px`;
-    this.hoverCard.style.top = `${Math.round(y)}px`;
+    const left = Math.round(x);
+    // An absolutely positioned card can wrap against the right edge. Its
+    // measured size may change after moving into or out of that space.
+    if (card.style.left !== `${left}px` && width - Math.max(left, parseFloat(card.style.left) || 0) <= cardW) {
+      this.cardSize = null;
+    }
+    card.style.left = `${left}px`;
+    card.style.top = `${Math.round(y)}px`;
+    // A web-font swap can change both the card and SVG text bounds.
+    if (this.svg.ownerDocument.fonts?.status === "loading") this.invalidateLayout();
   }
 
 }

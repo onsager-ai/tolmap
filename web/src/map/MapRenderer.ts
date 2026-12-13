@@ -1290,6 +1290,7 @@ export class MapRenderer {
    * current `this.state` and papered over it. Every other caller passes no
    * `state` and gets exactly today's behaviour. */
   fit(anim: boolean, state?: MapRenderState) {
+    this.hoverCard.invalidateLayout();
     if (state) {
       this.discardStreaming();
       this.state = state;
@@ -1527,6 +1528,7 @@ export class MapRenderer {
     return { left: i.left * sx, top: i.top * sy, right: i.right * sx, bottom: i.bottom * sy };
   }
   invalidateChromeBounds() {
+    this.hoverCard.invalidateLayout();
     this.svgRect = null;
     this.reservedChromeBoxes = null;
   }
@@ -1944,6 +1946,7 @@ export class MapRenderer {
     const state = this.state;
     const svg = this.svg;
     if (!state) return;
+    this.hoverCard.invalidateLayout();
     this.overviewFastSelected = false;
     this.paintedSymbolDetail = null;
     const { doc, geo, layer, sel, selSym, selD, selHSym, route, folderFiles, folderOnlyIslands } = state;
@@ -2652,6 +2655,7 @@ export class MapRenderer {
       const groups = [districtLabelLayer, contentLabels, symbolRefs];
       if (symbolCards) groups.unshift(symbolCards);
       const redraw = symbolCards && filesNeedingCards.length ? () => {
+        this.hoverCard.invalidateLayout();
         const chromeBoxes = this.chromeBoxes();
         for (const group of groups) {
           if (this.HOVER) this.indexHoverKeys(group, true);
@@ -5114,6 +5118,7 @@ export class MapRenderer {
 
   private applyPreview() {
     if (!this.svg.firstChild) return;
+    this.hoverCard.invalidateLayout();
     if (!this.previewing) {
       this.previewing = true;
       this.mapLayer.classList.add("previewing");
@@ -5127,6 +5132,7 @@ export class MapRenderer {
 
   private clearPreview() {
     if (!this.previewing) return;
+    this.hoverCard.invalidateLayout();
     this.previewing = false;
     this.mapLayer.style.transform = "";
     this.mapLayer.classList.remove("previewing");
