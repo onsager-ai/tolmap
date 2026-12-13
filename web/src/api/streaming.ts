@@ -1,6 +1,7 @@
 // Read decoded bytes for the progress indicator and to keep small JSON
 // parses in the current isolate. Large maps and symbol payloads share a
 // worker for concurrent parses, then release its isolate when idle.
+import { compactMap } from "../map/layoutProfile";
 import { clearLoadProgress, setLoadProgress } from "./loadProgress";
 
 export interface StreamProgress {
@@ -40,6 +41,7 @@ async function readBodyText(response: Response, onProgress?: (progress: StreamPr
 
 const WORKER_MIN_BYTES = 400 * 1024;
 const WORKER_IDLE_MS = 15_000;
+const COMPACT_WORKER_IDLE_MS = 500;
 let worker: Worker | undefined;
 let idleTimer: ReturnType<typeof setTimeout> | undefined;
 let releaseWhenIdle = false;
@@ -64,7 +66,10 @@ export function terminateJsonWorker(): void {
 function releaseAfterParse(): void {
   if (pending.size || !worker) return;
   if (releaseWhenIdle) terminateJsonWorker();
-  else idleTimer = setTimeout(terminateJsonWorker, WORKER_IDLE_MS);
+  else {
+    const compact = typeof window !== "undefined" && compactMap(window.innerWidth, window.innerHeight);
+    idleTimer = setTimeout(terminateJsonWorker, compact ? COMPACT_WORKER_IDLE_MS : WORKER_IDLE_MS);
+  }
 }
 
 interface ParseSuccess {
