@@ -12,7 +12,10 @@ import { MapRenderer, worldRingPath, type MapRenderState } from "../src/map/MapR
 import { LabelCollisionGrid, type LabelBox } from "../src/map/labelCollisionGrid";
 import { openMapInFrames } from "../src/map/openMapInFrames";
 import type { RenderGate } from "../src/map/renderGate";
-import { decodeDistrictSymbols, externalReferences, type DecodedDistrictSymbols } from "../src/map/symbolCards";
+import {
+  contoursBounds, decodeDistrictSymbols, externalReferences, moduleContourBounds, ringBounds, ringCentroid,
+  symbolRingBounds, symbolRingCentroid, type DecodedDistrictSymbols, type WorldContours,
+} from "../src/map/symbolCards";
 import { ApiRequestError, getMapPiece, getServiceDistrictSymbols } from "../src/api/client";
 import { getLoadProgress } from "../src/api/loadProgress";
 import { terminateJsonWorker } from "../src/api/streaming";
@@ -170,6 +173,26 @@ const reloadedContours = decoded.cardContours(2);
 assert.notEqual(reloadedContours, remoteContours, "leaving the viewport drops decoded contours for that file");
 assert.deepEqual(reloadedContours, remoteContours);
 
+assert.ok(rootContours);
+const contourCases: WorldContours[] = [
+  rootContours,
+  [rectangle([-0.1, 0.2, 0.3, 0.4]), [[2, 3]]],
+  [[[0.1, 2], [0.2, 2], [0.3, 2]]],
+  [[]],
+];
+for (const contours of contourCases) {
+  const exterior = contours[0];
+  const bounds = symbolRingBounds(exterior);
+  const centroid = symbolRingCentroid(exterior);
+  const moduleBox = moduleContourBounds(contours);
+  assert.deepEqual(bounds, ringBounds(exterior));
+  assert.deepEqual(centroid, ringCentroid(exterior));
+  assert.deepEqual(moduleBox, contoursBounds(contours));
+  assert.equal(symbolRingBounds(exterior), bounds);
+  assert.equal(symbolRingCentroid(exterior), centroid);
+  assert.equal(moduleContourBounds(contours), moduleBox);
+}
+
 const firstCard: DistrictSymbols = {
   ...raw, files: [0], symbols: raw.symbols.slice(0, 2), symbol_indices: [10, 11], edges: [],
   symbol_rings: [rootRings, null], module_code_lines: { 0: 12 },
@@ -206,6 +229,10 @@ const topCard: DistrictSymbols = { ...firstCard, symbols: [raw.symbols[0]], symb
 const top = receiveDistrictSymbols(undefined, topCard, [0], "top");
 assert.deepEqual(top.topFiles, new Set([0]));
 assert.equal(top.fullFiles.size, 0);
+const topContours = decodeDistrictSymbols(top.doc).cardContours(0);
+assert.ok(topContours);
+const topBounds = symbolRingBounds(topContours[0]);
+const topCentroid = symbolRingCentroid(topContours[0]);
 const upgraded = receiveDistrictSymbols(top, firstCard, [0], "full");
 assert.equal(upgraded.hasFull, false);
 assert.equal(upgraded.topFiles.size, 0);
@@ -213,6 +240,13 @@ assert.deepEqual(upgraded.fullFiles, new Set([0]));
 assert.deepEqual(upgraded.doc.symbol_indices, [10, 11]);
 assert.deepEqual(upgraded.doc.symbol_rings, [rootRings, null]);
 assert.deepEqual(upgraded.doc.header_rings, headerRings);
+const fullContours = decodeDistrictSymbols(upgraded.doc).cardContours(0);
+assert.ok(fullContours);
+assert.notEqual(fullContours[0], topContours[0]);
+assert.deepEqual(symbolRingBounds(fullContours[0]), [0, 1, 2, 2]);
+assert.deepEqual(symbolRingCentroid(fullContours[0]), [1, 4 / 3]);
+assert.equal(symbolRingBounds(topContours[0]), topBounds);
+assert.equal(symbolRingCentroid(topContours[0]), topCentroid);
 const lateTop = receiveDistrictSymbols(upgraded, { ...topCard, module_code_lines: { 0: 1 } }, [0], "top");
 assert.deepEqual(lateTop.doc, upgraded.doc, "late top cards cannot overwrite full rows or geometry");
 const legacyDepth = receiveDistrictSymbols(undefined, { ...nextCard, symbols: [raw.symbols[0], raw.symbols[1], raw.symbols[2]],

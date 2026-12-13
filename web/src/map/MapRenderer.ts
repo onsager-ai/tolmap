@@ -76,7 +76,6 @@ import { compactMap, hasDesktopMapLabels, layoutProfile } from "./layoutProfile"
 import {
   ancestorsOf,
   cardFillRatio,
-  contoursBounds,
   decodeDistrictSymbols,
   fileCrossesSymbolGate,
   isBoldKind,
@@ -84,13 +83,15 @@ import {
   isDashedKind,
   labelFitsBox,
   MODULE_FILL_RATIO,
+  moduleContourBounds,
   referenceLineWidth,
   ringBounds,
-  ringCentroid,
   rollInheritanceReferences,
   rollReferences,
   rowKind,
   symbolLabel,
+  symbolRingBounds,
+  symbolRingCentroid,
   topN,
   type DecodedDistrictSymbols,
   type RolledInheritanceLink,
@@ -4277,7 +4278,7 @@ export class MapRenderer {
       kind: number;
       rings: WorldContours;
       area: number;
-      centroid: [number, number];
+      centroid: readonly [number, number];
       expanded: boolean;
       memberCount: number;
       label: string;
@@ -4309,7 +4310,7 @@ export class MapRenderer {
       const fileColor = this.tint(i);
       const moduleContours = decoded.moduleContours(i);
       if (moduleContours) {
-        const [mbx0, mby0, mbx1, mby1] = contoursBounds(moduleContours);
+        const [mbx0, mby0, mbx1, mby1] = moduleContourBounds(moduleContours);
         const moduleWidthPx = Math.abs(this.X(mbx1) - this.X(mbx0));
         const moduleHeightPx = Math.abs(this.Y(mby1) - this.Y(mby0));
         // Issue #82 follow-up: a module-level-code region follows the same
@@ -4358,7 +4359,7 @@ export class MapRenderer {
         const row = decoded.raw.symbols[local];
         const kind = rowKind(row);
         const exterior = rings[0];
-        const [bx0, by0, bx1, by1] = ringBounds(exterior);
+        const [bx0, by0, bx1, by1] = symbolRingBounds(exterior);
         const sx0 = this.X(bx0), sx1 = this.X(bx1), sy0 = this.Y(by0), sy1 = this.Y(by1);
         const widthPx = Math.abs(sx1 - sx0);
         const heightPx = Math.abs(sy1 - sy0);
@@ -4377,7 +4378,7 @@ export class MapRenderer {
             if (child) children.push(child);
           }
         }
-        const centroid = ringCentroid(exterior);
+        const centroid = symbolRingCentroid(exterior);
         const node: CardCandidate = {
           local,
           global,

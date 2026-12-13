@@ -51,8 +51,8 @@ export const rowAbstract = (r: HierSymbolRow): boolean => r[ROW_ABSTRACT] === tr
 /** A card, in world coordinates: `[x, y]` points, closed implicitly (no
  * repeated last point). Later contours (holes) are rare in practice but kept
  * for even-odd fill fidelity, per docs/API.md. */
-export type WorldRing = [number, number][];
-export type WorldContours = WorldRing[];
+export type WorldRing = readonly (readonly [number, number])[];
+export type WorldContours = readonly WorldRing[];
 
 const CARD_COORDINATE_SCALE = 1e11;
 
@@ -64,7 +64,7 @@ const CARD_COORDINATE_SCALE = 1e11;
  * JS numbers are safe: a world coordinate's quantised magnitude for any real
  * map is well under 2^53. */
 export function decodeRing(flat: readonly number[]): WorldRing {
-  const points: WorldRing = [];
+  const points: [number, number][] = [];
   let x = 0;
   let y = 0;
   for (let i = 0; i + 1 < flat.length; i += 2) {
@@ -110,6 +110,36 @@ export function ringCentroid(ring: WorldRing): [number, number] {
     sy += y;
   }
   return ring.length ? [sx / ring.length, sy / ring.length] : [0, 0];
+}
+
+// Decoded rings are reused across paints and replaced on geometry upgrades.
+// Weak keys let these numeric results follow the lifetime of the decoded geometry.
+const symbolBounds = new WeakMap<WorldRing, ReturnType<typeof ringBounds>>();
+const symbolCentroids = new WeakMap<WorldRing, ReturnType<typeof ringCentroid>>();
+const moduleBounds = new WeakMap<WorldContours, ReturnType<typeof contoursBounds>>();
+
+export function symbolRingBounds(ring: WorldRing): Readonly<ReturnType<typeof ringBounds>> {
+  const cached = symbolBounds.get(ring);
+  if (cached) return cached;
+  const bounds = ringBounds(ring);
+  symbolBounds.set(ring, bounds);
+  return bounds;
+}
+
+export function symbolRingCentroid(ring: WorldRing): Readonly<ReturnType<typeof ringCentroid>> {
+  const cached = symbolCentroids.get(ring);
+  if (cached) return cached;
+  const centroid = ringCentroid(ring);
+  symbolCentroids.set(ring, centroid);
+  return centroid;
+}
+
+export function moduleContourBounds(contours: WorldContours): Readonly<ReturnType<typeof contoursBounds>> {
+  const cached = moduleBounds.get(contours);
+  if (cached) return cached;
+  const bounds = contoursBounds(contours);
+  moduleBounds.set(contours, bounds);
+  return bounds;
 }
 
 /** Decoded per-district index: local-array positions resolved against the
