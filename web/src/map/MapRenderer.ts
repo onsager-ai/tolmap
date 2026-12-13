@@ -127,6 +127,7 @@ type DistrictIndex = {
   shades: Map<string, number>;
   centroids: Map<string, [number, number]>;
   order: number[];
+  prominence: Map<number, number>;
 };
 
 export function worldRingPath(ring: readonly [number, number][]): string {
@@ -339,6 +340,7 @@ export class MapRenderer {
   private overviewGlide: "hidden" | "released" | null = null;
   private districtWorldBounds = new Map<number, Bounds>();
   private fileRank = new Map<number, number>();
+  private fileProminence = new Map<number, number>();
   // Look up district membership without resolving classes per file.
   private unconnectedDistricts = new Set<number>();
   private districtFiles = new Map<number, number[]>();
@@ -731,6 +733,7 @@ export class MapRenderer {
     this.districtWorldBounds.clear();
     this.districtBlobPaths.clear();
     this.fileRank.clear();
+    this.fileProminence.clear();
     this.fileBasenames = [];
     this.repeatedBasenames.clear();
     this.unconnectedDistricts = new Set(Object.keys(doc.districts).map(Number)
@@ -812,6 +815,7 @@ export class MapRenderer {
     for (const d of changedDistricts(previous?.districts ?? new Map(), next.districts)) {
       for (const i of this.districtFiles.get(d) ?? []) {
         this.fileRank.delete(i);
+        this.fileProminence.delete(i);
         delete this.fileBasenames[i];
         this.fileFootprintArea.delete(i);
         this.fileFootprintBounds.delete(i);
@@ -862,13 +866,16 @@ export class MapRenderer {
     const basenames: string[] = [];
     const basenameCounts = new Map<string, number>();
     const footprints: DistrictIndex["footprints"] = [];
+    const prominence = new Map<number, number>();
     let bounds: Bounds | undefined;
     let loc = 1, churn = 1, complexity = 1;
     for (const i of files) {
       const basename = doc.F[i].split("/").pop()!;
       basenames.push(basename);
       basenameCounts.set(basename, (basenameCounts.get(basename) ?? 0) + 1);
-      loc = Math.max(loc, LOC(doc, i));
+      const fileLoc = LOC(doc, i);
+      prominence.set(i, FI(doc, i) + fileLoc / 50);
+      loc = Math.max(loc, fileLoc);
       churn = Math.max(churn, CH(doc, i));
       complexity = Math.max(complexity, CX_(doc, i));
       const poly = doc.P?.[i];
@@ -889,11 +896,11 @@ export class MapRenderer {
     // Issue #48: landmark files first, then the same FI + LOC/50 score as
     // labels. Break ties by file index so overlapping elements stay stable.
     const order = [...files].sort((a, b) =>
-      Number(this.landmarkFiles.has(b)) - Number(this.landmarkFiles.has(a)) || this.compareFileProminence(doc, a, b));
+      Number(this.landmarkFiles.has(b)) - Number(this.landmarkFiles.has(a)) || this.compareFileProminence(doc, a, b, prominence));
     const repeated: string[] = [];
     for (const [basename, count] of basenameCounts) if (count >= 3) repeated.push(basename);
     return {
-      files, neighbourhoods, basenames, repeated, footprints, bounds, order,
+      files, neighbourhoods, basenames, repeated, footprints, bounds, order, prominence,
       medianArea: areas[areas.length >> 1],
       maxima: [loc, churn, complexity],
       shades: assignNeighbourhoodShades(doc, neighbourhoods),
@@ -909,6 +916,7 @@ export class MapRenderer {
     this.districtMaxima.set(d, index.maxima);
     this.districtOrder.set(d, index.order);
     index.order.forEach((i, rank) => this.fileRank.set(i, rank));
+    for (const [i, score] of index.prominence) this.fileProminence.set(i, score);
     index.files.forEach((i, offset) => { this.fileBasenames[i] = index.basenames[offset]; });
     for (const basename of index.repeated) this.repeatedBasenames.add(`${d}\0${basename}`);
     for (const [id, shade] of index.shades) this.neighbourhoodShade.set(id, shade);
@@ -919,8 +927,10 @@ export class MapRenderer {
     }
   }
 
-  private compareFileProminence(doc: MapDocument, a: number, b: number): number {
-    return (FI(doc, b) + LOC(doc, b) / 50) - (FI(doc, a) + LOC(doc, a) / 50) || a - b;
+  private compareFileProminence(doc: MapDocument, a: number, b: number, prominence = this.fileProminence): number {
+    const scoreA = prominence.get(a) ?? (FI(doc, a) + LOC(doc, a) / 50);
+    const scoreB = prominence.get(b) ?? (FI(doc, b) + LOC(doc, b) / 50);
+    return (scoreB - scoreA) || (a - b);
   }
 
   /** issue #48: how much of file `i`'s dot to draw this frame, from 0 (skip
@@ -4833,29 +4843,25 @@ export class MapRenderer {
     if (geo === "p" && zf > BUILD_ZOOM) return; // plots label themselves
     const budget = Math.round(Math.min(compact ? 18 : 60, Math.max(0, (zf - 1.5) * (compact ? 10 : 26))));
     if (budget > 0) {
-      const order = [...filesInView].sort((a, b) => this.compareFileProminence(doc, a, b));
-      const shownRepeated = new Set<string>();
-      let n = 0;
-      for (const i of order) {
+      const candidates: { i: number; district: number; basename: string; x: number; y: number }[] = [];
+      for (const i of filesInView) {
         if (!this.hasFileGeometry(i)) continue;
-        if (n >= budget) break;
+        const district = D_(doc, i);
+        if (this.unconnectedDistricts.has(district)) continue;
+        // Desktop/tablet file labels share the same district-room gate as
+        // file marks, with only selected or import-linked files exempted.
+        if (desktopLabels && geo !== "t" &&
+          !desktopRoomDistricts.has(district) && !desktopRoomExceptions.has(i)) continue;
         // Issue #48: never label a file whose dot the density budget hid --
         // a floating name with nothing under it reads as a bug, not a
         // place. Treemap ("t") dots are left ungated (see the draw() loop),
         // so this check only ever applies to "r"/"p".
-        if (this.unconnectedDistricts.has(D_(doc, i))) continue;
-        // Desktop/tablet file labels share the same district-room gate as
-        // file marks, with only selected or import-linked files exempted.
-        if (desktopLabels && geo !== "t" &&
-          !desktopRoomDistricts.has(D_(doc, i)) && !desktopRoomExceptions.has(i)) continue;
         // B4 scope item 1: footprint mode never thins, so every file is
         // "drawn" for this gate's purposes -- checking dotFactor() here
         // would apply the OLD dot budget's arithmetic to a file whose
         // footprint is actually on screen, hiding labels for no reason.
         if (!this.hasFootprints && geo !== "t" && !alwaysDrawn.has(i) && this.dotFactor(i) <= 0) continue;
         const basename = this.fileBasenames[i];
-        const repeatKey = `${D_(doc, i)}\0${basename}`;
-        if (this.repeatedBasenames.has(repeatKey) && shownRepeated.has(repeatKey)) continue;
         const p = this.anchor(i);
         const x = this.X(p[0]);
         const y = this.Y(p[1]);
@@ -4866,9 +4872,19 @@ export class MapRenderer {
           const halfWidth = (basename.length * MONO_LABEL_PX * 0.62) / 2;
           if (x - halfWidth < 0 || x + halfWidth > this.VW || y - 9 - MONO_LABEL_PX * 1.25 < 0) continue;
         }
+        candidates.push({ i, district, basename, x, y });
+      }
+      candidates.sort((a, b) => this.compareFileProminence(doc, a.i, b.i));
+      const shownRepeated = new Set<string>();
+      let n = 0;
+      for (const { i, district, basename, x, y } of candidates) {
+        if (n >= budget) break;
+        const repeatKey = `${district}\0${basename}`;
+        const repeated = this.repeatedBasenames.has(repeatKey);
+        if (repeated && shownRepeated.has(repeatKey)) continue;
         if (put(x, y - 9, basename, MONO_LABEL_PX, 0.82, undefined, undefined, i)) {
           n++;
-          if (this.repeatedBasenames.has(repeatKey)) shownRepeated.add(repeatKey);
+          if (repeated) shownRepeated.add(repeatKey);
         }
       }
     }
