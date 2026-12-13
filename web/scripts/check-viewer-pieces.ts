@@ -7,6 +7,7 @@ import { buildPiecePackageLayout } from "../src/map/packageLayout";
 import { rankViewportDistricts, retainDistricts, viewportRequests, type Bounds, type DistrictViewport } from "../src/map/districtViewport";
 import { buildFootprintIndex, hitTestFootprint, MAX_CELLS_PER_POLY, type FootprintIndex } from "../src/map/footprints";
 import { buildAdj, buildPieceAdjacency } from "../src/map/graph";
+import { FI, LOC } from "../src/map/geometry";
 import { MapRenderer, worldRingPath, type MapRenderState } from "../src/map/MapRenderer";
 import { LabelCollisionGrid, type LabelBox } from "../src/map/labelCollisionGrid";
 import { openMapInFrames } from "../src/map/openMapInFrames";
@@ -652,6 +653,9 @@ const caches = renderer as unknown as {
   districtWorldBounds: Map<number, Bounds>;
   districtBlobPaths: Map<number, readonly string[]>;
   districtFiles: Map<number, number[]>;
+  fileProminence: Map<number, number>;
+  compareFileProminence: MapRenderer["compareFileProminence"];
+  placeContentLabels: MapRenderer["placeContentLabels"];
   footprintIndexes: Map<number, FootprintIndex>;
   footprintBatches: Map<number, unknown>;
   neighbourhoodGutters: Map<number, string>;
@@ -724,6 +728,8 @@ caches.symFullAsked.add(0);
 caches.symFilesAsked.set(0, "top");
 
 const arrived = state([pieceA, pieceB]);
+assert.equal(caches.compareFileProminence(arrived.doc, 0, 1), -1,
+  "an unindexed file uses the same score and tie-break as an indexed file");
 const arrivedWithSymbols = { ...arrived, districtSymbols: new Map(arrived.districtSymbols) };
 const indexedPieces: MapDistrictDetail[] = [];
 const indexPiece = caches.indexPiece.bind(caches);
@@ -745,6 +751,7 @@ runFrame();
 assert.equal(painted.at(-1), withA, "district preparation has its own frame");
 assert.deepEqual(indexedPieces, [pieceB], "the first frame prepares the arriving district");
 assert.equal(caches.districtFiles.has(1), false, "prepared indexes are not visible to hit tests");
+assert.equal(caches.fileProminence.has(1), false, "prepared scores stay off the displayed state");
 renderer.render(arrivedWithSymbols, true);
 runFrame();
 assert.equal(painted.at(-1), arrivedWithSymbols, "the paint includes symbols that arrived after indexing");
@@ -861,6 +868,7 @@ assert.equal(caches.loadedFilesByDistrict.has(0), false);
 assert.equal(caches.symFullAsked.has(0), false);
 assert.equal(caches.symFilesAsked.has(0), false);
 assert.equal(caches.districtFiles.has(0), false);
+assert.deepEqual([...caches.fileProminence.keys()], [1], "eviction removes the departed district's scores");
 
 const nextSnapshot = state([pieceB]);
 nextSnapshot.pieces = { ...nextSnapshot.pieces!, base: { ...base } };
@@ -1029,6 +1037,7 @@ const previousDocument = queueRenderAfterWheel();
 caches.glide(2, 10, 10);
 fakeSvg.textContent = "old map";
 renderer.loadDocument(withA.doc, withA.pieces);
+assert.deepEqual([...caches.fileProminence.keys()], [0], "loading another document clears the old scores");
 assert.equal(caches.state, null, "the next fit must supply the new document's state");
 assert.equal(fakeSvg.textContent, "", "old geometry is gone before the next fit");
 assert.equal(frames.size, 0, "a document change cancels the old glide");
@@ -1036,6 +1045,67 @@ assert.equal(caches.renderGate.latest, null, "a document change discards the hel
 renderer.fit(false, withA);
 assert.equal(painted.at(-1), withA);
 assert.notEqual(painted.at(-1), previousDocument);
+
+const labelFiles: MapDistrictDetail["files"] = {
+  0: file(0, 40, "a/index.ts"),
+  1: file(0, 100, "b/index.ts"),
+  2: file(0, 160, "c/index.ts"),
+  3: file(0, 100, "other.ts"),
+  4: file(0, 220, "last.ts"),
+  5: { ...file(0, 270, "missing.ts"), parcel: null },
+  6: file(1, 320, "crowded.ts"),
+  7: file(0, 2, "off.ts"),
+  8: file(0, 9, "clipped.ts"),
+  9: file(2, 380, "unconnected.ts"),
+};
+for (const [i, fanIn] of [5, 4, 3, 3, 1, 9, 9, 9, 9, 9].entries()) labelFiles[i].node[6] = fanIn;
+labelFiles[3].node[3] = 62; // Same prominence as file 1 despite different fan-in and LOC.
+const labelState = state([
+  { ...pieceA, files: labelFiles, neighbourhoods: {}, symbols: null },
+  { ...pieceB, files: { 6: labelFiles[6] }, edges: [] },
+  { ...pieceB, district: 2, files: { 9: labelFiles[9] }, edges: [] },
+]);
+labelState.doc.districts = { ...base.districts, 2: { ...base.districts[1], class: "unconnected" } };
+renderer.loadDocument(labelState.doc, labelState.pieces);
+const labelIds = Object.keys(labelFiles).map(Number);
+assert.deepEqual(caches.fileProminence, new Map(labelIds.map(i => [i, FI(labelState.doc, i) + LOC(labelState.doc, i) / 50])));
+assert.equal(caches.compareFileProminence(labelState.doc, 1, 3), -2);
+assert.equal(caches.compareFileProminence(labelState.doc, 3, 1), 2);
+
+Object.assign(caches, { state: labelState, k: 2, tx: 0, ty: 60, fitScale: () => 1, mapBoxW: 1280, mapBoxH: 720 });
+const compared = new Set<number>();
+const compareLabels = caches.compareFileProminence.bind(caches);
+caches.compareFileProminence = (doc, a, b) => {
+  compared.add(a);
+  compared.add(b);
+  return compareLabels(doc, a, b);
+};
+const placedFileLabels: number[] = [];
+const labelGroup = { appendChild: ({ attributes }: { attributes: Map<string, string> }) => {
+  placedFileLabels.push(Number(attributes.get("data-file-label")));
+} } as unknown as SVGGElement;
+const documentDescriptor = Object.getOwnPropertyDescriptor(globalThis, "document");
+Object.defineProperty(globalThis, "document", { configurable: true, value: {
+  createElementNS: () => {
+    const attributes = new Map<string, string>();
+    return { attributes, setAttribute: attributes.set.bind(attributes) };
+  },
+} });
+try {
+  const placeLabels = () => caches.placeContentLabels(labelGroup, [[60, 40, 40, 20]], new Set(), 2, [], true, true,
+    new Set([0]), new Set(), [...labelIds].reverse(), new Set());
+  placeLabels();
+  assert.deepEqual([...compared].sort((a, b) => a - b), [0, 1, 2, 3, 4], "only geometrically eligible files reach the sort");
+  assert.deepEqual(placedFileLabels, [1, 4], "a collision leaves the basename available, a tie favors the lower file id, and later repeats are suppressed");
+  placedFileLabels.length = 0;
+  caches.fitScale = () => 2 / 1.54;
+  placeLabels();
+  assert.deepEqual(placedFileLabels, [1], "only successful placements count against the budget");
+} finally {
+  caches.compareFileProminence = compareLabels;
+  if (documentDescriptor) Object.defineProperty(globalThis, "document", documentDescriptor);
+  else Reflect.deleteProperty(globalThis, "document");
+}
 
 renderer.destroy();
 
