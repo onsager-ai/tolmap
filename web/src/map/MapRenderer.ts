@@ -58,7 +58,7 @@ import {
   type Insets,
 } from "./geometry";
 import { buildFootprintIndex, hitTestFootprint, type FootprintIndex } from "./footprints";
-import { changedDistricts, rankViewportDistricts, viewportOverlap, type Bounds, type DistrictViewport } from "./districtViewport";
+import { boundsOverlap, changedDistricts, rankViewportDistricts, viewportOverlap, type Bounds, type DistrictViewport } from "./districtViewport";
 import { buildAdj, computeBlast, rankedNeighbours, type AdjMap, type RankedEdge, type Route } from "./graph";
 import { computeHubs, hubRingRadius, type HubSet } from "./hubs";
 import { LabelCollisionGrid, type LabelBox } from "./labelCollisionGrid";
@@ -108,9 +108,10 @@ const NS = "http://www.w3.org/2000/svg";
 type FootprintBatch = {
   shade: number | null;
   path: string;
+  bounds: Bounds | null;
   // Offsets let a mixed batch omit individual subpaths without
   // retaining a second copy of every polygon string.
-  parts: { file: number; end: number }[];
+  parts: { file: number; bounds: Bounds | undefined; end: number }[];
 };
 
 type GutterBlob = { bounds: Bounds; end: number };
@@ -122,7 +123,7 @@ type NeighbourhoodGutters = {
   items: readonly NeighbourhoodGutter[];
 };
 
-function extendGutterBounds(bounds: Bounds | null, box: Bounds): Bounds {
+function extendBounds(bounds: Bounds | null, box: Bounds): Bounds {
   return bounds ? [
     Math.min(bounds[0], box[0]), Math.min(bounds[1], box[1]),
     Math.max(bounds[2], box[2]), Math.max(bounds[3], box[3]),
@@ -136,7 +137,7 @@ function sliceVisibleGutters(path: string, blobs: readonly GutterBlob[], bounds:
   let start = 0;
   let runStart = 0;
   for (const { bounds: blobBounds, end } of blobs) {
-    if (!viewportOverlap(blobBounds, view)) {
+    if (!boundsOverlap(blobBounds, view)) {
       if (runStart < start) visible += path.slice(runStart, start);
       runStart = end;
     }
@@ -216,12 +217,24 @@ const PHONE_FOLDER_LABEL_OFFSETS = [
 
 function el<K extends keyof SVGElementTagNameMap>(
   name: K,
-  attrs: Record<string, string | number> = {},
+  attrs?: Record<string, string | number>,
 ): SVGElementTagNameMap[K] {
   const e = document.createElementNS(NS, name) as SVGElementTagNameMap[K];
-  for (const k in attrs) e.setAttribute(k, String(attrs[k]));
+  if (attrs) for (const k in attrs) {
+    const value = attrs[k];
+    e.setAttribute(k, typeof value === "string" ? value : String(value));
+  }
   return e;
 }
+
+function sameMembers(a: ReadonlySet<number> | null, b: ReadonlySet<number> | null): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.size !== b.size) return false;
+  for (const id of a) if (!b.has(id)) return false;
+  return true;
+}
+
+const NO_PAINT_FILES: readonly number[] = [];
 
 /** UML's hollow (unfilled) triangle arrowhead, apex at `parent` pointing
  * back along the line toward `child` -- #103 build item 1's extends/
@@ -394,6 +407,7 @@ export class MapRenderer {
   private fileRank = new Map<number, number>();
   private fileProminence = new Map<number, number>();
   private fileProminenceOrder: number[] = [];
+  private paintFileOrder: { districts: ReadonlySet<number> | null; alwaysDrawn: ReadonlySet<number>; files: number[] } | null = null;
   // Look up district membership without resolving classes per file.
   private unconnectedDistricts = new Set<number>();
   private districtFiles = new Map<number, number[]>();
@@ -460,10 +474,9 @@ export class MapRenderer {
   private fileWorldPath = new Map<number, string>();
   private districtFootprintBounds = new Map<number, Bounds>();
 
-  // The 40px gate uses each file's footprint area. Raw and decoded symbol
-  // documents share a weak cache in symbolCards.ts. The renderer keeps
-  // lookups for the symbols React currently holds and dedupes missing requests.
-  private fileFootprintArea: Map<number, number> = new Map();
+  // Cache the square root of world area for the 40 px symbol gate.
+  private fileFootprintSide = new Map<number, number>();
+  // Raw and decoded symbol documents share a weak cache in symbolCards.ts.
   private symbolSource: ReadonlyMap<number, DistrictSymbols> | null = null;
   private loadedFilesByDistrict = new Map<number, Set<number>>();
   private symFilesAsked = new Map<number, SymbolCardDepth>();
@@ -722,6 +735,7 @@ export class MapRenderer {
   destroy() {
     this.discardStreaming();
     this.fileProminenceOrder = [];
+    this.paintFileOrder = null;
     if (this.animId != null) cancelAnimationFrame(this.animId);
     this.cancelPendingGestureWork();
     this.clearPreview();
@@ -783,6 +797,7 @@ export class MapRenderer {
       this.baseMaxima[2] = Math.max(this.baseMaxima[2], row[4]);
     });
     this.districtFiles.clear();
+    this.paintFileOrder = null;
     this.districtNeighbourhoods.clear();
     this.districtMaxima.clear();
     this.districtOrder.clear();
@@ -825,7 +840,7 @@ export class MapRenderer {
     this.fileFootprintBounds.clear();
     this.fileWorldPath.clear();
     this.districtFootprintBounds.clear();
-    this.fileFootprintArea.clear();
+    this.fileFootprintSide.clear();
     this.symbolSource = null;
     this.loadedFilesByDistrict.clear();
     this.symFilesAsked.clear();
@@ -882,7 +897,7 @@ export class MapRenderer {
         this.fileProminence.delete(i);
         delete this.fileBasenames[i];
         this.repeatedBasenameGroups.delete(i);
-        this.fileFootprintArea.delete(i);
+        this.fileFootprintSide.delete(i);
         this.fileFootprintBounds.delete(i);
         this.fileWorldPath.delete(i);
       }
@@ -903,7 +918,10 @@ export class MapRenderer {
       const piece = next.districts.get(d);
       if (piece) this.installDistrictIndex(d, indexes?.get(d) ?? this.indexPiece(doc, piece));
     }
-    if (districtsChanged) this.rebuildFileProminenceOrder(doc);
+    if (districtsChanged) {
+      this.paintFileOrder = null;
+      this.rebuildFileProminenceOrder(doc);
+    }
     this.updateDocumentGraph(next.adjacency);
   }
 
@@ -992,7 +1010,7 @@ export class MapRenderer {
     for (const [id, shade] of index.shades) this.neighbourhoodShade.set(id, shade);
     for (const [id, point] of index.centroids) this.neighbourhoodCentroid.set(id, point);
     for (const { file, area, box } of index.footprints) {
-      this.fileFootprintArea.set(file, area);
+      this.fileFootprintSide.set(file, Math.sqrt(area));
       this.fileFootprintBounds.set(file, box);
     }
   }
@@ -1000,6 +1018,29 @@ export class MapRenderer {
   private rebuildFileProminenceOrder(doc: MapDocument) {
     // The district indexes include all loaded files, even those without parcels.
     this.fileProminenceOrder = [...this.fileProminence.keys()].sort((a, b) => this.compareFileProminence(doc, a, b));
+  }
+
+  private paintsDistrict(district: number, districts: ReadonlySet<number> | null): boolean {
+    return !this.unconnectedDistricts.has(district) && (!districts || districts.has(district));
+  }
+
+  private filesForPaint(doc: MapDocument, districts: ReadonlySet<number> | null, alwaysDrawn: ReadonlySet<number>): readonly number[] {
+    const cached = this.paintFileOrder;
+    if (cached && sameMembers(cached.districts, districts) && sameMembers(cached.alwaysDrawn, alwaysDrawn)) return cached.files;
+
+    // The district indexes own disjoint files. Merge in the exceptions, including
+    // endpoints outside those indexes, then order the SVG marks by file index.
+    const files = cached?.files ?? [];
+    files.length = 0;
+    for (const [district, members] of this.districtFiles) {
+      if (this.paintsDistrict(district, districts)) for (const file of members) files.push(file);
+    }
+    for (const file of alwaysDrawn) {
+      if (doc.N[file] && (!this.fileProminence.has(file) || !this.paintsDistrict(D_(doc, file), districts))) files.push(file);
+    }
+    files.sort((a, b) => a - b);
+    this.paintFileOrder = { districts, alwaysDrawn, files };
+    return files;
   }
 
   private compareFileProminence(doc: MapDocument, a: number, b: number, prominence = this.fileProminence): number {
@@ -1768,8 +1809,8 @@ export class MapRenderer {
 
   private lensTargetVisible(target: LensTarget, zf: number): boolean {
     // No selected-file escape hatch for a lens: overview stays district-only.
-    const area = this.fileFootprintArea.get(target.file);
-    if (zf <= 1 || area == null || !fileCrossesSymbolGate(area, this.k, false)) return false;
+    const side = this.fileFootprintSide.get(target.file);
+    if (zf <= 1 || side == null || !fileCrossesSymbolGate(side, this.k, false)) return false;
     if (!target.symbol) return true;
     const raw = this.state!.districtSymbols.get(target.district);
     const local = raw?.symbols.findIndex(row => row[0] === target.file && (row[1] === target.symbol!.name || target.symbol!.name.endsWith(`.${row[1]}`)) && row[3] === target.symbol!.start) ?? -1;
@@ -1803,8 +1844,8 @@ export class MapRenderer {
     const fs = this.fitScale();
     // Overview (zf <= 1) is district-only; any stop needs a zoom beyond it.
     let gate = fs;
-    const area = this.fileFootprintArea.get(target.file);
-    if (area != null && area > 0) gate = Math.max(gate, 40 / Math.sqrt(area));
+    const side = this.fileFootprintSide.get(target.file);
+    if (side != null && side > 0) gate = Math.max(gate, 40 / side);
     for (const side of geometry.sides) if (side > 0) gate = Math.max(gate, 110 / side);
     // A small margin keeps rounding from leaving the stop exactly on its gate.
     gate *= 1.04;
@@ -1941,7 +1982,7 @@ export class MapRenderer {
         districtStatuses.set(district, statuses);
       }
       const title = `${change.status} ${change.kind} · ${change.label}: ${change.before.join(" → ")} → ${change.after.join(" → ")}`;
-      const put = (node: SVGElement) => { node.setAttribute("opacity", String(opacity)); const tip = el("title", {}); tip.textContent = title; node.appendChild(tip); (change.kind === "stop" ? markers : overlay).appendChild(node); };
+      const put = (node: SVGElement) => { node.setAttribute("opacity", String(opacity)); const tip = el("title"); tip.textContent = title; node.appendChild(tip); (change.kind === "stop" ? markers : overlay).appendChild(node); };
       if (change.kind === "area") {
         for (const district of change.districts) {
           const areaKey = `${district}:${change.status}`;
@@ -2031,7 +2072,7 @@ export class MapRenderer {
     const viewBox = `0 0 ${this.VW} ${this.VH}`;
     if (svg.getAttribute("viewBox") !== viewBox) svg.setAttribute("viewBox", viewBox);
     svg.textContent = "";
-    const g = el("g", {});
+    const g = el("g");
     svg.appendChild(g);
     // Issue #51: remember exactly what this paint() drew at, so a later
     // gesture frame can move the SVG with a transform (preview()) using the
@@ -2144,7 +2185,7 @@ export class MapRenderer {
       for (const key of this.drawableDistrictIds) {
         const d = +key;
         const bounds = this.districtWorldBounds.get(d);
-        if (bounds && !viewportOverlap(bounds, detailView)) continue;
+        if (bounds && !boundsOverlap(bounds, detailView)) continue;
         const district = doc.districts[key];
         const faint = districtClass(district) === "island";
         const faded = dimDistricts != null && !dimDistricts.has(d);
@@ -2168,7 +2209,7 @@ export class MapRenderer {
             "data-k": "d:" + key,
           });
           this.styleDistrictPath(path, d, selD === d, faint, faded, fade);
-          const title = el("title", {});
+          const title = el("title");
           title.textContent = `${doc.names[key]} — ${district.size} files`;
           path.appendChild(title);
           outlines.appendChild(path);
@@ -2186,7 +2227,7 @@ export class MapRenderer {
       // opacity without touching drawRoads' own per-path fill-opacity
       // values or repainting anything -- the prototype's own
       // `gR.style.opacity=...` technique.
-      const gRoads = el("g", {});
+      const gRoads = el("g");
       g.appendChild(gRoads);
       this.gRoadsFade = gRoads;
       this.drawRoads(gRoads);
@@ -2220,7 +2261,7 @@ export class MapRenderer {
     // per-file-element on every layer.
     const BATCH_LAYER = layer === "d";
     const batchDistricts = new Set<number>();
-    const defs = CELL ? el("defs", {}) : null;
+    const defs = CELL ? el("defs") : null;
     if (defs) detail.appendChild(defs);
     // Issue #48: files that must never be thinned or culled, whatever their
     // district's dot budget says -- landmarks, the current selection, and
@@ -2240,8 +2281,8 @@ export class MapRenderer {
     const detailDistricts = new Set<number>();
     for (const d of this.drawableDistrictIds.map(Number)) {
       const bounds = this.districtWorldBounds.get(d);
-      if (bounds && viewportOverlap(bounds, view)) visibleDistricts.add(d);
-      if (!bounds || viewportOverlap(bounds, detailView)) detailDistricts.add(d);
+      if (bounds && boundsOverlap(bounds, view)) visibleDistricts.add(d);
+      if (!bounds || boundsOverlap(bounds, detailView)) detailDistricts.add(d);
     }
     if (FOOTPRINTS && !CELL && BATCH_LAYER) {
       for (const d of detailDistricts) {
@@ -2256,16 +2297,9 @@ export class MapRenderer {
     if (impactPaths.size) doc.F.forEach((file, i) => {
       if (impactPaths.has(file)) protectedDistricts.add(D_(doc, i));
     });
-    const paintFiles = new Set<number>();
     // Treemap tiles have their own coordinate layout, independent of blobs.
-    if (!outlinesOnly) {
-      for (const [d, files] of this.districtFiles) {
-        if (this.unconnectedDistricts.has(d) || (geo !== "t" && !detailDistricts.has(d))) continue;
-        for (const i of files) paintFiles.add(i);
-      }
-      for (const i of alwaysDrawn) if (doc.N[i]) paintFiles.add(i);
-    }
-    const filesInView = [...paintFiles].sort((a, b) => a - b);
+    const paintDistricts = geo === "t" ? null : detailDistricts;
+    const filesInView = outlinesOnly ? NO_PAINT_FILES : this.filesForPaint(doc, paintDistricts, alwaysDrawn);
     // Issue #82 C2 scope item 2 (D1): every file eligible for symbol cards
     // this paint -- its own on-screen footprint is >= 40px, or it's the
     // current selection (symbolCards.ts's fileCrossesSymbolGate). Computed
@@ -2287,28 +2321,25 @@ export class MapRenderer {
     // still always eligible regardless of zoom (spec: "or the selected
     // file"), so a `?file=` deep link or a click still shows cards
     // immediately, at whatever zoom that lands on.
-    const symbolGateFiles = FOOTPRINTS
-      ? (() => {
-          const set = new Set<number>();
-          for (const i of filesInView) {
-            const area = this.fileFootprintArea.get(i);
-            if (area != null && (i === sel || zf0 > 1) && fileCrossesSymbolGate(area, this.k, i === sel)) set.add(i);
-          }
-          return set;
-        })()
-      : null;
+    const symbolGateFiles = FOOTPRINTS ? new Set<number>() : null;
     const filesNeedingCards: number[] = [];
     let footprintGroup: SVGGElement | null = null;
     const ensureFootprintGroup = () => {
       if (!footprintGroup) {
-        footprintGroup = el("g", { transform: world });
+        footprintGroup = el("g", { transform: world, "stroke-linejoin": "round" });
         detail.appendChild(footprintGroup);
       }
       return footprintGroup;
     };
     for (const i of filesInView) {
-      if (this.unconnectedDistricts.has(D_(doc, i)) || !this.hasFileGeometry(i)) continue;
-      if (CELL && doc.P![String(i)]) {
+      const d = D_(doc, i);
+      const side = symbolGateFiles ? this.fileFootprintSide.get(i) : undefined;
+      const inSymbolGate = side != null && (i === sel || zf0 > 1) &&
+        fileCrossesSymbolGate(side, this.k, i === sel);
+      if (inSymbolGate) symbolGateFiles!.add(i);
+      if (this.unconnectedDistricts.has(d) || !this.hasFileGeometry(i)) continue;
+      const parcel = (CELL || FOOTPRINTS) && doc.P?.[i];
+      if (CELL && parcel) {
         const p = this.px(i);
         const cx = this.X(p[0]);
         const cy = this.Y(p[1]);
@@ -2317,9 +2348,7 @@ export class MapRenderer {
         this.plot(detail, defs!, i, dim, ROOMS);
         continue;
       }
-      if (FOOTPRINTS && doc.P![String(i)]) {
-        const bounds = this.fileFootprintBounds.get(i);
-        if (bounds && !viewportOverlap(bounds, detailView)) continue;
+      if (FOOTPRINTS && parcel) {
         // Perf follow-up (issue #82, owner review): only files that need
         // their OWN styling this paint (alwaysDrawn -- landmarks, the
         // selection, a route/blast/folder member) or that sit in a district
@@ -2332,9 +2361,9 @@ export class MapRenderer {
         // ALSO forces an individual element, whatever BATCH_LAYER/
         // districtFootprintsLarge say -- it needs a real polygon in the DOM
         // for the card pass to draw on top of and hit-test against.
-        const d = D_(doc, i);
-        const inSymbolGate = !!symbolGateFiles?.has(i);
-        if (batchDistricts.has(d) && !alwaysDrawn.has(i) && !inSymbolGate && this.fileFootprintArea.has(i)) continue;
+        if (batchDistricts.has(d) && !alwaysDrawn.has(i) && !inSymbolGate && side != null) continue;
+        const bounds = this.fileFootprintBounds.get(i);
+        if (bounds && !boundsOverlap(bounds, detailView)) continue;
         const drawn = this.footprint(ensureFootprintGroup, i, dim, zf0, islandFadeFloorZf, islandExceptionDistricts, folderFiles);
         // Use footprint bounds for card culling: older maps can place the
         // file's layout anchor far outside its visible polygon.
@@ -2346,8 +2375,8 @@ export class MapRenderer {
       // 40 px file / 110 px class gates still decide which footprints need
       // individual symbol-card geometry above.
       if (desktopLabels && geo !== "t" &&
-        !desktopRoomDistricts.has(D_(doc, i)) && !desktopRoomExceptions.has(i) &&
-        !symbolGateFiles?.has(i)) continue;
+        !desktopRoomDistricts.has(d) && !desktopRoomExceptions.has(i) &&
+        !inSymbolGate) continue;
       const p = this.anchor(i);
       let node: SVGElement;
       if (geo !== "t") {
@@ -2367,7 +2396,7 @@ export class MapRenderer {
         // landmark being budget-exempt doesn't make its island's
         // reveal-by-zoom exempt too -- only the exceptions in
         // `islandExceptionDistricts` (selection/route/blast/search) do that.
-        const dIsland = this.islandFadeForDistrict(D_(doc, i), zf0, islandFadeFloorZf, islandExceptionDistricts);
+        const dIsland = this.islandFadeForDistrict(d, zf0, islandFadeFloorZf, islandExceptionDistricts);
         if (!this.islandFadeVisible(dIsland)) continue;
         const r = Math.max(1.1, (1.6 + 5.2 * Math.sqrt(LOC(doc, i) / this.maxLoc)) * dotZoom);
         // Cull margin covers the dot's own radius plus its touch hit-stroke
@@ -2423,7 +2452,7 @@ export class MapRenderer {
           "data-k": "f:" + i,
         });
       }
-      const t = el("title", {});
+      const t = el("title");
       t.textContent = `${doc.F[i]}\n${LOC(doc, i)} loc · churn ${CH(doc, i)} · cplx ${CX_(doc, i)}`;
       node.appendChild(t);
       // Folder dimming deliberately matches #61's selection opacity. The
@@ -2492,7 +2521,7 @@ export class MapRenderer {
       group, world, filesNeedingCards, selHSym, chromeBoxes, reservedMarkerBoxes, reserveMarkers,
     );
     if (FOOTPRINTS && symbolCards) {
-      const fills = el("g", { transform: world });
+      const fills = el("g", { transform: world, "stroke-linejoin": "round", "pointer-events": "none" });
       detail.appendChild(fills);
       this.drawFootprintBatches(fills, batchDistricts, detailView, alwaysDrawn, symbolGateFiles!, dim != null, zf0, islandFadeFloorZf, islandExceptionDistricts);
       this.drawNeighbourhoodGutters(detail, world, detailView, zf0, islandFadeFloorZf, islandExceptionDistricts, selD, detailDistricts);
@@ -2629,8 +2658,8 @@ export class MapRenderer {
     // symbol-card labels before district labels. Phone keeps A5's compact
     // district ordering and label position. Hub, folder, neighbourhood and
     // file labels continue to share the same list.
-    const districtLabelLayer = el("g", {});
-    const contentLabels = el("g", { "data-content-label-layer": "" });
+    const districtLabelLayer = el("g");
+    const contentLabels = el("g", { "data-content-label-layer": "", "paint-order": "stroke", "stroke-linejoin": "round" });
     // B4 scope item 5: neighbourhood labels share the SAME collision list
     // ("below district names", spec) but are placed later, inside
     // placeContentLabels (after folder labels and hub labels, before file
@@ -2675,7 +2704,12 @@ export class MapRenderer {
         this.placeDistrictLabels(districtLabelLayer, alwaysDrawn, islandFadeFloorZf, islandExceptionDistricts, placed, desktopLabels, reserveMarkers, districtPlacementDependencies, grid);
         placedDistrictBoxes = placed.slice(start);
       }
-      if (!outlinesOnly) this.placeContentLabels(contentLabels, grid, alwaysDrawn, zf0, hubCandidates, desktopLabels, reserveMarkers, desktopRoomDistricts, desktopRoomExceptions, paintFiles, detailDistricts);
+      if (!outlinesOnly) {
+        // The prominence order contains only indexed files.
+        this.placeContentLabels(contentLabels, grid, alwaysDrawn, zf0, hubCandidates, desktopLabels,
+          reserveMarkers, desktopRoomDistricts, desktopRoomExceptions,
+          (i, d) => alwaysDrawn.has(i) || this.paintsDistrict(d, paintDistricts), detailDistricts);
+      }
     };
     detail.appendChild(contentLabels);
     drawLabels(reservedChromeBoxes);
@@ -2716,10 +2750,12 @@ export class MapRenderer {
       for (const node of Array.from(g.querySelectorAll<SVGElement>("path[data-k],rect[data-k],circle[data-k]:not([data-hub-ring])"))) {
         const [kind, raw] = (node.getAttribute("data-k") ?? "").split(":");
         if (!(kind === "f" && paths.has(doc.F[Number(raw)])) && !(kind === "d" && districts.has(Number(raw)))) continue;
-        const inWorld = kind === "d" || node.hasAttribute("data-footprint-cell");
+        const isFootprint = node.hasAttribute("data-footprint-cell");
+        const inWorld = kind === "d" || isFootprint;
         const copy = node.cloneNode(false) as SVGElement;
         copy.removeAttribute("data-k"); copy.removeAttribute("class");
         if (inWorld) copy.setAttribute("transform", world);
+        if (isFootprint) copy.setAttribute("stroke-linejoin", "round");
         copy.setAttribute("fill", "none"); copy.setAttribute("stroke", "var(--accent)");
         copy.setAttribute("stroke-width", String(inWorld ? 2 / this.k : 2));
         copy.setAttribute("stroke-dasharray", kind === "d" ? `${6 / this.k} ${4 / this.k}` : "none");
@@ -2917,7 +2953,7 @@ export class MapRenderer {
     const view = this.worldViewport(0, k, tx, ty);
     const visible = new Set<number>();
     for (const [district, bounds] of this.districtWorldBounds) {
-      if (!this.unconnectedDistricts.has(district) && viewportOverlap(bounds, view)) visible.add(district);
+      if (!this.unconnectedDistricts.has(district) && boundsOverlap(bounds, view)) visible.add(district);
     }
     const pinned = new Set<number>();
     if (state.selD != null) pinned.add(state.selD);
@@ -3624,7 +3660,7 @@ export class MapRenderer {
         "pointer-events": "all",
         "data-k": "f:" + hub.i,
       });
-      const title = el("title", {});
+      const title = el("title");
       title.textContent = `${doc.F[hub.i]}\nhub · fan-in ${hub.fi}`;
       hit.appendChild(title);
       g.appendChild(hit);
@@ -3680,10 +3716,8 @@ export class MapRenderer {
         "font-family": "IBM Plex Mono, monospace",
         "font-weight": 700,
         fill: "var(--ink)",
-        "paint-order": "stroke",
         stroke: "var(--canvas)",
         "stroke-width": 3,
-        "stroke-linejoin": "round",
         "pointer-events": "none",
         "data-label-box": w.toFixed(1),
       });
@@ -3728,7 +3762,7 @@ export class MapRenderer {
     }
     // Include the screen-sized ribbon, chevrons and transparent hit stroke.
     const view = this.worldViewport(32);
-    this.drawnRoads = plans.filter(plan => viewportOverlap(plan.bounds, view));
+    this.drawnRoads = plans.filter(plan => boundsOverlap(plan.bounds, view));
     for (const plan of this.drawnRoads) {
       // Dominant direction: the ribbon's single chevron (or the first of two)
       // always points the way most imports actually flow. A cut road's one
@@ -3823,7 +3857,7 @@ export class MapRenderer {
       });
       const nameA = doc.names[String(plan.a)] ?? `district ${plan.a}`;
       const nameB = doc.names[String(plan.b)] ?? `district ${plan.b}`;
-      const title = el("title", {});
+      const title = el("title");
       title.textContent = `${nameA} → ${nameB}: ${plan.ab} imports\n${nameB} → ${nameA}: ${plan.ba} imports${cut ? `\nSuggested cut: ${doc.names[String(cut.from)] ?? `district ${cut.from}`} → ${doc.names[String(cut.to)] ?? `district ${cut.to}`}, ${cut.edges} edges` : ""}`;
       hit.appendChild(title);
       g.appendChild(hit);
@@ -3930,7 +3964,7 @@ export class MapRenderer {
         "pointer-events": "all",
         "data-k": key,
       });
-      const title = el("title", {});
+      const title = el("title");
       title.textContent = `${na.label} → ${nb.label}: ${f.ab} imports\n${nb.label} → ${na.label}: ${f.ba} imports`;
       hit.appendChild(title);
       g.appendChild(hit);
@@ -3974,7 +4008,7 @@ export class MapRenderer {
         "pointer-events": "all",
         "data-k": key,
       });
-      const title = el("title", {});
+      const title = el("title");
       const districtName = doc.names[String(f.d)] ?? `district ${f.d}`;
       title.textContent = `${n.label} → ${districtName}: ${f.out} imports\n${districtName} → ${n.label}: ${f.in} imports`;
       hit.appendChild(title);
@@ -4048,7 +4082,6 @@ export class MapRenderer {
       stroke: "var(--canvas)",
       "stroke-width": 0.7 / this.k,
       "stroke-opacity": faded ? 0.35 : 0.85,
-      "stroke-linejoin": "round",
       class: "hit",
       "pointer-events": "all",
       "data-k": "f:" + i,
@@ -4056,13 +4089,14 @@ export class MapRenderer {
       "data-footprint-district": d,
       "data-footprint-shade": shade == null ? "none" : shade,
     });
-    const t = el("title", {});
+    const t = el("title");
     t.textContent = `${doc.F[i]}\n${LOC(doc, i)} loc · churn ${CH(doc, i)} · cplx ${CX_(doc, i)}`;
     path.appendChild(t);
     g.appendChild(path);
     if (sel === i) {
       g.appendChild(el("path", {
         d: dAttr, fill: "none", stroke: "var(--hot)", "stroke-width": 2.2,
+        "stroke-linejoin": "miter",
         "vector-effect": "non-scaling-stroke",
         "pointer-events": "none", "data-selected-footprint": i,
       }));
@@ -4073,6 +4107,7 @@ export class MapRenderer {
     if (folderFiles?.has(i)) {
       g.appendChild(el("path", {
         d: dAttr, fill: "none", stroke: "var(--ink)", "stroke-width": 1.4 / this.k,
+        "stroke-linejoin": "miter",
         "pointer-events": "none", "data-folder-highlight": i,
       }));
     }
@@ -4092,53 +4127,52 @@ export class MapRenderer {
     islandFadeFloorZf: number,
     islandExceptionDistricts: Set<number>,
   ) {
+    if (!districts.size) return;
     const { doc } = this.state!;
-    const excludedByDistrict = new Map<number, Set<number>>();
+    const districtsWithExclusions = new Set<number>();
     for (const files of [alwaysDrawn, symbolGate]) {
       for (const file of files) {
-        if (!doc.N[file]) continue;
+        if (!doc.N[file] || this.landmarkFiles.has(file)) continue;
         const d = D_(doc, file);
-        if (!districts.has(d)) continue;
-        let excluded = excludedByDistrict.get(d);
-        if (!excluded) excludedByDistrict.set(d, excluded = new Set());
-        excluded.add(file);
+        if (districts.has(d)) districtsWithExclusions.add(d);
       }
     }
 
     const draws: { d: number; shade: number | null; first: number; path: string; islandFade: number }[] = [];
     for (const d of districts) {
       const distBounds = this.districtFootprintBounds.get(d);
-      const contained = distBounds && distBounds[0] >= detailView[0] && distBounds[1] >= detailView[1] &&
-        distBounds[2] <= detailView[2] && distBounds[3] <= detailView[3];
-      if (distBounds && !contained && !viewportOverlap(distBounds, detailView)) continue;
+      if (distBounds && !boundsOverlap(distBounds, detailView)) continue;
       const islandFade = this.islandFadeForDistrict(d, zf0, islandFadeFloorZf, islandExceptionDistricts);
       if (!this.islandFadeVisible(islandFade)) continue;
-      const excluded = excludedByDistrict.get(d);
+      const hasExclusions = districtsWithExclusions.has(d);
       for (const batch of this.getFootprintBatches(doc, d)) {
+        const bounds = batch.bounds;
+        if (bounds && !boundsOverlap(bounds, detailView)) continue;
+        const contained = bounds && bounds[0] >= detailView[0] && bounds[1] >= detailView[1] &&
+          bounds[2] <= detailView[2] && bounds[3] <= detailView[3];
         let first: number | undefined;
         let path = batch.path;
-        if (!contained || (excluded && batch.parts.some(({ file }) => excluded.has(file)))) {
+        if (contained && !hasExclusions) {
+          first = batch.parts[0].file;
+        } else {
           let start = 0;
           let runStart = 0;
-          const runs: string[] = [];
-          for (const { file, end } of batch.parts) {
-            const individuallyDrawn = excluded?.has(file);
+          let visible = "";
+          for (const { file, bounds: partBounds, end } of batch.parts) {
+            const individuallyDrawn = hasExclusions && (alwaysDrawn.has(file) || symbolGate.has(file));
             // The first batch member still sets the shade order when offscreen.
             if (!individuallyDrawn) first ??= file;
-            const bounds = !contained && !individuallyDrawn ? this.fileFootprintBounds.get(file) : undefined;
-            if (individuallyDrawn || (bounds && !viewportOverlap(bounds, detailView))) {
-              if (runStart < start) runs.push(path.slice(runStart, start));
+            if (individuallyDrawn || (!contained && partBounds && !boundsOverlap(partBounds, detailView))) {
+              if (runStart < start) visible += path.slice(runStart, start);
               runStart = end;
             }
             start = end;
           }
           if (runStart > 0) {
             // Each ring ends in Z and the next starts with M, so runs join directly.
-            if (runStart < path.length) runs.push(path.slice(runStart));
-            path = runs.join("");
+            if (runStart < path.length) visible += path.slice(runStart);
+            path = visible;
           }
-        } else {
-          first = batch.parts[0].file;
         }
         if (path && first !== undefined) draws.push({ d, shade: batch.shade, first, path, islandFade });
       }
@@ -4155,8 +4189,6 @@ export class MapRenderer {
         stroke: "var(--canvas)",
         "stroke-width": 0.7 / this.k,
         "stroke-opacity": Math.round((faded ? 0.35 : 0.85) * islandFade * 1000) / 1000,
-        "stroke-linejoin": "round",
-        "pointer-events": "none",
         "data-footprint-batch": `${d}:${shade ?? "x"}`,
         "data-footprint-district": d,
         "data-footprint-shade": shade == null ? "none" : shade,
@@ -4175,13 +4207,19 @@ export class MapRenderer {
       const shade = neighbourhood != null ? this.neighbourhoodShade.get(neighbourhood) ?? null : null;
       let batch = byShade.get(shade);
       if (!batch) {
-        batch = { shade, path: "", parts: [] };
+        batch = { shade, path: "", parts: [], bounds: null };
         byShade.set(shade, batch);
       }
       batch.path += worldRingPath(poly);
-      batch.parts.push({ file, end: batch.path.length });
+      const bounds = this.fileFootprintBounds.get(file);
+      batch.parts.push({ file, bounds, end: batch.path.length });
+      if (bounds) batch.bounds = extendBounds(batch.bounds, bounds);
     }
     const batches = [...byShade.values()];
+    for (const batch of batches) {
+      // A footprint without indexed bounds still draws. Its batch cannot be culled as a unit.
+      if (batch.parts.some(part => !part.bounds)) batch.bounds = null;
+    }
     this.footprintBatches.set(district, batches);
     return batches;
   }
@@ -4224,13 +4262,13 @@ export class MapRenderer {
     let world: SVGGElement | undefined;
     const appendGutter = (path: string, iFade: number, id?: string) => {
       if (!world) {
-        world = el("g", { transform });
+        world = el("g", { transform, "stroke-linejoin": "round", "pointer-events": "none" });
         g.appendChild(world);
       }
-      world.appendChild(el("path", { d: path, fill: "none", stroke: "var(--canvas)", "stroke-width": 3.2 / this.k, "stroke-opacity": 0.9 * iFade, "stroke-linejoin": "round", "pointer-events": "none" }));
+      world.appendChild(el("path", { d: path, fill: "none", stroke: "var(--canvas)", "stroke-width": 3.2 / this.k, "stroke-opacity": 0.9 * iFade }));
       const outline = el("path", {
         d: path, fill: "none", stroke: "var(--ink)", "stroke-width": 0.7 / this.k,
-        "stroke-opacity": (id === undefined ? 0.3 : 0.35) * iFade, "stroke-linejoin": "round", "pointer-events": "none",
+        "stroke-opacity": (id === undefined ? 0.3 : 0.35) * iFade,
       });
       if (id !== undefined) outline.setAttribute("data-k", "n:" + id);
       world.appendChild(outline);
@@ -4243,10 +4281,10 @@ export class MapRenderer {
       const iFade = faint ? this.islandFadeForDistrict(d, zf0, islandFadeFloorZf, islandExceptionDistricts) : 1;
       if (faint && !this.islandFadeVisible(iFade)) continue;
       const cache = this.getNeighbourhoodGutters(doc.neighbourhoods, d, ids);
-      if (!cache.bounds || !viewportOverlap(cache.bounds, detailView)) continue;
+      if (!cache.bounds || !boundsOverlap(cache.bounds, detailView)) continue;
       if (d === focusedDistrict) {
         for (const { id, path, blobs, bounds } of cache.items) {
-          if (!viewportOverlap(bounds, detailView)) continue;
+          if (!boundsOverlap(bounds, detailView)) continue;
           const visiblePath = sliceVisibleGutters(path, blobs, bounds, detailView);
           if (visiblePath) appendGutter(visiblePath, iFade, id);
         }
@@ -4271,7 +4309,7 @@ export class MapRenderer {
       for (const poly of neighbourhoods[id].blob) {
         if (poly.length < 3) continue;
         const box = ringBounds(poly);
-        itemBounds = extendGutterBounds(itemBounds, box);
+        itemBounds = extendBounds(itemBounds, box);
         itemPath += worldRingPath(poly);
         itemBlobs.push({ bounds: box, end: itemPath.length });
         // The district path contains the same subpaths at a different offset.
@@ -4279,7 +4317,7 @@ export class MapRenderer {
       }
       if (!itemBounds) continue;
       items.push({ id, bounds: itemBounds, path: itemPath, blobs: itemBlobs });
-      bounds = extendGutterBounds(bounds, itemBounds);
+      bounds = extendBounds(bounds, itemBounds);
       path += itemPath;
     }
     const gutters = { bounds, path, blobs, items };
@@ -4315,10 +4353,8 @@ export class MapRenderer {
         fill: "var(--ink)",
         "fill-opacity": 0.85,
         "font-family": MAP_LABEL_FONT,
-        "paint-order": "stroke",
         stroke: "var(--canvas)",
         "stroke-width": 3,
-        "stroke-linejoin": "round",
         class: "hit",
         "pointer-events": "all",
         "data-k": "n:" + dk,
@@ -4426,7 +4462,7 @@ export class MapRenderer {
     for (const file of cardFiles) {
       const district = D_(this.state!.doc, file);
       const bounds = this.fileFootprintBounds.get(file);
-      if (!bounds || !viewportOverlap(bounds, view)) continue;
+      if (!bounds || !boundsOverlap(bounds, view)) continue;
       const [x0, y0, x1, y1] = bounds;
       const dx = (x0 + x1) / 2 - cx;
       const dy = (y0 + y1) / 2 - cy;
@@ -4529,7 +4565,7 @@ export class MapRenderer {
 
     const gCards = el("g", { transform: world });
     g.appendChild(gCards);
-    const gLabels = el("g", {});
+    const gLabels = el("g", { "pointer-events": "none", "paint-order": "stroke" });
     // Greedy label collision list, shared by file tabs and symbol labels
     // (spec item 2) -- kept LOCAL to this pass (not the district-label
     // `placed` array from earlier in paint()): the prototype keeps its own
@@ -4631,7 +4667,7 @@ export class MapRenderer {
       // File tab candidate, from the file's own outline (its `P` polygon,
       // already on screen -- footprint() drew it moments ago). Position:
       // centred on the top edge, same as the prototype's `tabs.push(...)`.
-      const poly = doc.P![String(i)];
+      const poly = doc.P![i];
       if (poly) {
         const [wx0, wy0, wx1, wy1] = this.fileFootprintBounds.get(i) ?? ringBounds(poly);
         const x0 = this.X(wx0), x1 = this.X(wx1), yTop = this.Y(wy0), yBot = this.Y(wy1);
@@ -4656,7 +4692,7 @@ export class MapRenderer {
         // cannot win an on-screen label. Only exceptions can have drawn
         // cards and reference anchors there. Walk a hovered symbol's
         // ancestors if they meet the normal expansion gate.
-        if (!isException && !hoverAncestors?.has(global) && !viewportOverlap(geometry.bounds, detailView)) return null;
+        if (!isException && !hoverAncestors?.has(global) && !boundsOverlap(geometry.bounds, detailView)) return null;
         const row = decoded.raw.symbols[local];
         const kind = rowKind(row);
         const { bounds: [bx0, by0, bx1, by1], centroid } = geometry;
@@ -4746,9 +4782,9 @@ export class MapRenderer {
       // on it or its ancestors, and fell through to an empty-tap step-back
       // instead of selecting the symbol. Every card/tab label is purely
       // decorative for hit-testing -- the polygon underneath already
-      // carries the real data-k -- so both get pointer-events:none.
-      gLabels.appendChild(el("rect", { x: box[0], y: box[1], width: box[2], height: box[3], rx: 3, fill: "var(--chrome)", "fill-opacity": 0.92, stroke: "var(--dim)", "stroke-width": 0.6, "pointer-events": "none" }));
-      const text = el("text", { x: t.cx, y: t.y0 - 3, "text-anchor": "middle", "font-size": fs, "font-family": "IBM Plex Mono, monospace", fill: "var(--on)", "pointer-events": "none", "data-label-box": tw.toFixed(1), "data-symbol-card-label": "" });
+      // carries the real data-k. Both inherit pointer-events:none from gLabels.
+      gLabels.appendChild(el("rect", { x: box[0], y: box[1], width: box[2], height: box[3], rx: 3, fill: "var(--chrome)", "fill-opacity": 0.92, stroke: "var(--dim)", "stroke-width": 0.6, "paint-order": "normal" }));
+      const text = el("text", { x: t.cx, y: t.y0 - 3, "text-anchor": "middle", "font-size": fs, "font-family": "IBM Plex Mono, monospace", fill: "var(--on)", "data-label-box": tw.toFixed(1), "data-symbol-card-label": "" });
       text.textContent = t.name;
       gLabels.appendChild(text);
     }
@@ -4781,12 +4817,7 @@ export class MapRenderer {
         "font-family": "IBM Plex Mono, monospace",
         "font-weight": c.bold ? 700 : 500,
         fill: "var(--ink)",
-        "paint-order": "stroke",
         stroke: "var(--canvas)",
-        // See the file-tab label above: a symbol label sits right on top of
-        // its own card (usually at/near its centroid), so it must not
-        // intercept the tap meant for the card underneath.
-        "pointer-events": "none",
         // Issue #82 follow-up (round 2): lets check-view-stability.mjs's
         // checkSymbolCardsCarryLabelOrChild read back which symbol a
         // rendered label belongs to directly, the same way every card's
@@ -5050,7 +5081,7 @@ export class MapRenderer {
     reserveMarkers: boolean,
     desktopRoomDistricts: Set<number>,
     desktopRoomExceptions: Set<number>,
-    filesInView: ReadonlySet<number>,
+    fileInView: (file: number, district: number) => boolean,
     visible: ReadonlySet<number>,
   ) {
     const { doc, geo } = this.state!;
@@ -5090,10 +5121,8 @@ export class MapRenderer {
         fill: "var(--ink)",
         "fill-opacity": op,
         "font-family": "IBM Plex Mono, monospace",
-        "paint-order": "stroke",
         stroke: "var(--canvas)",
         "stroke-width": 3.2,
-        "stroke-linejoin": "round",
         "data-label-box": w.toFixed(1),
       });
       if (weight) t.setAttribute("font-weight", String(weight));
@@ -5196,9 +5225,8 @@ export class MapRenderer {
       let n = 0;
       for (const i of this.fileProminenceOrder) {
         if (n >= budget) break;
-        if (!filesInView.has(i) || !this.hasFileGeometry(i)) continue;
         const district = D_(doc, i);
-        if (this.unconnectedDistricts.has(district)) continue;
+        if (!fileInView(i, district) || this.unconnectedDistricts.has(district) || !this.hasFileGeometry(i)) continue;
         // Desktop/tablet file labels share the same district-room gate as
         // file marks, with only selected or import-linked files exempted.
         if (desktopLabels && geo !== "t" &&
@@ -5314,7 +5342,7 @@ export class MapRenderer {
   // file owns.
   private plot(g: SVGGElement, defs: SVGDefsElement, i: number, dim: ReadonlySet<number> | null, roomsOn: boolean) {
     const { doc, sel, selSym, layer } = this.state!;
-    const poly = doc.P![String(i)];
+    const poly = doc.P![i];
     const faded = !!(dim && !dim.has(i));
     let d = "M";
     let x0 = 1e9;
@@ -5382,7 +5410,7 @@ export class MapRenderer {
         ...(c.sm ? { "data-k": "s:" + i + ":" + idx } : {}),
       });
       if (c.sm) {
-        const t = el("title", {});
+        const t = el("title");
         t.textContent = `${c.sm[0]}  (${KIND[c.sm[1]]})\n${doc.F[i]}:${c.sm[2]}-${c.sm[3]}`;
         r.appendChild(t);
       }
@@ -6125,7 +6153,7 @@ export class MapRenderer {
       let exact: number | null = null;
       let near: number | null = null;
       for (const [d, box] of this.districtFootprintBounds) {
-        if (this.unconnectedDistricts.has(d) || !viewportOverlap(box, bounds)) continue;
+        if (this.unconnectedDistricts.has(d) || !boundsOverlap(box, bounds)) continue;
         let index = this.footprintIndexes.get(d);
         if (!index) {
           index = buildFootprintIndex(doc, this.districtFiles.get(d));
