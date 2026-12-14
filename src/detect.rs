@@ -299,15 +299,15 @@ fn detect_python(repo: &Path) -> Result<Option<SourceCandidate>> {
         }));
     }
 
-    // Last resort: no package layout recognised at all. Map the repository
-    // root directly rather than refusing -- silence is the failure mode
-    // this module exists to avoid -- but say plainly that it's a guess.
+    // No package layout was recognised. Report the root as a low-confidence candidate.
     Ok(Some(SourceCandidate {
         language: LanguageKind::Python,
         pkg: ".".to_owned(),
         confidence: Confidence::Low,
         file_count: total,
-        evidence: "no pyproject.toml/setup.py package match and no directory with __init__.py; mapping the repository root directly".to_owned(),
+        evidence: "no pyproject.toml/setup.py package match and no directory with __init__.py; \
+                   repository root needs explicit confirmation"
+            .to_owned(),
     }))
 }
 
@@ -920,9 +920,9 @@ fn detect_go(repo: &Path) -> Result<Option<SourceCandidate>> {
             pkg: ".".to_owned(),
             confidence: Confidence::Low,
             file_count: total,
-            evidence:
-                "no go.mod found anywhere in the repository; mapping the repository root directly"
-                    .to_owned(),
+            evidence: "no go.mod found anywhere in the repository; \
+                       repository root needs explicit confirmation"
+                .to_owned(),
         }));
     }
     let mut scored = mods;
@@ -1075,9 +1075,9 @@ fn detect_rust(repo: &Path) -> Result<Option<SourceCandidate>> {
             pkg: ".".to_owned(),
             confidence: Confidence::Low,
             file_count: total,
-            evidence:
-                "no Cargo.toml found anywhere in the repository; mapping the repository root directly"
-                    .to_owned(),
+            evidence: "no Cargo.toml found anywhere in the repository; \
+                       repository root needs explicit confirmation"
+                .to_owned(),
         }));
     }
     sort_pkg_counts(&mut scored);
@@ -1174,9 +1174,9 @@ fn detect_typescript(repo: &Path) -> Result<Option<SourceCandidate>> {
             pkg: ".".to_owned(),
             confidence: Confidence::Low,
             file_count: total,
-            evidence:
-                "no package.json+tsconfig.json pair found; mapping the repository root directly"
-                    .to_owned(),
+            evidence: "no package.json+tsconfig.json pair found; \
+                       repository root needs explicit confirmation"
+                .to_owned(),
         }));
     }
 
@@ -1445,6 +1445,24 @@ mod tests {
         let candidate = detect_python(dir.path()).unwrap().unwrap();
         assert_eq!(candidate.pkg, ".");
         assert_eq!(candidate.confidence, Confidence::Low);
+    }
+
+    #[test]
+    fn unmarked_sources_report_that_the_root_needs_confirmation() {
+        let dir = TempDir::new().unwrap();
+        for (file, language) in [
+            ("main.py", LanguageKind::Python),
+            ("main.go", LanguageKind::Go),
+            ("main.rs", LanguageKind::Rust),
+            ("main.ts", LanguageKind::TypeScript),
+        ] {
+            write(dir.path(), file, "");
+            let candidate = detect_language(dir.path(), language).unwrap().unwrap();
+            assert_eq!(candidate.confidence, Confidence::Low);
+            assert!(candidate
+                .evidence
+                .ends_with("repository root needs explicit confirmation"));
+        }
     }
 
     #[test]
@@ -1828,7 +1846,7 @@ mod tests {
         assert_eq!(candidate.confidence, Confidence::Low);
         assert_eq!(
             candidate.evidence,
-            "no package.json+tsconfig.json pair found; mapping the repository root directly"
+            "no package.json+tsconfig.json pair found; repository root needs explicit confirmation"
         );
     }
 

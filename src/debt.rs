@@ -1335,6 +1335,33 @@ fn edge_text(edge: &DebtEdge, files: Option<&[String]>) -> String {
     }
 }
 
+fn package_label(dir: &str) -> &str {
+    if dir.is_empty() {
+        "."
+    } else {
+        dir
+    }
+}
+
+fn cycle_package_scope(cycle: &DistrictCycle) -> String {
+    if !cycle.package_scope_measured {
+        return "package scope not measured".to_owned();
+    }
+    let packages = cycle
+        .packages
+        .iter()
+        .map(|dir| package_label(dir))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if cycle.crosses_package {
+        format!("crosses package: {packages}")
+    } else if packages.is_empty() {
+        "acyclic at package level".to_owned()
+    } else {
+        format!("within package: spans {packages}, acyclic at package level")
+    }
+}
+
 // The lens equivalent of a report: at most one area per finding kind (in
 // `KINDS` order, members sorted), one path per cycle and notes carrying the
 // measured values. A cycle path's closing
@@ -1379,16 +1406,7 @@ pub fn to_lens(report: &DebtReport, map: &MapDocument) -> Lens {
             .map(|&d| district_name(map, d))
             .collect();
         let first = &cycle.closing_edges[0].from;
-        let package_scope = if !cycle.package_scope_measured {
-            "package scope not measured".to_owned()
-        } else if cycle.crosses_package {
-            format!("crosses package: {}", cycle.packages.join(", "))
-        } else {
-            format!(
-                "within package: spans {}, acyclic at package level",
-                cycle.packages.join(", ")
-            )
-        };
+        let package_scope = cycle_package_scope(cycle);
         note(
             first,
             format!(
@@ -1761,16 +1779,7 @@ fn render_text_with_files(report: &DebtReport, files: Option<&[String]>) -> Stri
     }
     for c in &report.cycles {
         let ids: Vec<&str> = c.districts.iter().map(|d| d.name.as_str()).collect();
-        let scope = if !c.package_scope_measured {
-            "package scope not measured".to_owned()
-        } else if c.crosses_package {
-            format!("crosses package: {}", c.packages.join(", "))
-        } else {
-            format!(
-                "within package: spans {}, acyclic at package level",
-                c.packages.join(", ")
-            )
-        };
+        let scope = cycle_package_scope(c);
         let _ = writeln!(
             out,
             "cycle districts {} ({} cross-district edges; {scope})",
@@ -1782,8 +1791,8 @@ fn render_text_with_files(report: &DebtReport, files: Option<&[String]>) -> Stri
                 let _ = writeln!(
                     out,
                     "  package {} -> {} ({} file edges)",
-                    edge.from,
-                    edge.to,
+                    package_label(&edge.from),
+                    package_label(&edge.to),
                     edge.edges.len(),
                 );
                 for file_edge in &edge.edges {
@@ -3014,6 +3023,44 @@ mod tests {
             .notes
             .iter()
             .any(|note| note.text.contains("package scope not measured")));
+    }
+
+    #[test]
+    fn cycle_text_and_lens_show_root_packages_and_skip_empty_scope() {
+        for (roots, packages, scope) in [
+            (
+                json!([{"dir": "", "ecosystem": "cargo"}]),
+                vec![""],
+                "within package: spans ., acyclic at package level",
+            ),
+            (json!([]), vec![], "acyclic at package level"),
+        ] {
+            let map: MapDocument = serde_json::from_value(json!({
+                "repo": "cycle", "q": 0.0, "names": {"0": "a", "1": "b"}, "districts": {},
+                "F": ["a.rs", "b.rs"],
+                "N": [
+                    [0, 0.0, 0.0, 1, 0, 0, 0.0, 0.0, 0.0, 1.0, 1.0],
+                    [1, 1.0, 0.0, 1, 0, 0, 0.0, 0.0, 0.0, 1.0, 1.0]
+                ],
+                "E": [[0, 1], [1, 0]], "L": [], "S": {}, "U": {}, "roads": [], "lang": "rs",
+                "D": {"package_roots": roots}
+            }))
+            .unwrap();
+            let report = findings(&map);
+            assert_eq!(report.cycles[0].packages, packages);
+
+            let text = render_text(&report);
+            assert!(text.contains(scope), "{text}");
+            assert!(!text.contains("spans ,"), "{text}");
+            let lens = to_lens(&report, &map);
+            let note = lens
+                .notes
+                .iter()
+                .find(|note| note.text.starts_with("district cycle:"))
+                .unwrap();
+            assert!(note.text.ends_with(scope), "{}", note.text);
+            assert!(!note.text.contains("spans ,"), "{}", note.text);
+        }
     }
 
     #[test]

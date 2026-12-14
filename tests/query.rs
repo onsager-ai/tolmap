@@ -202,6 +202,10 @@ fn pinned_both_directions_keep_smaller_boundary_and_account_for_zero_limit() {
         assert_eq!(json["query"]["directions"]["out"]["total"], 1);
         if limit == 1 {
             let text = tolmap::query::text(&report);
+            assert!(text.starts_with(&format!("{}: 2 of 4 results (truncated)\n", s.map.repo)));
+            assert!(!text.contains("tolmap.query/v3"));
+            assert!(!text.contains("query={"));
+            assert!(text.contains("Lower bound over extracted imports"));
             assert!(text.contains("in: 1 of 3 results, 2 rows omitted; repeat with --limit 3"));
             assert!(text.contains("out: 1 of 1 results, 0 rows omitted; repeat with --limit 3"));
             assert_eq!(
@@ -268,6 +272,9 @@ fn overview_and_routes_on_pinned_maps() {
         assert!(
             matches!(&route.results[0], QueryResult::Step { path, .. } if path == &s.map.files[a])
         );
+        let text = tolmap::query::text(&route);
+        assert!(text.contains("file import path (imports)"));
+        assert!(!text.contains("Some("));
         let short = s.route(&s.map.files[a], &s.map.files[b], 1);
         assert_eq!(short.total, 2);
         assert!(short.truncated);
@@ -282,6 +289,7 @@ fn overview_and_routes_on_pinned_maps() {
                 ..
             }
         ));
+        assert!(tolmap::query::text(&same).contains("file import path (same-file)"));
         assert_eq!(s.route("missing", &s.map.files[a], 8).total, 0);
         assert!(serde_json::to_vec(&s.overview(8)).unwrap().len() < 2000);
     }
@@ -299,6 +307,7 @@ fn route_direction_and_no_route_use_lens_semantics() {
             ..
         }
     ));
+    assert!(tolmap::query::text(&route).contains("file import path (imported-by)"));
     let route = s.route(&s.map.files[0], &s.map.files[2], 8);
     assert!(matches!(
         route.query,
@@ -308,7 +317,12 @@ fn route_direction_and_no_route_use_lens_semantics() {
         }
     ));
     assert_eq!(route.total, 3);
-    assert_eq!(s.route(&s.map.files[0], &s.map.files[3], 8).total, 0);
+    assert!(tolmap::query::text(&route).contains("file import path (undirected)"));
+    let missing = s.route(&s.map.files[0], &s.map.files[3], 8);
+    assert_eq!(missing.total, 0);
+    let text = tolmap::query::text(&missing);
+    assert_eq!(text.matches("no import path found").count(), 1);
+    assert!(!text.contains("None"));
 }
 
 #[test]
