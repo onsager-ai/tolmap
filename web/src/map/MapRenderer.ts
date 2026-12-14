@@ -61,7 +61,7 @@ import { buildFootprintIndex, hitTestFootprint, type FootprintIndex } from "./fo
 import { changedDistricts, rankViewportDistricts, viewportOverlap, type Bounds, type DistrictViewport } from "./districtViewport";
 import { buildAdj, computeBlast, rankedNeighbours, type AdjMap, type RankedEdge, type Route } from "./graph";
 import { computeHubs, hubRingRadius, type HubSet } from "./hubs";
-import { LabelCollisionGrid } from "./labelCollisionGrid";
+import { LabelCollisionGrid, type LabelBox } from "./labelCollisionGrid";
 import { archivoLabelWidth, MAP_LABEL_FONT } from "./labelMetrics";
 import { assignNeighbourhoodShades, neighbourhoodCentroids } from "./neighbourhoods";
 import type { FolderLabel, PackageGrouping } from "./packageLayout";
@@ -2587,10 +2587,19 @@ export class MapRenderer {
     // A5: folder labels, then hub labels, then file labels -- the tail of
     // the old drawLabels(), now reusing the SAME `placed` list rather than a
     // fresh local one (see placeDistrictLabels's own call above for why).
-    const drawLabels = (chromeBoxes: ReadonlyArray<[number, number, number, number]>) => {
-      this.labelledDistricts.clear();
+    let placedDistrictBoxes: Array<[number, number, number, number]> = [];
+    const districtPlacementDependencies: LabelBox[] = [];
+    const drawLabels = (chromeBoxes: ReadonlyArray<[number, number, number, number]>, reuseDistricts = false) => {
       const placed = [...chromeBoxes, ...reservedMarkerBoxes, ...this.cardLabelBoxes];
-      this.placeDistrictLabels(districtLabelLayer, alwaysDrawn, islandFadeFloorZf, islandExceptionDistricts, placed, desktopLabels, reserveMarkers);
+      if (reuseDistricts) {
+        placed.push(...placedDistrictBoxes);
+      } else {
+        this.labelledDistricts.clear();
+        districtPlacementDependencies.length = 0;
+        const start = placed.length;
+        this.placeDistrictLabels(districtLabelLayer, alwaysDrawn, islandFadeFloorZf, islandExceptionDistricts, placed, desktopLabels, reserveMarkers, districtPlacementDependencies);
+        placedDistrictBoxes = placed.slice(start);
+      }
       // Keep lower-priority labels clear of symbol hit targets as well as
       // the card text, while district names only reserve the card text.
       for (const [x0, y0, x1, y1] of this.cardedFileBBox.values()) placed.push([x0, y0, x1 - x0, y1 - y0]);
@@ -2663,17 +2672,67 @@ export class MapRenderer {
     if (!state.lens && !state.lensComparison) {
       const groups = [districtLabelLayer, contentLabels, symbolRefs];
       if (symbolCards) groups.unshift(symbolCards);
+      let prevChromeBoxes = reservedChromeBoxes;
+      let prevCardLabelBoxes = this.cardLabelBoxes;
+      let prevCardedFileBBox = this.cardedFileBBox;
+      let prevHoverKey = this.hoverKey;
+      let prevOverviewDistricts = this.overviewDistricts;
+      const equalBox = (a: LabelBox, b: LabelBox) =>
+        a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
+      const equalBoxes = (a: readonly LabelBox[], b: readonly LabelBox[]) =>
+        a === b || (a.length === b.length && a.every((box, i) => equalBox(box, b[i])));
       const redraw = symbolCards && filesNeedingCards.length ? () => {
         const chromeBoxes = this.chromeBoxes();
-        for (const group of groups) {
+        const changedGroups = [symbolCards, symbolRefs];
+        const clearGroup = (group: SVGGElement) => {
           if (this.HOVER) this.indexHoverKeys(group, true);
           group.replaceChildren();
-        }
+        };
+        clearGroup(symbolCards);
+        if (this.HOVER) this.indexHoverKeys(symbolRefs, true);
         drawCards(symbolCards, chromeBoxes);
-        drawLabels(chromeBoxes);
         this.renderSymbolRefs(selHSym);
+
+        const cardLabelsUnchanged = equalBoxes(prevCardLabelBoxes, this.cardLabelBoxes);
+        let districtLabelsUnchanged = equalBoxes(prevChromeBoxes, chromeBoxes) &&
+          prevHoverKey === this.hoverKey && prevOverviewDistricts === this.overviewDistricts;
+        if (districtLabelsUnchanged && !cardLabelsUnchanged) {
+          // Adding blockers can only eliminate candidates. The greedy
+          // choices survive if every previous blocker and chosen spot does.
+          const current = new Set(this.cardLabelBoxes.map(box => box.join(",")));
+          districtLabelsUnchanged = prevCardLabelBoxes.every(box => current.has(box.join(",")));
+          if (districtLabelsUnchanged) {
+            const previous = new Set(prevCardLabelBoxes.map(box => box.join(",")));
+            const grid = new LabelCollisionGrid();
+            for (const box of placedDistrictBoxes) grid.add(box);
+            for (const box of districtPlacementDependencies) grid.add(box);
+            districtLabelsUnchanged = this.cardLabelBoxes.every(box => previous.has(box.join(",")) || !grid.overlaps(box));
+          }
+        }
+        const contentLabelsUnchanged = districtLabelsUnchanged && cardLabelsUnchanged &&
+          this.cardedFileBBox.size === prevCardedFileBBox.size &&
+          [...this.cardedFileBBox].every(([file, box]) => {
+            const prev = prevCardedFileBBox.get(file);
+            return prev !== undefined && equalBox(box, prev);
+          });
+
+        if (!districtLabelsUnchanged) {
+          clearGroup(districtLabelLayer);
+          changedGroups.push(districtLabelLayer);
+        }
+        if (!contentLabelsUnchanged) {
+          clearGroup(contentLabels);
+          changedGroups.push(contentLabels);
+          drawLabels(chromeBoxes, districtLabelsUnchanged);
+        }
+        prevChromeBoxes = chromeBoxes;
+        prevCardLabelBoxes = this.cardLabelBoxes;
+        prevCardedFileBBox = this.cardedFileBBox;
+        prevHoverKey = this.hoverKey;
+        prevOverviewDistricts = this.overviewDistricts;
+
         if (this.HOVER) {
-          for (const group of groups) this.indexHoverKeys(group);
+          for (const group of changedGroups) this.indexHoverKeys(group);
           this.clearImportPreview();
           if (this.hoverKey) this.reapplyHover();
         }
@@ -2938,8 +2997,7 @@ export class MapRenderer {
       const midY = cy - nameHeight / 2;
       if (!inside(cx, midY)) return false;
       const left = inside(cx - nameWidth / 4, midY);
-      const right = inside(cx + nameWidth / 4, midY);
-      return fit === 2 ? left && right : left || right;
+      return fit === 2 ? left && inside(cx + nameWidth / 4, midY) : left || inside(cx + nameWidth / 4, midY);
     };
     const subtitleFits = (cx: number, cy: number, fit: Fit) => {
       if (!subtitle) return false;
@@ -2948,18 +3006,32 @@ export class MapRenderer {
       if ((reserveMarkers && !onScreen(bx, by, subtitleWidth, subtitleHeight)) || hits(bx, by, subtitleWidth, subtitleHeight)) return false;
       return fit === 0 || inside(cx, by + subtitleHeight / 2);
     };
-    const columns = [0.5, 0.35, 0.65, 0.2, 0.8, 0.08, 0.92];
-    const grid = (rows: number[]): Array<[number, number]> => {
-      const out: Array<[number, number]> = [];
-      for (const row of rows) for (const column of columns) {
-        out.push([this.X(wx0 + (wx1 - wx0) * column), this.Y(wy0 + (wy1 - wy0) * row)]);
+    type Spot = { at: [number, number]; subtitle: boolean };
+    let spot: Spot | null = null;
+    const tryPoint = (cx: number, cy: number, fit: Fit): boolean => {
+      if (!nameFits(cx, cy, fit)) return false;
+      const withSubtitle = subtitleFits(cx, cy, fit);
+      if (!subtitle || withSubtitle) {
+        spot = { at: [cx, cy], subtitle: withSubtitle };
+        return true;
       }
-      return out;
+      spot ??= { at: [cx, cy], subtitle: false };
+      return false;
     };
-    const centroid: [number, number] = [this.X(doc.districts[String(d)].c[0]), this.Y(doc.districts[String(d)].c[1])];
-    const tiers: Array<{ points: Array<[number, number]>; fit: Fit }> = isIsland
-      ? [{ points: [centroid, ...grid(isSelected ? [0.16, 0.3, 0.04, 0.42, 0.56, 0.72, 0.88] : [0.16, 0.3, 0.04, 0.42])], fit: 2 }]
-      : [{ points: grid([0.16, 0.24, 0.08, 0.32, 0.4]), fit: 2 }, { points: [centroid, ...grid([0.5, 0.6, 0.7, 0.8, 0.9])], fit: 2 }];
+    const [cx, cy] = doc.districts[String(d)].c;
+    const columns = [0.5, 0.35, 0.65, 0.2, 0.8, 0.08, 0.92];
+    const scanGrid = (rows: number[], fit: Fit) => {
+      for (const row of rows) {
+        const py = this.Y(wy0 + (wy1 - wy0) * row);
+        for (const column of columns) {
+          if (tryPoint(this.X(wx0 + (wx1 - wx0) * column), py, fit)) return true;
+        }
+      }
+      // A name-only spot also wins this tier, after checking every point
+      // for a spot that fits the subtitle.
+      return spot !== null;
+    };
+    const sx0 = this.X(wx0), sx1 = this.X(wx1), sy0 = this.Y(wy0), sy1 = this.Y(wy1);
     // Tier 3: a fine grid over a mainland district wholly on screen (the
     // overview case, where file-count priority between neighbours is what
     // the reader sees). Up to 20 rows, top first, each row centre-out,
@@ -2968,75 +3040,84 @@ export class MapRenderer {
     // hub rings and its neighbours' names; the coarse rows above missed the
     // gap a person can see. Kept to wholly visible districts so zooming in
     // does not add district names in the lower part of the view.
-    const sx0 = this.X(wx0), sx1 = this.X(wx1), sy0 = this.Y(wy0), sy1 = this.Y(wy1);
-    if (!isIsland && sx0 >= 0 && sy0 >= 0 && sx1 <= this.VW && sy1 <= this.VH &&
-        sx1 - sx0 >= nameWidth / 4 && sy1 > sy0) {
-      const fine: Array<[number, number]> = [];
+    const scanFineGrid = (fit: Fit) => {
+      const eligible = !isIsland && sx0 >= 0 && sy0 >= 0 && sx1 <= this.VW && sy1 <= this.VH &&
+        sx1 - sx0 >= nameWidth / 4 && sy1 > sy0;
+      if (!eligible) return false;
       const rowCount = Math.min(20, Math.max(1, Math.floor((sy1 - sy0) / 6)));
       const columnOrder = [4, 3, 5, 2, 6, 1, 7, 0, 8];
       for (let row = 0; row < rowCount; row++) {
         const py = sy0 + ((sy1 - sy0) * (row + 0.5)) / rowCount;
-        for (const column of columnOrder) fine.push([sx0 + ((sx1 - sx0) * (column + 0.5)) / columnOrder.length, py + nameHeight / 2]);
+        for (const column of columnOrder) {
+          const px = sx0 + ((sx1 - sx0) * (column + 0.5)) / columnOrder.length;
+          if (tryPoint(px, py + nameHeight / 2, fit)) return true;
+        }
       }
-      tiers.push({ points: fine, fit: 1 });
-    }
-    if (isSelected) {
+      return spot !== null;
+    };
+    const visibleGrid = () => {
       const vx0 = Math.max(0, sx0);
       const vx1 = Math.min(this.VW, sx1);
       const vy0 = Math.max(0, sy0);
       const vy1 = Math.min(this.VH, sy1);
-      if (vx1 > vx0 && vy1 > vy0) {
-        const n = 9;
-        const visible: Array<{ at: [number, number]; distance: number; index: number }> = [];
-        for (let row = 0; row < n; row++) for (let column = 0; column < n; column++) {
-          const px = vx0 + ((vx1 - vx0) * (column + 0.5)) / n;
-          const py = vy0 + ((vy1 - vy0) * (row + 0.5)) / n;
-          visible.push({ at: [px, py + nameHeight / 2], distance: Math.hypot(px - (vx0 + vx1) / 2, py - (vy0 + vy1) / 2), index: visible.length });
-        }
-        visible.sort((a, b) => a.distance - b.distance || a.index - b.index);
-        tiers.push({ points: visible.map(({ at }) => at), fit: 2 });
+      const visible: Array<{ at: [number, number]; distance: number; index: number }> = [];
+      if (vx1 <= vx0 || vy1 <= vy0) return visible;
+      const n = 9;
+      for (let row = 0; row < n; row++) for (let column = 0; column < n; column++) {
+        const px = vx0 + ((vx1 - vx0) * (column + 0.5)) / n;
+        const py = vy0 + ((vy1 - vy0) * (row + 0.5)) / n;
+        visible.push({ at: [px, py + nameHeight / 2], distance: Math.hypot(px - (vx0 + vx1) / 2, py - (vy0 + vy1) / 2), index: visible.length });
       }
-    }
-    const pick = (points: Array<[number, number]>, fit: Fit): { at: [number, number]; subtitle: boolean } | null => {
-      let nameOnly: { at: [number, number]; subtitle: boolean } | null = null;
-      for (const [cx, cy] of points) {
-        if (!nameFits(cx, cy, fit)) continue;
-        if (!subtitle) return { at: [cx, cy], subtitle: false };
-        if (subtitleFits(cx, cy, fit)) return { at: [cx, cy], subtitle: true };
-        nameOnly ??= { at: [cx, cy], subtitle: false };
-      }
-      return nameOnly;
+      return visible.sort((a, b) => a.distance - b.distance || a.index - b.index);
     };
-    for (const { points, fit } of tiers) {
-      const spot = pick(points, fit);
-      if (spot) return spot;
-    }
-    if (isSelected) for (const { points } of tiers) {
-      const spot = pick(points, 0);
-      if (spot) return spot;
-    }
-    return null;
+    let visible: ReturnType<typeof visibleGrid> | undefined;
+    const search = (fit: 0 | 2) => {
+      if (isIsland) {
+        if (tryPoint(this.X(cx), this.Y(cy), fit) ||
+            scanGrid(isSelected ? [0.16, 0.3, 0.04, 0.42, 0.56, 0.72, 0.88] : [0.16, 0.3, 0.04, 0.42], fit)) return;
+      } else {
+        if (scanGrid([0.16, 0.24, 0.08, 0.32, 0.4], fit) ||
+            tryPoint(this.X(cx), this.Y(cy), fit) ||
+            scanGrid([0.5, 0.6, 0.7, 0.8, 0.9], fit) ||
+            scanFineGrid(fit === 2 ? 1 : 0)) return;
+      }
+      if (!isSelected) return;
+      visible ??= visibleGrid();
+      for (const { at: [px, py] } of visible) {
+        if (tryPoint(px, py, fit)) return;
+      }
+    };
+    search(2);
+    if (isSelected && !spot) search(0);
+    return spot;
   }
 
   /** Phone labels keep their mainland-first order and center anchors. Every
    * profile reserves live chrome, hub rings and symbol-card labels
    * first (paint()); desktop/tablet then place selected and hovered districts
    * before the descending file-count/id remainder. */
-  private placeDistrictLabels(g: SVGGElement, alwaysDrawn: Set<number>, islandFadeFloorZf: number, islandExceptionDistricts: Set<number>, placed: Array<[number, number, number, number]>, desktopLabels: boolean, reserveMarkers: boolean) {
+  private placeDistrictLabels(g: SVGGElement, alwaysDrawn: Set<number>, islandFadeFloorZf: number, islandExceptionDistricts: Set<number>, placed: Array<[number, number, number, number]>, desktopLabels: boolean, reserveMarkers: boolean, placementDependencies: LabelBox[]) {
     const { doc, geo } = this.state!;
-    const hits = (x: number, y: number, w: number, h: number) =>
-      placed.some((r) => !(x + w < r[0] || x > r[0] + r[2] || y + h < r[1] || y > r[1] + r[3]));
+    const grid = new LabelCollisionGrid();
+    for (const box of placed) grid.add(box);
+    const hits = (x: number, y: number, w: number, h: number) => grid.overlaps([x, y, w, h]);
     // docs/UX.md §8.1: district names and their subtitles are UI text, in
     // Archivo, and measured with Archivo's own advance widths
     // (labelMetrics.ts) -- not the old `length * size * 0.62`, which was
     // IBM Plex Mono's advance and over- or under-reserved a proportional
     // face depending on the letters.
-    const put = (x: number, y: number, txt: string, size: number, op: number, weight?: number, dk?: number, mono = false) => {
+    const put = (x: number, y: number, txt: string, size: number, op: number, weight?: number, dk?: number, mono = false, chosen = false) => {
       const w = mono ? txt.length * size * 0.62 : archivoLabelWidth(txt, size, weight ?? 400);
       const h = size * 1.25;
-      if (reserveMarkers && (x - w / 2 < 0 || x + w / 2 > this.VW || y - h < 0 || y > this.VH)) return false;
-      if (hits(x - w / 2, y - h, w, h)) return false;
-      placed.push([x - w / 2, y - h, w, h]);
+      const box: [number, number, number, number] = [x - w / 2, y - h, w, h];
+      if ((reserveMarkers && (box[0] < 0 || x + w / 2 > this.VW || box[1] < 0 || y > this.VH)) || grid.overlaps(box)) {
+        // The search and final clipping tests use different arithmetic.
+        // A chosen spot omitted at the edge still affects placement.
+        if (chosen) placementDependencies.push(box);
+        return false;
+      }
+      placed.push(box);
+      grid.add(box);
       const t = el("text", {
         x: x.toFixed(1),
         y: y.toFixed(1),
@@ -3168,10 +3249,19 @@ export class MapRenderer {
       let labelPlaced = false;
       let desktopSubtitleAllowed = false;
       if (desktopLabels && geo !== "t") {
+        if (reserveMarkers && !isSelected && (x < 0 || x > this.VW || y < 0 || y > this.VH)) {
+          const bounds = this.districtWorldBounds.get(+d);
+          if (!bounds) continue;
+          const [wx0, wy0, wx1, wy1] = bounds;
+          // X and Y increase with the positive camera scale. With both
+          // the bounds and centroid offscreen, no tier can fit a name.
+          if (this.X(wx1) < 0 || this.X(wx0) > this.VW ||
+              this.Y(wy1) < 0 || this.Y(wy0) > this.VH) continue;
+        }
         const spot = this.desktopDistrictLabelSpot(+d, doc.names[d], labelSize, isIsland, isSelected, hits, reserveMarkers);
         if (spot) {
           [x, labelY] = spot.at;
-          labelPlaced = put(x, labelY, doc.names[d], labelSize, (isIsland ? 0.5 : 0.82) * iFade, isIsland ? 500 : 600, +d);
+          labelPlaced = put(x, labelY, doc.names[d], labelSize, (isIsland ? 0.5 : 0.82) * iFade, isIsland ? 500 : 600, +d, false, true);
           desktopSubtitleAllowed = labelPlaced && spot.subtitle;
         }
       } else if (desktopLabels) {
@@ -3186,7 +3276,7 @@ export class MapRenderer {
         });
         if (candidate) {
           [x, labelY] = candidate;
-          labelPlaced = put(x, labelY, doc.names[d], labelSize, (isIsland ? 0.5 : 0.82) * iFade, isIsland ? 500 : 600, +d);
+          labelPlaced = put(x, labelY, doc.names[d], labelSize, (isIsland ? 0.5 : 0.82) * iFade, isIsland ? 500 : 600, +d, false, true);
         }
         desktopSubtitleAllowed = labelPlaced;
       } else {
@@ -3220,11 +3310,20 @@ export class MapRenderer {
         // the district, then over its visible part, then unconstrained by
         // the outline), still through the same reserved boxes.
         if (!candidate && isSelected && geo !== "t") {
-          candidate = this.desktopDistrictLabelSpot(+d, doc.names[d], labelSize, isIsland, true, hits, true)?.at;
+          const spot = this.desktopDistrictLabelSpot(+d, doc.names[d], labelSize, isIsland, true, hits, true);
+          candidate = spot?.at;
+          // The desktop search prefers a spot with subtitle clearance even
+          // when the phone only uses the name.
+          if (spot?.subtitle) {
+            const [cx, cy] = spot.at;
+            const w = `${doc.districts[d].size} files`.length * MIN_LABEL_PX * 0.62;
+            const h = MIN_LABEL_PX * 1.25;
+            placementDependencies.push([cx - w / 2, cy + SUBTITLE_OFFSET_PX - h, w, h]);
+          }
         }
         if (candidate) {
           [x, labelY] = candidate;
-          labelPlaced = put(x, labelY, doc.names[d], labelSize, (isIsland ? 0.5 : 0.82) * iFade, isIsland ? 500 : 600, +d);
+          labelPlaced = put(x, labelY, doc.names[d], labelSize, (isIsland ? 0.5 : 0.82) * iFade, isIsland ? 500 : 600, +d, false, true);
         }
       }
       // Issue's scope item 2: a "+N files" badge once #49's budget is
@@ -3248,7 +3347,7 @@ export class MapRenderer {
       if (labelPlaced) this.labelledDistricts.add(+d);
       const hidden = !desktopLabels && labelPlaced && !this.hasFootprints ? this.hiddenFileCount(+d, alwaysDrawn) : 0;
       if (desktopLabels && labelPlaced && desktopSubtitleAllowed && !isIsland) {
-        put(x, labelY + SUBTITLE_OFFSET_PX, `${doc.districts[d].size} files`, MIN_LABEL_PX, 0.45, undefined, +d, true);
+        put(x, labelY + SUBTITLE_OFFSET_PX, `${doc.districts[d].size} files`, MIN_LABEL_PX, 0.45, undefined, +d, true, geo !== "t");
       } else if (hidden > 0) {
         // 12 px (was 8.5/9.5) and a 16 px line below the name (was 10/13):
         // a 12 px line's box is 15 px tall, so the old offsets would have put
