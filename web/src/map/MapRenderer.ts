@@ -646,7 +646,7 @@ export class MapRenderer {
   // per polygon under the SAME "d:N" key (and its label carries it too), so
   // highlighting only the event target used to light up one polygon of a
   // district while leaving the rest of it dark. keyElements (below) is
-  // rebuilt once per paint(); this is just the current key's slice of it.
+  // built on demand after paint(); this is just the current key's slice of it.
   private hoverEls: Element[] = [];
   private hoverCard: HoverCard;
   private hoverImportG: SVGGElement | null = null;
@@ -658,14 +658,10 @@ export class MapRenderer {
   // on the corpus's large repos) on every hover.
   private outAdj: AdjMap = new Map();
   private inAdj: AdjMap = new Map();
-  // data-k -> every element carrying it, rebuilt once per paint() (one
-  // querySelectorAll + one loop over exactly what paint() just drew, not a
-  // per-pointermove DOM query) -- see hoverMove()/reapplyHover() and the
-  // multi-polygon-district fix above. Also what a persistent SELECTION's
-  // own re-ring/re-line logic would use if it ever needed to look an
-  // element back up by key (it doesn't today: selection drawing happens
-  // inline during the SAME paint() that built this map).
+  // data-k -> every element carrying it. The first lookup after paint()
+  // indexes the SVG, and later lookups reuse the map.
   private keyElements: Map<string, Element[]> = new Map();
+  private keyElementsDirty = false;
   // Selection's ranked/capped neighbour list (map/graph.ts's
   // rankedNeighbours), cached by `sel` so a paint() NOT triggered by a
   // selection change (a layer switch, a resize, a repo-unrelated
@@ -747,6 +743,7 @@ export class MapRenderer {
     this.clearOverviewDistrictHighlight();
     if (this.HOVER) this.clearHover();
     this.keyElements.clear();
+    this.keyElementsDirty = false;
     this.svg.textContent = "";
     this.detailLayer = null;
     this.paintedSymbolDetail = null;
@@ -1418,6 +1415,7 @@ export class MapRenderer {
       this.clearOverviewDistrictHighlight();
       if (this.detailLayer) this.detailLayer.textContent = "";
       this.keyElements.clear();
+      this.keyElementsDirty = this.HOVER;
       this.paintedSymbolDetail = null;
       this.finishOverviewFit(nk);
       this.reportGlideViewport(nk, ntx, nty);
@@ -2665,17 +2663,9 @@ export class MapRenderer {
     this.drawLensComparison(detail, zf0, districtLabelLayer);
     this.drawLens(detail, zf0, districtLabelLayer);
 
-    // key -> every element carrying it, rebuilt fresh this paint (one
-    // querySelectorAll over exactly what was just drawn, one loop -- see
-    // keyElements' own field comment for why this is a map lookup per
-    // hover change rather than a DOM query per pointermove, and how it
-    // fixes a multi-polygon district only highlighting the one polygon the
-    // pointer happened to land on). Skipped entirely off the hover-capable
-    // profile: touch never reads this map, and the traversal isn't free on
-    // the largest maps.
     if (this.HOVER) {
       this.keyElements.clear();
-      this.indexHoverKeys(svg);
+      this.keyElementsDirty = true;
     }
 
     // "Re-apply it after any paint if the pointer is still over the same
@@ -2684,9 +2674,7 @@ export class MapRenderer {
     // import-preview overlay, satisfying that feature's own "clear ... on
     // any paint" requirement for free -- it's a child of `svg`, same as
     // everything else paint() wipes). Re-find the new elements for the SAME
-    // key (from the map just rebuilt above) and re-toggle the class; this
-    // is not a repaint of its own, just one more DOM read/write on the
-    // paint that already happened.
+    // key and re-toggle the class on the newly drawn elements.
     if (this.HOVER && this.hoverKey) this.reapplyHover();
     this.applyOverviewDistrictHighlight();
     // Comparison outlines only decorate geometry that passed the existing
@@ -2730,12 +2718,13 @@ export class MapRenderer {
       const redraw = symbolCards && filesNeedingCards.length ? () => {
         const chromeBoxes = this.chromeBoxes();
         const changedGroups = [symbolCards, symbolRefs];
+        const updateHoverKeys = this.HOVER && !this.keyElementsDirty;
         const clearGroup = (group: SVGGElement) => {
-          if (this.HOVER) this.indexHoverKeys(group, true);
+          if (updateHoverKeys) this.indexHoverKeys(group, true);
           group.replaceChildren();
         };
         clearGroup(symbolCards);
-        if (this.HOVER) this.indexHoverKeys(symbolRefs, true);
+        if (updateHoverKeys) this.indexHoverKeys(symbolRefs, true);
         drawCards(symbolCards, chromeBoxes);
         this.renderSymbolRefs(selHSym);
 
@@ -2777,8 +2766,10 @@ export class MapRenderer {
         prevHoverKey = this.hoverKey;
         prevOverviewDistricts = this.overviewDistricts;
 
-        if (this.HOVER) {
+        if (updateHoverKeys) {
           for (const group of changedGroups) this.indexHoverKeys(group);
+        }
+        if (this.HOVER) {
           this.clearImportPreview();
           if (this.hoverKey) this.reapplyHover();
         }
@@ -2790,6 +2781,13 @@ export class MapRenderer {
         redraw,
       };
     }
+  }
+
+  private ensureHoverKeys() {
+    if (!this.HOVER || !this.keyElementsDirty) return;
+    this.keyElementsDirty = false;
+    this.keyElements.clear();
+    this.indexHoverKeys(this.svg);
   }
 
   private indexHoverKeys(root: SVGElement, remove = false) {
@@ -5440,6 +5438,7 @@ export class MapRenderer {
     }
     const key = this.resolveKey(e.target as Element, e.clientX, e.clientY);
     if (key !== this.hoverKey) this.setHover(key);
+    if (key) this.ensureHoverKeys();
     this.hoverCard.positionCard(e.clientX, e.clientY, e.target as Element, this.keyElements);
   }
 
@@ -5465,6 +5464,7 @@ export class MapRenderer {
     this.clearImportPreview();
     const previousKey = this.hoverKey;
     this.hoverKey = key;
+    if (key) this.ensureHoverKeys();
     this.hoverEls = key ? (this.keyElements.get(key) ?? []) : [];
     const symbol = key?.startsWith("hs:") ? this.symLocalByGlobal.get(Number(key.slice(3))) : undefined;
     this.hoverSymbolDocument = symbol?.decoded.raw;
@@ -5521,10 +5521,8 @@ export class MapRenderer {
     }
   }
 
-  /** Re-finds every element for the CURRENT hoverKey after a real paint() --
-   * the one paint() itself was already told to call (its own comment), now
-   * from the FRESH keyElements map that SAME paint() just rebuilt (paint()
-   * calls this after rebuilding it). Refresh a symbol card when its
+  /** Re-finds every element for the current hoverKey after a paint or
+   * symbol detail redraw. Refresh a symbol card when its
    * document changes so the reference counts follow the arriving edges.
    * The import-preview overlay was already wiped as a side effect of
    * `svg.textContent = ""` -- re-arm its timer too, the same as a fresh
@@ -5536,6 +5534,7 @@ export class MapRenderer {
       this.applyOverviewDistrictHighlight();
       return;
     }
+    this.ensureHoverKeys();
     this.hoverEls = this.keyElements.get(this.hoverKey) ?? [];
     if (this.hoverKey.startsWith("hs:")) {
       const raw = this.symLocalByGlobal.get(Number(this.hoverKey.slice(3)))?.decoded.raw;
@@ -5598,6 +5597,7 @@ export class MapRenderer {
   private applyOverviewDistrictHighlight() {
     this.clearOverviewDistrictHighlight();
     if (!this.overviewDistricts) return;
+    this.ensureHoverKeys();
     for (const [key, elements] of this.keyElements) {
       if (!key.startsWith("d:")) continue;
       const district = Number(key.slice(2));
@@ -6063,6 +6063,7 @@ export class MapRenderer {
       }
       if (content) {
         this.hoverCard.showCard(content);
+        this.ensureHoverKeys();
         this.hoverCard.positionCard(e.clientX, e.clientY, e.target as Element, this.keyElements);
       }
       return;
