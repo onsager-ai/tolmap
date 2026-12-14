@@ -69,7 +69,7 @@ import { HoverCard, cardLines, hoverContent, type HoverCardContent } from "./hov
 import { GestureRecognizer, PAN_DISMISS_PX, QUIET_AFTER_GESTURE_MS, type GestureEvent, type GestureEventType, type GestureIntent } from "./gestures";
 import { pinchTransform, type PinchAnchor } from "./pinch";
 import { RenderGate } from "./renderGate";
-import { StreamingRender } from "./streamingRender";
+import { isStreamingUpdate, StreamingRender } from "./streamingRender";
 import { aggregateDistrictFlows, buildRoadGeom, buildRoadPlan, districtRadius, planRoad, roadEnds, type DistrictFlow, type RoadEnds, type RoadPlan } from "./roads";
 import { aggregateCrossDistrictFlows, aggregateIntraDistrictFlows, selectCrossDistrictPairs, selectStreetPairs, type CrossFlow, type StreetFlow } from "./streets";
 import { compactMap, hasDesktopMapLabels, layoutProfile } from "./layoutProfile";
@@ -1207,6 +1207,7 @@ export class MapRenderer {
 
   private applyRender(state: MapRenderState, indexes?: ReadonlyMap<number, DistrictIndex>) {
     const previous = this.state;
+    const { maxLoc, maxCh, maxCx } = this;
     if (previous?.doc !== state.doc || previous?.pieces !== state.pieces) {
       if (state.pieces && previous?.pieces?.base === state.pieces.base) {
         this.syncDocumentPieces(state.doc, previous?.pieces, state.pieces, indexes);
@@ -1221,7 +1222,12 @@ export class MapRenderer {
     // whatever gesture-settling work was pending so it can't fire moments
     // later against a state this paint() has already superseded.
     this.cancelPendingGestureWork();
-    if (!this.updateSymbolDetail(previous, state) && !this.updateOverviewSelection(previous, state)) this.draw();
+    // A newly loaded maximum can resize or recolor files in other districts.
+    const sameFileScale = this.maxLoc === maxLoc &&
+      (state.layer !== "c" || this.maxCh === maxCh) &&
+      (state.layer !== "x" || this.maxCx === maxCx);
+    if (!this.updateSymbolDetail(previous, state) && !this.updateOverviewSelection(previous, state) &&
+        !(sameFileScale && this.keepPaintedPieces(previous, state))) this.draw();
     const pending = this.pendingLensStep;
     if (pending && state.districtSymbols.get(pending.target.district)?.files.includes(pending.target.file)) {
       this.pendingLensStep = null;
@@ -1230,6 +1236,57 @@ export class MapRenderer {
       const still = this.animId != null || (Math.abs(this.k - k) <= 1e-9 * k && Math.abs(this.tx - tx) < 0.5 && Math.abs(this.ty - ty) < 0.5);
       if (still) this.frameLensStep(pending.target, pending.hop);
     }
+  }
+
+  private keepPaintedPieces(previous: MapRenderState | null, state: MapRenderState): boolean {
+    const before = previous?.pieces;
+    const after = state.pieces;
+    const detail = this.detailLayer;
+    if (!previous || !before || !after || before === after || before.base !== after.base ||
+        compactMap(this.mapBoxW, this.mapBoxH) || !isStreamingUpdate(previous, state) ||
+        this.previewing || this.k !== this.drawnK || this.tx !== this.drawnTx || this.ty !== this.drawnTy ||
+        !detail || !this.svg.isConnected || !this.svg.contains(detail) || this.reservedChromeBoxes === null ||
+        state.geo === "t" || state.lens || state.lensComparison || state.impactFiles?.length ||
+        state.impactDistricts?.length) return false;
+
+    const changed = new Set(changedDistricts(before.districts, after.districts));
+    for (const d of before.loaded) if (!after.loaded.has(d)) changed.add(d);
+    for (const d of after.loaded) if (!before.loaded.has(d)) changed.add(d);
+    const detailView = this.worldViewport(32);
+    const selected = state.sel != null && state.doc.N[state.sel] ? D_(state.doc, state.sel) : null;
+    for (const d of changed) {
+      const bounds = this.districtWorldBounds.get(d);
+      if (!bounds || viewportOverlap(bounds, detailView) || this.visibleDistricts.has(d) ||
+          d === state.selD || d === this.centerDistrict || d === selected) return false;
+    }
+
+    // Streets and link endpoints can change on screen when a remote piece changes.
+    const zoom = this.k / this.fitScale();
+    const outlinesOnly = this.outlinesOnly(zoom);
+    if (state.route || state.folderFiles || state.selHSym != null || this.hoverImportG ||
+        this.hoverKey?.startsWith("hs:") || (!outlinesOnly && state.selD != null) ||
+        (state.sel != null && (previous.doc !== state.doc || before.adjacency !== after.adjacency))) return false;
+
+    // Landmarks bypass district culling. Hub rings and folder labels can
+    // also enter the viewport independently of their district's outline.
+    if (!outlinesOnly && [...this.landmarkFiles].some(i => changed.has(D_(after.base, i)))) return false;
+    for (const { i, fi } of this.hubSet.hubs) {
+      if (!changed.has(D_(after.base, i))) continue;
+      const view = this.worldViewport(hubRingRadius(fi, this.hubSet.maxFi, false) + 20);
+      for (const doc of [previous.doc, state.doc]) {
+        if (!doc.N[i]) continue;
+        const [x, y] = fileXY(doc, state.geo, i);
+        if (viewportOverlap([x, y, x, y], view)) return false;
+      }
+    }
+    if (!outlinesOnly && zoom > 1 && previous.folderLabels !== state.folderLabels &&
+        [previous.folderLabels, state.folderLabels].some(labels => labels.some(({ district, x, y, worldSide }) =>
+          changed.has(district) && worldSide * this.k >= Math.min(this.VW, this.VH) * 0.25 &&
+          viewportOverlap([x, y, x, y], detailView)))) return false;
+
+    // Card and label redraws read the current document through this.state.
+    return previous.districtSymbols === state.districtSymbols ||
+      this.updatePaintedSymbolDetail(previous.districtSymbols);
   }
 
   // ---------- viewport ----------
@@ -2685,6 +2742,7 @@ export class MapRenderer {
         redraw,
       };
     }
+    if (!compactMap(this.mapBoxW, this.mapBoxH)) this.streaming.notePaint();
   }
 
   private indexHoverKeys(root: SVGElement, remove = false) {

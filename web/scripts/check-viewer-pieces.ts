@@ -580,10 +580,11 @@ try {
 let pendingStreamTimer: (() => void) | undefined;
 const performanceDescriptor = Object.getOwnPropertyDescriptor(globalThis, "performance")!;
 let timestamp = 0;
+let expectedStreamDelay = 80;
 try {
   Object.defineProperty(globalThis, "performance", { value: { now: () => timestamp }, configurable: true });
   globalThis.setTimeout = ((fn: () => void, delay: number) => {
-    assert.equal(delay, 80, "streaming paints are spaced 80 ms apart");
+    assert.equal(delay, expectedStreamDelay, "streaming waits out the rest of the 80 ms window");
     assert.equal(pendingStreamTimer, undefined, "arrivals share the same timer");
     pendingStreamTimer = fn;
     return 1;
@@ -620,6 +621,33 @@ try {
   runFrame();
   streaming.cancel();
   assert.equal(frames.size, 0, "cancelling after preparation removes the paint frame");
+
+  const desktop = new StreamingRender();
+  const desktopPaints: string[] = [];
+  timestamp = 200;
+  desktop.notePaint();
+  timestamp = 220;
+  expectedStreamDelay = 60;
+  desktop.schedule(() => desktopPaints.push("first arrival"));
+  timestamp = 235;
+  desktop.schedule(() => desktopPaints.push("second arrival"));
+  timestamp = 250;
+  desktop.schedule(() => desktopPaints.push("third arrival"));
+  assert.equal(frames.size, 0, "a recent desktop paint holds the next wave");
+  assert.deepEqual(desktopPaints, []);
+  const runDesktopTimer = pendingStreamTimer as (() => void) | undefined;
+  assert.ok(runDesktopTimer);
+  pendingStreamTimer = undefined;
+  timestamp = 280;
+  runDesktopTimer();
+  runFrame();
+  assert.deepEqual(desktopPaints, ["third arrival"], "the desktop wave flushes only its latest update");
+
+  desktop.notePaint();
+  desktop.schedule(() => desktopPaints.push("settled"), true);
+  assert.equal(pendingStreamTimer, undefined, "gesture release bypasses the delay after a stamped paint");
+  runFrame();
+  assert.deepEqual(desktopPaints, ["third arrival", "settled"]);
 } finally {
   streaming.cancel();
   globalThis.setTimeout = nativeSetTimeout;
@@ -693,6 +721,9 @@ const caches = renderer as unknown as {
   fitScale(): number;
   clearPreview(): void;
   detailLayer: SVGGElement | null;
+  visibleDistricts: ReadonlySet<number>;
+  centerDistrict: number | null;
+  mapBoxW: number;
   symbolCardOrder: number[];
   k: number;
   tx: number;
@@ -1194,6 +1225,74 @@ try {
   if (documentDescriptor) Object.defineProperty(globalThis, "document", documentDescriptor);
   else Reflect.deleteProperty(globalThis, "document");
 }
+
+const desktopArrival = { ...afterStreaming, doc: arrived.doc };
+const offscreenBounds: Bounds = [1100, 0, 1200, 10];
+const piecePaintBaseline = (previous: MapRenderState) => {
+  renderer.loadDocument(previous.doc, previous.pieces);
+  renderer.render(previous);
+  Object.assign(caches, {
+    k: 1, tx: 0, ty: 0, drawnK: 1, drawnTx: 0, drawnTy: 0,
+    fitScale: () => 0.5,
+    mapBoxW: 1000, mapBoxH: 700, visibleDistricts: new Set([0]), centerDistrict: 0,
+    detailLayer: mountedDetail, reservedChromeBoxes: [],
+  });
+  fakeSvg.firstChild = mountedDetail;
+  caches.districtWorldBounds.set(1, offscreenBounds);
+  return painted.length;
+};
+
+const beforeArrival = piecePaintBaseline(beforeStreaming);
+renderer.render(desktopArrival);
+assert.equal(painted.length, beforeArrival, "an offscreen arrival reuses the desktop paint");
+assert.equal(caches.state, desktopArrival);
+assert.deepEqual(caches.districtFiles.get(1), [1], "the skipped paint still installs indexes");
+assert.deepEqual(caches.outAdj.get(1), [0], "the skipped paint still updates adjacency");
+renderer.render(beforeStreaming);
+assert.equal(painted.length, beforeArrival, "an offscreen eviction also reuses the desktop paint");
+assert.equal(caches.state, beforeStreaming);
+assert.equal(caches.districtFiles.has(1), false, "the skipped paint still removes evicted indexes");
+
+const membershipOnly = { ...desktopArrival, pieces: { ...desktopArrival.pieces!, loaded: new Set([0]) } };
+const largeOffscreenFile = file(1, 1100, "large.ts");
+largeOffscreenFile.node[3] = 123;
+const largeOffscreenArrival = state([pieceA, { ...pieceB, files: { 1: largeOffscreenFile } }]);
+const withSymbolArrival = { ...desktopArrival, districtSymbols: withNeighbor.districtSymbols };
+const beforeSymbolArrival = piecePaintBaseline(beforeStreaming);
+caches.paintedSymbolDetail = paintedWithCards;
+renderer.render(withSymbolArrival);
+assert.equal(caches.symLocalByGlobal.get(20)?.decoded.raw, neighborCard, "a skipped piece paint still applies symbol updates");
+assert.equal(painted.length, beforeSymbolArrival);
+
+const drawCases: Array<[string, MapRenderState, MapRenderState, () => void]> = [
+  ["a district inside the 32 px detail margin", beforeStreaming, desktopArrival,
+    () => { caches.districtWorldBounds.set(1, [1031, 0, 1040, 10]); }],
+  ["a visible district", beforeStreaming, desktopArrival, () => { caches.visibleDistricts = new Set([0, 1]); }],
+  ["the center district", beforeStreaming, desktopArrival, () => { caches.centerDistrict = 1; }],
+  ["a district with missing bounds", beforeStreaming, desktopArrival, () => { caches.districtWorldBounds.delete(1); }],
+  ["a larger offscreen file changes the dot scale", beforeStreaming, {
+    ...desktopArrival, doc: largeOffscreenArrival.doc, pieces: largeOffscreenArrival.pieces,
+  }, noop],
+  ["a changed camera", beforeStreaming, desktopArrival, () => { caches.tx = 1; }],
+  ["a compact viewport", beforeStreaming, desktopArrival, () => { caches.mapBoxW = 390; }],
+  ["a district selection", { ...beforeStreaming, selD: 1 }, { ...desktopArrival, selD: 1 }, noop],
+  ["a selected file", { ...desktopArrival, sel: 1 }, { ...membershipOnly, sel: 1 }, noop],
+  ["a visible membership-only eviction", desktopArrival, membershipOnly, () => { caches.visibleDistricts = new Set([0, 1]); }],
+  ["treemap mode", { ...beforeStreaming, geo: "t" }, { ...desktopArrival, geo: "t" }, noop],
+  ["a mode change", beforeStreaming, { ...desktopArrival, geo: "p" }, noop],
+  ["an unavailable symbol redraw", beforeStreaming, withSymbolArrival, () => { caches.paintedSymbolDetail = null; }],
+];
+for (const [reason, previous, next, changePaint] of drawCases) {
+  const beforePaint = piecePaintBaseline(previous);
+  changePaint();
+  renderer.render(next);
+  assert.equal(painted.length, beforePaint + 1, reason);
+}
+
+const beforeMembership = piecePaintBaseline(desktopArrival);
+renderer.render(membershipOnly);
+assert.equal(painted.length, beforeMembership, "offscreen membership-only changes also skip paint");
+assert.equal(caches.state.pieces?.loaded.has(1), false);
 
 const empty = state([]);
 renderer.loadDocument(empty.doc, empty.pieces);

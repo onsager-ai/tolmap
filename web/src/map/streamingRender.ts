@@ -20,6 +20,10 @@ export class StreamingRender {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private frame: number | undefined;
 
+  notePaint(now = performance.now()) {
+    this.lastRender = now;
+  }
+
   schedule(render: () => void, settling = false, prepare?: () => boolean) {
     this.pending = render;
     if (this.timer !== undefined || this.frame !== undefined) return;
