@@ -124,17 +124,23 @@ assert.deepEqual([...retainDistricts(districtIds, { ...view, protected: new Set(
   "explicit pins and the centre are kept even when they fill the viewport's budget");
 assert.deepEqual([...retainDistricts(districtIds, { ...view, protected: new Set(), visible: new Set([3]) })], [7, 3],
   "the most recent offscreen district can fill the spare slot");
-assert.deepEqual([...retainDistricts(districtIds, { ...view, limit: 3 })], [0, 1, 6, 7, 2, 3, 4, 5],
+assert.deepEqual([...retainDistricts(districtIds, { ...view, limit: 6 })], [0, 1, 6, 7, 2, 3, 4, 5],
   "desktop keeps all visible districts");
 assert.deepEqual([...retainDistricts(new Set([1, 2, 3]), { ...view, protected: new Set(), overview: true })], []);
 
-const smallDesktop = { ...view, visible: new Set([0, 4, 7]), protected: new Set([1, 4, 99]), limit: 3 };
+const smallDesktop = { ...view, visible: new Set([0, 4, 7]), protected: new Set([1, 4, 99]), limit: 6 };
 const smallDesktopIds = new Set([0, 1, 9, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14]);
 assert.deepEqual([...retainDistricts(smallDesktopIds, smallDesktop)], [1, 5, 6, 8, 10, 11, 12, 13, 14, 0, 4, 7],
   "desktop with four protected pieces keeps a twelve-piece cap and evicts the oldest unpinned pieces");
 
 const visibleDesktopIds = Array.from({ length: 15 }, (_, id) => id);
-const largeDesktop = { ...view, visible: new Set(visibleDesktopIds), protected: new Set<number>(), limit: 3 };
+const largeDesktop = { ...view, visible: new Set(visibleDesktopIds), protected: new Set<number>(), limit: 6 };
+const batchView = { ...largeDesktop, candidates: visibleDesktopIds };
+const settledCenter = new Set([3]);
+assert.deepEqual([...viewportRequests(batchView, settledCenter, settledCenter)], [3, 0, 1, 2, 4, 5, 6],
+  "desktop admits six unloaded districts when more are visible");
+assert.deepEqual([...viewportRequests({ ...batchView, limit: 2 }, settledCenter, settledCenter)], [3, 0, 1],
+  "compact admits two unloaded districts after the center settles");
 const boundaryIds = [15, 16, 17, 18];
 assert.deepEqual([...retainDistricts(new Set([...visibleDesktopIds, ...boundaryIds]), largeDesktop)],
   [...boundaryIds, ...visibleDesktopIds], "desktop keeps all four boundary districts warm after zooming in");
@@ -694,6 +700,8 @@ const caches = renderer as unknown as {
   clearPreview(): void;
   detailLayer: SVGGElement | null;
   symbolCardOrder: number[];
+  mapBoxW: number;
+  mapBoxH: number;
   k: number;
   tx: number;
   ty: number;
@@ -727,6 +735,13 @@ caches.reportDistrictViewport([0, 0, 8, 8], new Set([0]), new Set(), 2, true, tr
 assert.equal(reportedViewports.at(-1)?.centerDistrict, 0);
 caches.reportDistrictViewport([6, 6, 24, 24], new Set([0, 1]), new Set(), 2, true, true);
 assert.equal(reportedViewports.at(-1)?.centerDistrict, null, "bounds overlap alone cannot choose a center district");
+const { mapBoxW, mapBoxH } = caches;
+caches.mapBoxW = 1440;
+caches.mapBoxH = 900;
+caches.reportDistrictViewport([6, 6, 24, 24], new Set([0, 1]), new Set(), 2, true, true);
+assert.equal(reportedViewports.at(-1)?.limit, 6, "desktop reports a six-piece batch limit");
+caches.mapBoxW = mapBoxW;
+caches.mapBoxH = mapBoxH;
 const initialScale = caches.k;
 caches.k = 2;
 const compactView: Bounds = [0, 0, 15, 8];
@@ -734,7 +749,7 @@ const compactVisible = new Set([0, 1]);
 caches.state.pieces!.loaded.delete(0);
 caches.reportDistrictViewport(compactView, compactVisible, new Set(), 2, true, false);
 const centerView = reportedViewports.at(-1)!;
-assert.equal(centerView.limit, 2);
+assert.equal(centerView.limit, 2, "compact reports a two-piece batch limit");
 assert.deepEqual([...viewportRequests(centerView, new Set(), new Set())], [0], "only the center is requested first");
 caches.state.pieces!.loaded.add(0);
 caches.reportDistrictViewport(compactView, compactVisible, new Set(), 2, true, false);

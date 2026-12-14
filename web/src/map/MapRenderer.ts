@@ -2798,7 +2798,8 @@ export class MapRenderer {
     k = this.k, state = this.state!,
   ) {
     if (this.gestures.active || this.wheelActive || this.animId != null) return;
-    const limit = compactMap(this.mapBoxW, this.mapBoxH) ? 2 : 3;
+    // Larger desktop batches reduce request waves in views with many visible districts.
+    const limit = compactMap(this.mapBoxW, this.mapBoxH) ? 2 : 6;
     const overview = zf <= 1.2 && noSelection && pinned.size === 0;
     const camera = `${view.join(",")}|${k}|${zf}|${limit}`;
     const cx = (view[0] + view[2]) / 2;
