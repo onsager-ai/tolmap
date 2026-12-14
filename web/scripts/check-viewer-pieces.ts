@@ -12,7 +12,7 @@ import { MapRenderer, worldRingPath, type MapRenderState } from "../src/map/MapR
 import { LabelCollisionGrid, type LabelBox } from "../src/map/labelCollisionGrid";
 import { openMapInFrames } from "../src/map/openMapInFrames";
 import type { RenderGate } from "../src/map/renderGate";
-import { decodeDistrictSymbols, externalReferences, type DecodedDistrictSymbols } from "../src/map/symbolCards";
+import { contoursBounds, decodeDistrictSymbols, externalReferences, ringBounds, ringCentroid, type DecodedDistrictSymbols } from "../src/map/symbolCards";
 import { ApiRequestError, getMapPiece, getServiceDistrictSymbols } from "../src/api/client";
 import { getLoadProgress } from "../src/api/loadProgress";
 import { terminateJsonWorker } from "../src/api/streaming";
@@ -148,9 +148,9 @@ assert.deepEqual([...retainDistricts(largeDesktopIds, { ...largeDesktop, protect
   "compact retention still keeps only the pin and centre even with a full desktop cache");
 
 const rootRings = [[1e11, 2e11, 1e11, -1e11, -2e11, 0], [1e11, 1e11, 1e10, 0]];
-const remoteRings = [[7e11, 8e11, -1e11, 0]];
-const headerRings = { 10: [[2e11, 3e11, 0, 1e11]] };
-const moduleRings = { 0: [[3e11, 4e11, 1e11, 1e11]] };
+const remoteRings = [[7e11 + 1, 8e11, -1e11, 0]];
+const headerRings = { 10: [[2e11, 3e11, 0, 1e11], [3e11, 3e11, 0, 1e11]] };
+const moduleRings = { 0: [[3e11, 4e11, 1e11, 1e11], [-2e11, 7e11, 1e11, 1e11]] };
 let ringReads = 0;
 const raw: DistrictSymbols = {
   district: 0, files: [0], symbol_indices: [10, 11, 20, 30, 40],
@@ -179,15 +179,51 @@ assert.equal(ringReads, 0, "symbol metadata and references need no geometry");
 const rootContours = decoded.cardContours(0);
 const remoteContours = decoded.cardContours(2);
 assert.deepEqual(rootContours, [[[1, 2], [2, 1], [0, 1]], [[1, 1], [1.1, 1]]]);
-assert.deepEqual(remoteContours, [[[7, 8], [6, 8]]]);
-assert.deepEqual(decoded.headerContours(0), [[[2, 3], [2, 4]]]);
-assert.deepEqual(decoded.moduleContours(0), [[[3, 4], [4, 5]]]);
+assert.deepEqual(remoteContours, [[[7.00000000001, 8], [6.00000000001, 8]]]);
+assert.deepEqual(decoded.headerContours(0), [[[2, 3], [2, 4]], [[3, 3], [3, 4]]]);
+assert.deepEqual(decoded.moduleContours(0), [[[3, 4], [4, 5]], [[-2, 7], [-1, 8]]]);
 assert.equal(decoded.cardContours(1), null);
 decoded.retainContourFiles(new Set([0]));
 assert.equal(decoded.cardContours(0), rootContours, "the next paint reuses geometry for retained files");
 const reloadedContours = decoded.cardContours(2);
 assert.notEqual(reloadedContours, remoteContours, "leaving the viewport drops decoded contours for that file");
 assert.deepEqual(reloadedContours, remoteContours);
+
+const rootGeometry = decoded.cardGeometry(0);
+assert.deepEqual(rootGeometry, {
+  bounds: ringBounds(rootContours![0]),
+  centroid: ringCentroid(rootContours![0]),
+  exteriorPath: "M1 2L2 1L0 1Z",
+}, "card paths encode only the exterior at world precision");
+const remoteGeometry = decoded.cardGeometry(2);
+assert.equal(remoteGeometry?.exteriorPath, worldRingPath(remoteContours![0]), "paths preserve packed coordinate precision");
+const headerPath = decoded.headerPath(0);
+assert.equal(headerPath, "M2 3L2 4Z M3 3L3 4Z", "headers render all rings");
+const moduleGeometry = decoded.moduleGeometry(0);
+assert.deepEqual(moduleGeometry, {
+  bounds: contoursBounds(decoded.moduleContours(0)!),
+  exteriorPath: "M3 4L4 5Z",
+}, "the module gate measures all rings while its path uses only the exterior");
+assert.equal(decoded.cardGeometry(1), null);
+assert.equal(decoded.headerPath(1), null);
+assert.equal(decoded.moduleGeometry(1), null);
+const cachedReads = ringReads;
+assert.equal(decoded.cardGeometry(1), null);
+assert.equal(decoded.headerPath(1), null);
+assert.equal(decoded.moduleGeometry(1), null);
+decoded.retainContourFiles(new Set([0]));
+assert.equal(decoded.cardGeometry(0), rootGeometry);
+assert.equal(decoded.headerPath(0), headerPath);
+assert.equal(decoded.moduleGeometry(0), moduleGeometry);
+assert.equal(ringReads, cachedReads, "cached geometry and cached misses skip the packed rings");
+assert.notEqual(decoded.cardGeometry(2), remoteGeometry, "evicting file 1 releases its card geometry");
+assert.equal(decoded.moduleGeometry(1), null);
+assert.equal(ringReads, cachedReads + 2, "a dropped file's missing module is read again");
+decoded.retainContourFiles(new Set([1]));
+assert.notEqual(decoded.cardGeometry(0), rootGeometry);
+assert.equal(decoded.headerPath(0), headerPath);
+assert.notEqual(decoded.moduleGeometry(0), moduleGeometry);
+assert.equal(ringReads, cachedReads + 5, "evicting file 0 reloads its card, header and module geometry");
 
 const firstCard: DistrictSymbols = {
   ...raw, files: [0], symbols: raw.symbols.slice(0, 2), symbol_indices: [10, 11], edges: [],
@@ -680,6 +716,8 @@ const caches = renderer as unknown as {
   footprintIndexes: Map<number, FootprintIndex>;
   footprintBatches: Map<number, unknown>;
   fileFootprintBounds: Map<number, Bounds>;
+  fileWorldPath: Map<number, string>;
+  getFileWorldPath: MapRenderer["getFileWorldPath"];
   neighbourhoodGutters: Map<number, string>;
   indexPiece(doc: MapDocument, piece: MapDistrictDetail): unknown;
   holdRenders(): void;
@@ -716,6 +754,7 @@ renderer.render(withA);
 assert.deepEqual(caches.fileProminenceOrder, [0], "only the first loaded district contributes file IDs");
 assert.equal(caches.districtBlobPaths.size, 0, "indexing the overview doesn't serialize its outlines");
 assert.equal(caches.footprintBatches.size, 0, "indexing a district doesn't serialize its parcels");
+assert.equal(caches.fileWorldPath.size, 0, "indexing a district doesn't serialize card-layer file outlines");
 assert.equal(caches.neighbourhoodGutters.size, 0, "indexing a district doesn't serialize its gutters");
 const batches = caches.getFootprintBatches(withA.doc, 0);
 assert.equal(caches.getFootprintBatches(withA.doc, 0), batches, "parcel batches are cached after the first draw");
@@ -885,10 +924,13 @@ caches.paintedSymbolDetail = null;
 caches.detailLayer = null;
 fakeSvg.firstChild = null;
 
+assert.equal(caches.getFileWorldPath(both.doc, 0), worldRingPath(both.doc.P![0]));
+assert.equal(caches.getFileWorldPath(both.doc, 1), worldRingPath(both.doc.P![1]));
 renderer.render(state([pieceB]));
 assert.equal(loads, 0, "district eviction does not reload the snapshot");
 assert.equal(caches.footprintIndexes.has(0), false);
 assert.equal(caches.footprintBatches.has(0), false);
+assert.deepEqual([...caches.fileWorldPath.keys()], [1], "district eviction drops only its own card-layer outlines");
 assert.equal(caches.symDecodedByDistrict.has(0), false);
 assert.equal(caches.loadedFilesByDistrict.has(0), false);
 assert.equal(caches.symFullAsked.has(0), false);
@@ -901,6 +943,7 @@ const nextSnapshot = state([pieceB]);
 nextSnapshot.pieces = { ...nextSnapshot.pieces!, base: { ...base } };
 renderer.render(nextSnapshot);
 assert.equal(loads, 1, "a different overview reloads snapshot caches");
+assert.equal(caches.fileWorldPath.size, 0, "a new snapshot clears the card-layer outlines");
 assert.equal(caches.symFullAsked.has(2), false);
 
 const wheelEvent = { preventDefault: noop, clientX: 150, clientY: 120, deltaY: -100 } as WheelEvent;
@@ -1243,6 +1286,7 @@ try {
     drawSymbolCardsPass: MapRenderer["drawSymbolCardsPass"];
     updatePaintedSymbolDetail(): boolean;
     hoverKey: string | null;
+    symScreenAnchor: Map<number, [number, number]>;
     cardLabelBoxes: [number, number, number, number][];
     cardedFileBBox: Map<number, [number, number, number, number]>;
   };
@@ -1282,7 +1326,8 @@ try {
 
     let cardBoxes: typeof layers.cardLabelBoxes = [];
     let fileBoxes: typeof layers.cardedFileBBox = new Map();
-    layers.drawSymbolCardsPass = () => {
+    layers.drawSymbolCardsPass = (_group, world) => {
+      assert.equal(world, "translate(0 0) scale(1)", "paint and detail redraw pass the world transform to the cards");
       layers.cardLabelBoxes = cardBoxes.map(box => [...box]);
       layers.cardedFileBBox = new Map([...fileBoxes].map(([file, box]) => [file, [...box] as typeof box]));
     };
@@ -1342,6 +1387,42 @@ try {
     assert.equal(layers.updatePaintedSymbolDetail(), true);
     assert.deepEqual(phoneDistricts.children.map(node => [node.textContent, node.getAttribute("x")]), [["A", "120.0"]],
       "a card blocking the phone fallback's undrawn subtitle changes its preferred name spot");
+
+    const cardSymbols: DistrictSymbols = {
+      ...raw,
+      symbols: [raw.symbols[0], [0, "n", 3, 2, 3, 10, 2, false]],
+      symbol_indices: [10, 11],
+      symbol_rings: [rootRings, [[4e11, 2e11, 2e11, 0, 0, 1e11, -2e11, 0]]],
+      edges: [],
+    };
+    Object.assign(caches, {
+      state: { ...districtState, selHSym: 10, districtSymbols: new Map([[0, cardSymbols]]) },
+      k: 40, tx: 10, ty: 20,
+    });
+    const cardLayer = new PaintNode();
+    const world = "translate(10 20) scale(40)";
+    originalCards.call(layers, cardLayer as unknown as SVGGElement, world, [0], 10, null, [], false);
+    const [paths, labels] = cardLayer.children;
+    assert.equal(paths.getAttribute("transform"), world);
+    assert.equal(labels.getAttribute("transform"), null);
+    const rootLabel = labels.children.find(node => node.getAttribute("data-label-for") === "10");
+    assert.equal(rootLabel?.getAttribute("x"), "50", "labels still use screen coordinates");
+    assert.deepEqual(layers.symScreenAnchor.get(10), [50, (4 / 3) * 40 + 20]);
+    const pathAttrs = (name: string, value: string) => {
+      const path = paths.children.find(node => node.getAttribute(name) === value);
+      assert.ok(path, `expected a path with ${name}=${value}`);
+      return ["d", "stroke-width", "stroke-dasharray"].map(attr => path.getAttribute(attr));
+    };
+    const exterior = "M1 2L2 1L0 1Z";
+    assert.deepEqual(pathAttrs("data-k", "hs:10"), [exterior, String(1.1 / 40), null]);
+    assert.deepEqual(pathAttrs("data-k", "hs:11"), ["M4 2L6 2L6 3L4 3Z", String(0.7 / 40), `${3 / 40} ${2 / 40}`]);
+    assert.deepEqual(pathAttrs("stroke", "var(--hot)"), [exterior, String(1.8 / 40), null]);
+    assert.deepEqual(pathAttrs("stroke", "var(--dim)"), ["M3 4L4 5Z", String(0.8 / 40), `${4 / 40} ${3 / 40}`]);
+    const outline = worldRingPath(districtState.doc.P![0]);
+    assert.equal(caches.fileWorldPath.get(0), outline, "drawing cards caches the file outline");
+    assert.deepEqual(pathAttrs("stroke-opacity", "0.55"), [outline, String(1.6 / 40), null]);
+    const header = paths.children.find(node => node.getAttribute("d") === headerPath);
+    assert.equal(header?.getAttribute("fill-rule"), "evenodd");
   } finally {
     layers.desktopDistrictLabelSpot = originalSpot;
     layers.drawSymbolCardsPass = originalCards;

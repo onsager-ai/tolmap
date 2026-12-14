@@ -76,7 +76,6 @@ import { compactMap, hasDesktopMapLabels, layoutProfile } from "./layoutProfile"
 import {
   ancestorsOf,
   cardFillRatio,
-  contoursBounds,
   decodeDistrictSymbols,
   fileCrossesSymbolGate,
   isBoldKind,
@@ -86,7 +85,6 @@ import {
   MODULE_FILL_RATIO,
   referenceLineWidth,
   ringBounds,
-  ringCentroid,
   rollInheritanceReferences,
   rollReferences,
   rowKind,
@@ -94,7 +92,6 @@ import {
   topN,
   type DecodedDistrictSymbols,
   type RolledInheritanceLink,
-  type WorldContours,
 } from "./symbolCards";
 
 declare global {
@@ -403,6 +400,7 @@ export class MapRenderer {
   private neighbourhoodGutters = new Map<number, string>();
   private footprintIndexes = new Map<number, FootprintIndex>();
   private fileFootprintBounds = new Map<number, Bounds>();
+  private fileWorldPath = new Map<number, string>();
   private districtFootprintBounds = new Map<number, Bounds>();
 
   // The 40px gate uses each file's footprint area. Raw and decoded symbol
@@ -766,6 +764,7 @@ export class MapRenderer {
     this.neighbourhoodGutters.clear();
     this.footprintIndexes.clear();
     this.fileFootprintBounds.clear();
+    this.fileWorldPath.clear();
     this.districtFootprintBounds.clear();
     this.fileFootprintArea.clear();
     this.symbolSource = null;
@@ -825,6 +824,7 @@ export class MapRenderer {
         delete this.fileBasenames[i];
         this.fileFootprintArea.delete(i);
         this.fileFootprintBounds.delete(i);
+        this.fileWorldPath.delete(i);
       }
       for (const id of this.districtNeighbourhoods.get(d) ?? []) {
         this.neighbourhoodShade.delete(id);
@@ -2415,7 +2415,7 @@ export class MapRenderer {
     // than a synthetic circle ever was, for every batched file at once).
     const symbolCards = FOOTPRINTS ? el("g", { "data-symbol-card-layer": "" }) : null;
     const drawCards = (group: SVGGElement, chromeBoxes: ReadonlyArray<[number, number, number, number]>) => this.drawSymbolCardsPass(
-      group, filesNeedingCards, selHSym, chromeBoxes, reservedMarkerBoxes, reserveMarkers,
+      group, world, filesNeedingCards, selHSym, chromeBoxes, reservedMarkerBoxes, reserveMarkers,
     );
     if (FOOTPRINTS && symbolCards) {
       const fills = el("g", { transform: world });
@@ -4299,6 +4299,16 @@ export class MapRenderer {
     this.callbacks.onNeedSymbols(district);
   }
 
+  private getFileWorldPath(doc: MapDocument, file: number): string | undefined {
+    const cached = this.fileWorldPath.get(file);
+    if (cached !== undefined) return cached;
+    const poly = doc.P?.[file];
+    if (!poly) return undefined;
+    const path = worldRingPath(poly);
+    this.fileWorldPath.set(file, path);
+    return path;
+  }
+
   /** The symbol-card layer for every file `filesNeedingCards` collected this
    * paint: module-level-code region, top-level symbol cards (recursing into
    * an expanded class's members), the file-name tab, and every label --
@@ -4313,7 +4323,7 @@ export class MapRenderer {
    * `reservedChrome` and `reservedMarkers` supply the shared placement
    * boxes; when `reserveMarkers` is true, a tab or name under chrome, on a
    * marker or past the map's edge is dropped (docs/UX.md §5, #195/#201/#203). */
-  private drawSymbolCardsPass(g: SVGGElement, filesNeedingCards: readonly number[], selHSym: number | null, reservedChrome: ReadonlyArray<[number, number, number, number]> | null, reservedMarkers: ReadonlyArray<[number, number, number, number]>, reserveMarkers: boolean) {
+  private drawSymbolCardsPass(g: SVGGElement, world: string, filesNeedingCards: readonly number[], selHSym: number | null, reservedChrome: ReadonlyArray<[number, number, number, number]> | null, reservedMarkers: ReadonlyArray<[number, number, number, number]>, reserveMarkers: boolean) {
     const { doc } = this.state!;
     this.refreshDecodedSymbols(this.state!.districtSymbols, filesNeedingCards);
     this.symVisible = new Set();
@@ -4344,7 +4354,7 @@ export class MapRenderer {
     // a case a pointer itself can never trigger).
     const hoverGlobal = this.hoverKey?.startsWith("hs:") ? Number(this.hoverKey.slice(3)) : null;
 
-    const gCards = el("g", {});
+    const gCards = el("g", { transform: world });
     g.appendChild(gCards);
     const gLabels = el("g", {});
     // Greedy label collision list, shared by file tabs and symbol labels
@@ -4402,7 +4412,7 @@ export class MapRenderer {
       global: number;
       depth: number;
       kind: number;
-      rings: WorldContours;
+      exteriorPath: string;
       area: number;
       centroid: [number, number];
       expanded: boolean;
@@ -4419,24 +4429,16 @@ export class MapRenderer {
     type LabelCandidate = { node: CardCandidate; depth: number; area: number; x: number; y: number; text: string; bold: boolean };
     const labelCandidates: LabelCandidate[] = [];
     const tabCandidates: Array<{ cx: number; y0: number; widthPx: number; name: string }> = [];
-    const fileEntries: Array<{ poly: NonNullable<MapDocument["P"]>[string] | undefined; roots: CardCandidate[] }> = [];
-
-    const toScreenRing = (ring: readonly (readonly [number, number])[]): string =>
-      ring.map(([x, y], n) => (n ? "L" : "M") + this.X(x).toFixed(1) + " " + this.Y(y).toFixed(1)).join("") + "Z";
-
-    const drawContourFill = (contours: WorldContours, attrs: Record<string, string | number>): SVGPathElement => {
-      const d = contours.map(toScreenRing).join(" ");
-      return el("path", { d, "fill-rule": "evenodd", ...attrs });
-    };
+    const fileEntries: Array<{ file: number; roots: CardCandidate[] }> = [];
 
     for (const i of filesNeedingCards) {
       const d = D_(doc, i);
       const decoded = this.symDecodedByDistrict.get(d);
       if (!decoded) continue; // requested above; degrades silently until it arrives
       const fileColor = this.tint(i);
-      const moduleContours = decoded.moduleContours(i);
-      if (moduleContours) {
-        const [mbx0, mby0, mbx1, mby1] = contoursBounds(moduleContours);
+      const mod = decoded.moduleGeometry(i);
+      if (mod) {
+        const [mbx0, mby0, mbx1, mby1] = mod.bounds;
         const moduleWidthPx = Math.abs(this.X(mbx1) - this.X(mbx0));
         const moduleHeightPx = Math.abs(this.Y(mby1) - this.Y(mby0));
         // Issue #82 follow-up: a module-level-code region follows the same
@@ -4449,11 +4451,13 @@ export class MapRenderer {
             // for display (module rings can carry one too, for the same
             // reason a card's can: a sibling card surrounded by this
             // region's own footprint).
-            drawContourFill([moduleContours[0]], {
+            el("path", {
+              d: mod.exteriorPath,
+              "fill-rule": "evenodd",
               fill: cardFill(fileColor, MODULE_FILL_RATIO),
               stroke: "var(--dim)",
-              "stroke-width": 0.8,
-              "stroke-dasharray": "4 3",
+              "stroke-width": 0.8 / this.k,
+              "stroke-dasharray": `${4 / this.k} ${3 / this.k}`,
               "pointer-events": "none",
             }),
           );
@@ -4479,13 +4483,12 @@ export class MapRenderer {
       // candidate for anything below, label-fit, escape valve or exception
       // alike.
       const collect = (local: number, depth: number): CardCandidate | null => {
-        const rings = decoded.cardContours(local);
-        if (!rings || rings.length === 0) return null;
+        const geometry = decoded.cardGeometry(local);
+        if (!geometry) return null;
         const global = decoded.raw.symbol_indices[local];
         const row = decoded.raw.symbols[local];
         const kind = rowKind(row);
-        const exterior = rings[0];
-        const [bx0, by0, bx1, by1] = ringBounds(exterior);
+        const { bounds: [bx0, by0, bx1, by1], centroid, exteriorPath } = geometry;
         const sx0 = this.X(bx0), sx1 = this.X(bx1), sy0 = this.Y(by0), sy1 = this.Y(by1);
         const widthPx = Math.abs(sx1 - sx0);
         const heightPx = Math.abs(sy1 - sy0);
@@ -4504,13 +4507,12 @@ export class MapRenderer {
             if (child) children.push(child);
           }
         }
-        const centroid = ringCentroid(exterior);
         const node: CardCandidate = {
           local,
           global,
           depth,
           kind,
-          rings,
+          exteriorPath,
           area: widthPx * heightPx,
           centroid,
           expanded,
@@ -4540,7 +4542,7 @@ export class MapRenderer {
         const root = collect(local, 0);
         if (root) roots.push(root);
       }
-      fileEntries.push({ poly, roots });
+      fileEntries.push({ file: i, roots });
     }
 
     // Labels: file tabs first (by width, widest first -- prototype), then
@@ -4659,21 +4661,21 @@ export class MapRenderer {
     // element is topmost at the tap point (native pointer-events/z-order),
     // so a tap where a hidden sibling WOULD have been now falls straight
     // through to the enclosing card underneath, same as any other point on
-    // it. The even-odd `rings` themselves are untouched -- this is a
-    // display-only change; the selection-ring overlay and hit-tested fill
-    // both key off `node.rings[0]` now, never the full array.
+    // it. The selection-ring overlay and hit-tested fill both use the
+    // cached exterior path.
     const paintOne = (node: CardCandidate) => {
       this.symVisible.add(node.global);
       this.symScreenAnchor.set(node.global, [this.X(node.centroid[0]), this.Y(node.centroid[1])]);
       const ratio = cardFillRatio(node.depth);
-      const exterior: WorldContours = [node.rings[0]];
       gCards.appendChild(
-        drawContourFill(exterior, {
+        el("path", {
+          d: node.exteriorPath,
+          "fill-rule": "evenodd",
           fill: cardFill(node.fileColor, ratio),
           stroke: "var(--ink)",
-          "stroke-width": node.kind === 0 ? 1.1 : 0.7,
+          "stroke-width": (node.kind === 0 ? 1.1 : 0.7) / this.k,
           "stroke-opacity": 0.45,
-          ...(isDashedKind(node.kind) ? { "stroke-dasharray": "3 2" } : {}),
+          ...(isDashedKind(node.kind) ? { "stroke-dasharray": `${3 / this.k} ${2 / this.k}` } : {}),
           class: "hit",
           "pointer-events": "all",
           "data-k": "hs:" + node.global,
@@ -4681,13 +4683,15 @@ export class MapRenderer {
         }),
       );
       if (this.state!.selHSym === node.global) {
-        gCards.appendChild(el("path", { d: toScreenRing(exterior[0]), fill: "none", stroke: "var(--hot)", "stroke-width": 1.8, "pointer-events": "none" }));
+        gCards.appendChild(el("path", { d: node.exteriorPath, fill: "none", stroke: "var(--hot)", "stroke-width": 1.8 / this.k, "pointer-events": "none" }));
       }
       if (node.expanded && node.memberCount > 0) {
-        const header = node.decoded.headerContours(node.local);
+        const header = node.decoded.headerPath(node.local);
         if (header) {
           gCards.appendChild(
-            drawContourFill(header, {
+            el("path", {
+              d: header,
+              "fill-rule": "evenodd",
               fill: cardFill(node.fileColor, Math.min(1, ratio + 0.15)),
               "pointer-events": "none",
             }),
@@ -4704,8 +4708,9 @@ export class MapRenderer {
     // every card this file drew, not just whichever happened to paint
     // before it under the old per-file interleaving.
     for (const entry of fileEntries) {
-      if (entry.poly) {
-        gCards.appendChild(el("path", { d: toScreenRing(entry.poly), fill: "none", stroke: "var(--ink)", "stroke-width": 1.6, "stroke-opacity": 0.55, "pointer-events": "none" }));
+      const path = this.getFileWorldPath(doc, entry.file);
+      if (path !== undefined) {
+        gCards.appendChild(el("path", { d: path, fill: "none", stroke: "var(--ink)", "stroke-width": 1.6 / this.k, "stroke-opacity": 0.55, "pointer-events": "none" }));
       }
     }
     g.appendChild(gLabels);
