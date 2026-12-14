@@ -1238,7 +1238,11 @@ try {
     children: PaintNode[] = [];
     parentNode: PaintNode | null = null;
     style = {};
-    classList = { add: noop, remove: noop };
+    classes = new Set<string>();
+    classList = {
+      add: (name: string) => this.classes.add(name),
+      remove: (name: string) => this.classes.delete(name),
+    };
     isConnected = true;
     clearCount = 0;
     indexCount = 0;
@@ -1265,23 +1269,23 @@ try {
     contains(node: PaintNode): boolean {
       return this === node || this.children.some(child => child.contains(node));
     }
+    private descendantsMatching(matches: (node: PaintNode) => boolean): PaintNode[] {
+      return this.children.flatMap(child => [
+        ...(matches(child) ? [child] : []),
+        ...child.descendantsMatching(matches),
+      ]);
+    }
     querySelectorAll(selector: string): PaintNode[] {
       if (selector === "[data-k]") {
         this.indexCount++;
-        return this.children.flatMap(child => [
-          ...(child.attributes.has("data-k") ? [child] : []),
-          ...child.querySelectorAll(selector),
-        ]);
+        return this.descendantsMatching(node => node.attributes.has("data-k"));
       }
       if (selector === "path[data-k],rect[data-k],circle[data-k]:not([data-hub-ring])") {
         const matches = (node: PaintNode) => node.attributes.has("data-k") && (
           node.tagName === "path" || node.tagName === "rect" ||
           (node.tagName === "circle" && !node.attributes.has("data-hub-ring"))
         );
-        return this.children.flatMap(child => [
-          ...(matches(child) ? [child] : []),
-          ...child.querySelectorAll(selector),
-        ]);
+        return this.descendantsMatching(matches);
       }
       assert.fail(`unexpected selector: ${selector}`);
     }
@@ -1398,6 +1402,10 @@ try {
     footprint: MapRenderer["footprint"];
     updatePaintedSymbolDetail(): boolean;
     hoverKey: string | null;
+    setHover(key: string | null): void;
+    reapplyHover(): void;
+    keyElements: ReadonlyMap<string, PaintNode[]>;
+    keyElementsDirty: boolean;
     symScreenAnchor: Map<number, [number, number]>;
     cardLabelBoxes: [number, number, number, number][];
     cardedFileBBox: Map<number, [number, number, number, number]>;
@@ -1438,8 +1446,11 @@ try {
 
     let cardBoxes: typeof layers.cardLabelBoxes = [];
     let fileBoxes: typeof layers.cardedFileBBox = new Map();
-    layers.drawSymbolCardsPass = (_group, world) => {
+    layers.drawSymbolCardsPass = (group, world) => {
       assert.equal(world, "translate(0 0) scale(1)", "paint and detail redraw pass the world transform to the cards");
+      const card = new PaintNode("path");
+      card.setAttribute("data-k", "hs:10");
+      (group as unknown as PaintNode).appendChild(card);
       layers.cardLabelBoxes = cardBoxes.map(box => [...box]);
       layers.cardedFileBBox = new Map([...fileBoxes].map(([file, box]) => [file, [...box] as typeof box]));
     };
@@ -1451,8 +1462,32 @@ try {
     assert.equal(subtitle.textContent, "3 files");
     const folders = () => content.children.flatMap(node => node.getAttribute("data-folder-label") ?? []);
     assert.deepEqual(folders(), ["far"], "the district subtitle reserves space before the folder pass");
+    assert.equal(root.indexCount, 0, "idle paint skips the full index scan");
+    assert.equal(layers.keyElementsDirty, true);
+    const groups = [cards, districts, content, refs];
+    const unindexedCard = cards.children[0];
+    caches.reservedChromeBoxes = [[0, 0, 1, 1]];
+    assert.equal(layers.updatePaintedSymbolDetail(), true);
+    assert.notEqual(cards.children[0], unindexedCard);
+    assert.notEqual(districts.children[0], name, "the redraw also replaces labels when chrome changes");
+    caches.reservedChromeBoxes = [];
+    assert.equal(layers.updatePaintedSymbolDetail(), true);
+    assert.deepEqual(groups.map(group => group.indexCount), [0, 0, 0, 0], "redraw skips group scans while the index is dirty");
+    assert.equal(root.indexCount, 0);
+    assert.equal(layers.keyElementsDirty, true);
+
+    layers.setHover("d:0");
+    assert.equal(root.indexCount, 1, "first pointer hover indexes the current SVG");
+    assert.equal(layers.keyElementsDirty, false);
+    const currentName = districts.children[0];
+    const currentSubtitle = districts.children[1];
+    assert.ok(layers.keyElements.get("d:0")?.includes(currentName));
+    assert.ok(currentName.classes.has("hovered"));
+    layers.reapplyHover();
+    assert.equal(root.indexCount, 1, "hover reuses the current index");
+    layers.setHover(null);
+
     const redrawLayers = (district: boolean, otherLabels: boolean, reason: string) => {
-      const groups = [cards, districts, content, refs];
       const counts = groups.map(group => [group.clearCount, group.indexCount]);
       assert.equal(layers.updatePaintedSymbolDetail(), true);
       for (const [i, group] of groups.entries()) {
@@ -1461,11 +1496,15 @@ try {
         assert.equal(group.indexCount > counts[i][1], changed, reason);
       }
     };
+    const indexedCard = cards.children[0];
     redrawLayers(false, false, "equal boxes leave both label layers and their hover index entries in place");
+    assert.deepEqual(layers.keyElements.get("hs:10"), [cards.children[0]], "redraw indexes the replacement card");
+    assert.notEqual(cards.children[0], indexedCard);
+    assert.equal(root.indexCount, 1, "redraw updates the existing index without a full scan");
     cardBoxes = [[450, 300, 20, 20]];
     redrawLayers(false, true, "adding a distant card only replaces content labels");
-    assert.equal(districts.children[0], name);
-    assert.equal(districts.children[1], subtitle);
+    assert.equal(districts.children[0], currentName);
+    assert.equal(districts.children[1], currentSubtitle);
     assert.deepEqual(folders(), [], "the content pass reserves both the retained district labels and the new card label");
     fileBoxes.set(0, [400, 300, 420, 320]);
     redrawLayers(false, true, "a changed carded-file hit box only replaces content labels");
@@ -1480,6 +1519,29 @@ try {
     redrawLayers(true, true, "changed pointer hover replaces both layers");
     renderer.highlightDistricts([0]);
     redrawLayers(true, true, "changed overview highlighting replaces both layers");
+
+    root.replaceChildren();
+    renderer.highlightDistricts(null);
+    layers.paint();
+    assert.equal(root.indexCount, 2, "paint rebuilds the index once to reapply active hover");
+    assert.equal(layers.keyElementsDirty, false);
+    const repaintedDistrict = layers.keyElements.get("d:0")?.[0];
+    assert.ok(repaintedDistrict?.classes.has("hovered"));
+    layers.reapplyHover();
+    assert.equal(root.indexCount, 2);
+
+    root.replaceChildren();
+    layers.setHover(null);
+    layers.paint();
+    assert.equal(root.indexCount, 2);
+    renderer.highlightDistricts([0]);
+    assert.equal(root.indexCount, 3, "the first overview highlight indexes the current SVG");
+    assert.equal(layers.keyElementsDirty, false);
+    const highlightedDistrict = layers.keyElements.get("d:0")?.[0];
+    assert.notEqual(highlightedDistrict, repaintedDistrict);
+    assert.ok(highlightedDistrict?.classes.has("hovered"));
+    renderer.highlightDistricts([0]);
+    assert.equal(root.indexCount, 3, "overview highlighting reuses the current index");
 
     root.replaceChildren();
     cardBoxes = [];
