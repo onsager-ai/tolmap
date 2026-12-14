@@ -4,7 +4,7 @@ import type { MapFileDetail } from "../../bindings/MapFileDetail";
 import type { LensTarget } from "../../bindings/LensTarget";
 import type { DistrictSymbols, MapDocument, NodeRow } from "../src/types";
 import { buildPiecePackageLayout } from "../src/map/packageLayout";
-import { rankViewportDistricts, retainDistricts, viewportRequests, type Bounds, type DistrictViewport } from "../src/map/districtViewport";
+import { boundsOverlap, rankViewportDistricts, retainDistricts, viewportOverlap, viewportRequests, type Bounds, type DistrictViewport } from "../src/map/districtViewport";
 import { buildFootprintIndex, hitTestFootprint, MAX_CELLS_PER_POLY, type FootprintIndex } from "../src/map/footprints";
 import { buildAdj, buildPieceAdjacency } from "../src/map/graph";
 import { districtColor, FI, LOC } from "../src/map/geometry";
@@ -12,7 +12,7 @@ import { MapRenderer, worldRingPath, type MapRenderState } from "../src/map/MapR
 import { LabelCollisionGrid, type LabelBox } from "../src/map/labelCollisionGrid";
 import { openMapInFrames } from "../src/map/openMapInFrames";
 import type { RenderGate } from "../src/map/renderGate";
-import { contoursBounds, decodeDistrictSymbols, externalReferences, ringBounds, ringCentroid, type DecodedDistrictSymbols } from "../src/map/symbolCards";
+import { contoursBounds, decodeDistrictSymbols, externalReferences, fileCrossesSymbolGate, ringBounds, ringCentroid, type DecodedDistrictSymbols } from "../src/map/symbolCards";
 import { ApiRequestError, getMapPiece, getServiceDistrictSymbols } from "../src/api/client";
 import { getLoadProgress } from "../src/api/loadProgress";
 import { terminateJsonWorker } from "../src/api/streaming";
@@ -23,6 +23,23 @@ import { scheduleSymbolCards, symbolCardKey, type SymbolCardDepth, type SymbolCa
 function rectangle([left, top, right, bottom]: Bounds): Array<[number, number]> {
   return [[left, top], [right, top], [right, bottom], [left, bottom]];
 }
+
+const overlapFixtures: Bounds[] = [
+  [0, 0, 4, 4], [1, 1, 2, 2], [3, 1, 5, 2], [5, 0, 6, 4],
+  [4, 0, 6, 4], [4, 4, 6, 6], [2, 0, 2, 4], [0, 2, 4, 2], [2, 2, 2, 2],
+];
+for (const a of overlapFixtures) for (const b of overlapFixtures) {
+  assert.equal(boundsOverlap(a, b), viewportOverlap(a, b) !== null, `overlap parity for ${a} and ${b}`);
+}
+
+for (const k of [0.125, 0.7, 1, 2, 2.3, 80]) {
+  const threshold = (40 / k) ** 2;
+  for (const area of [0, threshold * (1 - Number.EPSILON), threshold, threshold * (1 + Number.EPSILON)]) {
+    assert.equal(fileCrossesSymbolGate(Math.sqrt(area), k, false), area > 0 && Math.sqrt(area) * k >= 40);
+  }
+}
+assert.equal(fileCrossesSymbolGate(40, 1, false), true, "exactly 40 px passes the symbol gate");
+assert.equal(fileCrossesSymbolGate(0, 1, true), true, "a selected footprint bypasses the size gate");
 
 const base: MapDocument = {
   repo: "test/pieces", q: 0, lang: "typescript", names: { 0: "A", 1: "B" },
@@ -737,7 +754,8 @@ const caches = renderer as unknown as {
   repeatedBasenameGroups: ReadonlyMap<number, number>;
   anchor: MapRenderer["anchor"];
   footprintIndexes: Map<number, FootprintIndex>;
-  footprintBatches: Map<number, unknown>;
+  footprintBatches: Map<number, ReturnType<MapRenderer["getFootprintBatches"]>>;
+  filesForPaint: MapRenderer["filesForPaint"];
   fileFootprintBounds: Map<number, Bounds>;
   fileWorldPath: Map<number, string>;
   getFileWorldPath: MapRenderer["getFileWorldPath"];
@@ -1169,6 +1187,12 @@ assert.equal(caches.compareFileProminence(labelState.doc, 3, 1), 2);
 const labelOrder = caches.fileProminenceOrder;
 assert.deepEqual(labelOrder, labelIds.slice().sort((a, b) => caches.compareFileProminence(labelState.doc, a, b)),
   "the global order matches the existing score and file ID tie-break across districts");
+const visibleLabelFiles = caches.filesForPaint(labelState.doc, new Set([0]), new Set([6, 1]));
+assert.deepEqual(visibleLabelFiles, [0, 1, 2, 3, 4, 5, 6, 7, 8], "visible district files and exceptions interleave in file order");
+assert.equal(caches.filesForPaint(labelState.doc, new Set([0]), new Set([1, 6])), visibleLabelFiles,
+  "equal district and exception membership reuses the draw order");
+assert.deepEqual(caches.filesForPaint(labelState.doc, new Set([1, 0]), new Set([6])),
+  [0, 1, 2, 3, 4, 5, 6, 7, 8], "indexed districts with interleaved file IDs keep a single global order");
 
 Object.assign(caches, { state: labelState, k: 2, tx: 0, ty: 60, fitScale: () => 1, VW: 600, VH: 400, mapBoxW: 1280, mapBoxH: 720 });
 renderer.render({ ...labelState, pieces: { ...labelState.pieces!, districts: new Map(labelState.pieces!.districts) } });
@@ -1194,7 +1218,7 @@ Object.defineProperty(globalThis, "document", { configurable: true, value: {
 } });
 try {
   const placeLabels = (inView = new Set([...labelIds].reverse()), blockers: readonly LabelBox[] | LabelCollisionGrid = [[60, 40, 40, 20]]) => caches.placeContentLabels(
-    labelGroup, blockers, new Set(), 2, [], true, true, new Set([0]), new Set(), inView, new Set(),
+    labelGroup, blockers, new Set(), 2, [], true, true, new Set([0]), new Set(), i => inView.has(i), new Set(),
   );
   placeLabels();
   assert.deepEqual(placedFileLabels, [1, 4], "a collision leaves the basename available, a tie favors the lower file id, and later repeats are suppressed");
@@ -1229,6 +1253,8 @@ try {
   const evicted = state(parts.slice(1));
   caches.syncDocumentPieces(evicted.doc, labelState.pieces, evicted.pieces!);
   assert.equal(caches.repeatedBasenameGroups.size, 0, "eviction removes the repeated basename entries");
+  assert.deepEqual(caches.filesForPaint(evicted.doc, new Set([1, 0]), new Set([6])), [6],
+    "eviction invalidates the paint order even when the visible districts stay the same");
   const replacement = state([{ ...parts[0], files: { 1: labelFiles[1], 2: labelFiles[2] } }, ...parts.slice(1)]);
   caches.syncDocumentPieces(replacement.doc, evicted.pieces, replacement.pieces!);
   caches.state = replacement;
@@ -1276,17 +1302,31 @@ try {
   assert.deepEqual(drawBatches([30, 1, 31, 3]), [], "a disjoint district emits no paths");
   assert.equal(caches.footprintBatches.has(0), false, "a disjoint district skips batch construction");
   const cachedBatches = caches.getFootprintBatches(batchState.doc, 0);
+  const offscreenShade = cachedBatches[1];
+  const shadeParts = offscreenShade.parts;
+  offscreenShade.parts = new Proxy(shadeParts, {
+    get(target, key, receiver) {
+      assert.notEqual(key, Symbol.iterator, "a culled shade or fully contained shade never walks its parts");
+      return Reflect.get(target, key, receiver);
+    },
+  });
   assert.deepEqual(drawBatches([-4, 1, 21, 3]), cachedBatches.map(({ shade, path }) => [`0:${shade}`, path]),
-    "a contained district emits the cached paths verbatim");
+    "contained shades emit their cached paths verbatim");
+  assert.deepEqual(drawBatches([4.5, 1, 6, 3]), [["0:0", rings(5, 6)]], "a fully offscreen shade emits no path");
+  offscreenShade.parts = shadeParts;
   const edgeView: Bounds = [1, 1, 5, 3];
   assert.deepEqual(drawBatches(edgeView), [["0:0", rings(2, 3, 5, 6)], ["0:1", rings(1)]],
     "partial batches keep intersecting rings and the first file's shade order even when that file is offscreen");
-  assert.deepEqual(drawBatches([4.5, 1, 6, 3]), [["0:0", rings(5, 6)]], "a fully offscreen batch emits no path");
   assert.deepEqual(drawBatches(edgeView, [0], [3]), [["0:1", rings(1)], ["0:0", rings(2, 5, 6)]],
     "individual exclusions still set shade order while all remaining visible runs join cleanly");
+  assert.deepEqual(drawBatches([-4, 1, 21, 3], [0], [3]), [["0:1", rings(1)], ["0:0", rings(2, 4, 5, 6)]],
+    "containment bypasses viewport checks and still removes the individual files");
   caches.fileFootprintBounds.delete(4);
+  assert.deepEqual(drawBatches(edgeView), [["0:0", rings(2, 3, 5, 6)], ["0:1", rings(1)]],
+    "paint reads the cached part bounds even when the file lookup is unavailable");
+  caches.footprintBatches.delete(0);
   assert.deepEqual(drawBatches(edgeView), [["0:0", rings(2, 3, 4, 5, 6)], ["0:1", rings(1)]],
-    "a ring with missing bounds is kept");
+    "a ring without bounds at cache construction is kept");
 
   class PaintNode {
     attributes = new Map<string, string>();
@@ -1405,6 +1445,8 @@ try {
     const [halo, ink] = focused.children;
     assert.equal(focused.tagName, "g");
     assert.equal(focused.getAttribute("transform"), transform);
+    assert.equal(focused.getAttribute("stroke-linejoin"), "round");
+    assert.equal(focused.getAttribute("pointer-events"), "none");
     assert.equal(focused.children.length, 2, "focus culls the offscreen neighbourhood");
     assert.equal(halo.getAttribute("d"), path(near, edge));
     assert.equal(ink.getAttribute("d"), path(near, edge));
@@ -1413,6 +1455,7 @@ try {
     assert.equal(ink.getAttribute("stroke-width"), String(0.7 / 2));
     assert.equal(ink.getAttribute("stroke-opacity"), String(0.35 * 0.5));
     assert.equal(ink.getAttribute("data-k"), "n:0-0");
+    assert.equal(ink.getAttribute("pointer-events"), null, "the gutter inherits its pointer behavior");
     const mixed = drawGutters([0, 0, 14, 10], 0);
     assert.equal(mixed.length, 1, "focused and unfocused gutters share one world group");
     assert.deepEqual(mixed[0].children.map(node => node.getAttribute("data-k")), [null, "n:0-0", null, "n:0-1", null, null]);
@@ -1837,6 +1880,8 @@ try {
     assert.deepEqual(attrs(batchedPaths.children[6], ["fill", "stroke", "stroke-width", "stroke-opacity"]),
       ["none", "var(--ink)", "1.6", "0.55"]);
     assert.deepEqual(batchedLabels.children.flatMap(node => node.getAttribute("data-label-for") ?? []), ["60", "62", "61", "63"]);
+    assert.equal(batchedLabels.getAttribute("pointer-events"), "none");
+    assert.equal(batchedLabels.getAttribute("paint-order"), "stroke");
     assert.deepEqual(coordinateReads, [16, 16, 16, 16, 8, 0, 8, 8],
       "offscreen, below-floor and unlabelled cards measure once without formatting an SVG path");
     assert.equal(layers.symScreenAnchor.has(64), false);
@@ -1885,7 +1930,7 @@ try {
       },
     });
     const rawPoly2 = rectangle([200, 90, 240, 150]);
-    const rawPoly3 = rectangle([205, 95, 235, 145]);
+    const rawPoly3 = rectangle([205, 95, 225, 115]);
     const rawPoly4 = rectangle([900, 90, 940, 150]);
     const footprintDoc: MapDocument = {
       ...base,
@@ -1928,7 +1973,8 @@ try {
       impactDistricts: [0],
     };
     renderer.loadDocument(footprintDoc);
-    layers.drawSymbolCardsPass = noop;
+    let gatedFiles: readonly number[] = [];
+    layers.drawSymbolCardsPass = (_group, _world, files) => { gatedFiles = files; };
     footprintPolyReads = 0;
     Object.assign(caches, {
       state: footprintState, k: 2, tx: 10, ty: 20, VW: 600, VH: 400,
@@ -1936,6 +1982,7 @@ try {
     });
     root.replaceChildren();
     layers.paint();
+    assert.deepEqual(gatedFiles, [0, 2, 3], "visible symbol-gated files keep their order and include the 40 px footprint");
 
     const footprintWorld = "translate(10 20) scale(2)";
     const expectedWorldPath0 = worldRingPath(rawPoly0);
@@ -1952,6 +1999,8 @@ try {
     const group2 = cell2.parentNode!;
     assert.equal(group0.tagName, "g");
     assert.equal(group0.getAttribute("transform"), footprintWorld, "individual footprints sit inside a world-transformed group");
+    assert.equal(group0.getAttribute("stroke-linejoin"), "round");
+    assert.equal(cell0.getAttribute("stroke-linejoin"), null);
     assert.equal(group2.getAttribute("transform"), footprintWorld);
     assert.equal(cell3.parentNode, group2, "consecutive individual footprints share one world-transformed group");
     assert.notEqual(group0, group2, "an interleaved non-footprint mark splits the footprint group to preserve z-order");
@@ -1971,6 +2020,7 @@ try {
     assert.ok(selected0, "selected footprint outline renders in the same world group");
     assert.equal(selected0.getAttribute("d"), cell0.getAttribute("d"));
     assert.equal(selected0.getAttribute("stroke-width"), "2.2");
+    assert.equal(selected0.getAttribute("stroke-linejoin"), "miter");
     assert.equal(selected0.getAttribute("vector-effect"), "non-scaling-stroke");
 
     const folder0 = group0.children.find(node => node.getAttribute("data-folder-highlight") === "0");
@@ -1991,6 +2041,7 @@ try {
     assert.equal(impactFootprint.getAttribute("d"), expectedWorldPath0);
     assert.equal(impactFootprint.getAttribute("transform"), footprintWorld, "cloned footprint carries world transform");
     assert.equal(impactFootprint.getAttribute("stroke-width"), String(2 / 2));
+    assert.equal(impactFootprint.getAttribute("stroke-linejoin"), "round", "the clone keeps its join outside the footprint group");
     assert.equal(impactFootprint.getAttribute("stroke-dasharray"), "none");
     assert.equal(impactDot.getAttribute("transform"), null, "screen-space marks stay untransformed");
     assert.equal(impactDot.getAttribute("stroke-width"), "2");

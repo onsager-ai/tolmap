@@ -11,6 +11,12 @@ export function viewportOverlap(bounds: Bounds, view: Bounds): readonly [number,
   return width >= 0 && height >= 0 ? [width, height] : null;
 }
 
+/** Touching edges and zero-area intersections count, as in viewportOverlap. */
+export function boundsOverlap(a: Bounds, b: Bounds): boolean {
+  return Math.min(a[2], b[2]) - Math.max(a[0], b[0]) >= 0 &&
+    Math.min(a[3], b[3]) - Math.max(a[1], b[1]) >= 0;
+}
+
 /** Area inside the viewport. Bounding boxes cheaply reject offscreen
  * districts, but a concave district may cover only a sliver of its box. */
 export function visibleDistrictArea(polygons: ReadonlyArray<Array<[number, number]>>, view: Bounds): number {
@@ -57,9 +63,8 @@ export function rankViewportDistricts(
   const cx = (view[0] + view[2]) / 2;
   const cy = (view[1] + view[3]) / 2;
   return districts.flatMap(({ id, bounds, perFilePx, polygons }) => {
-    const overlap = viewportOverlap(bounds, view);
-    if (!overlap || perFilePx < 7) return [];
-    const centre = viewportOverlap(bounds, [cx, cy, cx, cy]) && contains(id, cx, cy);
+    if (!boundsOverlap(bounds, view) || perFilePx < 7) return [];
+    const centre = cx >= bounds[0] && cx <= bounds[2] && cy >= bounds[1] && cy <= bounds[3] && contains(id, cx, cy);
     const area = visibleDistrictArea(polygons, view);
     return area > 0 ? [{ id, centre: Number(!!centre), area }] : [];
   }).sort((a, b) => b.centre - a.centre || b.area - a.area || a.id - b.id)

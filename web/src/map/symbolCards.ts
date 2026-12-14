@@ -338,12 +338,14 @@ export function parentGlobalOf(decoded: DecodedDistrictSymbols, global: number):
  * is >= 40px on screen" -- the square root of the file's ON-SCREEN area
  * (world area * k^2), matching the prototype's own `symOn`
  * (`Math.sqrt(PAREA[fi])/px >= 40`, where `1/px` there is this codebase's
- * `k`). The selected file is always eligible regardless of size (spec item
+ * `k`). The renderer caches the square root of world area when indexing
+ * the footprint. Keep the original multiplication at the 40 px boundary:
+ * dividing and squaring the threshold can round differently.
+ * The selected file is always eligible regardless of size (spec item
  * 2 / prototype: `if(fi===focusF) return true`). */
-export function fileCrossesSymbolGate(worldArea: number, k: number, isSelected: boolean): boolean {
+export function fileCrossesSymbolGate(worldSide: number, k: number, isSelected: boolean): boolean {
   if (isSelected) return true;
-  if (!(worldArea > 0)) return false;
-  return Math.sqrt(worldArea) * k >= 40;
+  return worldSide > 0 && worldSide * k >= 40;
 }
 
 /** D1: "a class expands its members once its short side is >= 110px", or
