@@ -112,6 +112,35 @@ export function ringCentroid(ring: WorldRing): [number, number] {
   return ring.length ? [sx / ring.length, sy / ring.length] : [0, 0];
 }
 
+type ModuleGeometry = { bounds: ReturnType<typeof ringBounds>; exteriorPath: string };
+type CardGeometry = ModuleGeometry & { centroid: [number, number] };
+
+function emptyBounds(): ModuleGeometry["bounds"] {
+  return [Infinity, Infinity, -Infinity, -Infinity];
+}
+
+function includePoint(bounds: ModuleGeometry["bounds"], x: number, y: number): void {
+  if (x < bounds[0]) bounds[0] = x;
+  if (y < bounds[1]) bounds[1] = y;
+  if (x > bounds[2]) bounds[2] = x;
+  if (y > bounds[3]) bounds[3] = y;
+}
+
+// Match worldRingPath's numeric formatting while decoding the packed ring
+// directly, so the renderer never needs an intermediate array of vertices.
+function decodeWorldRing(flat: readonly number[], emitPath: boolean, visit?: (x: number, y: number) => void): string {
+  let path = "";
+  let x = 0, y = 0;
+  for (let i = 0; i + 1 < flat.length; i += 2) {
+    x += flat[i];
+    y += flat[i + 1];
+    const wx = x / CARD_COORDINATE_SCALE, wy = y / CARD_COORDINATE_SCALE;
+    visit?.(wx, wy);
+    if (emitPath) path += `${i === 0 ? "M" : "L"}${wx} ${wy}`;
+  }
+  return path ? path + "Z" : "";
+}
+
 /** Decoded per-district index: local-array positions resolved against the
  * document's GLOBAL symbol indices (docs/API.md: "`parent` and every edge
  * endpoint are global symbol indices"), children built once per fetched
@@ -133,6 +162,9 @@ export interface DecodedDistrictSymbols {
   cardContours(local: number): WorldContours | null;
   headerContours(local: number): WorldContours | null;
   moduleContours(file: number): WorldContours | null;
+  cardGeometry(local: number): CardGeometry | null;
+  headerPath(local: number): string | null;
+  moduleGeometry(file: number): ModuleGeometry | null;
   retainContourFiles(files: ReadonlySet<number>): void;
   /** Exact edges indexed by the local endpoint, in original edge order. */
   incoming: number[][];
@@ -190,6 +222,19 @@ export function decodeDistrictSymbols(raw: DistrictSymbols): DecodedDistrictSymb
     cache.set(rings, decoded);
     return decoded;
   };
+  const cardGeometryByLocal = new Array<CardGeometry | null | undefined>(n);
+  const headerPathByLocal = new Array<string | null | undefined>(n);
+  const moduleGeometryByFile = new Map<number, ModuleGeometry | null>();
+  const cachedLocalsByFile = new Map<number, number[]>();
+  const rememberLocal = (file: number, local: number) => {
+    if (cardGeometryByLocal[local] !== undefined || headerPathByLocal[local] !== undefined) return;
+    let locals = cachedLocalsByFile.get(file);
+    if (!locals) {
+      locals = [];
+      cachedLocalsByFile.set(file, locals);
+    }
+    locals.push(local);
+  };
   const incoming: number[][] = Array.from({ length: n }, () => []);
   const outgoing: number[][] = Array.from({ length: n }, () => []);
   const skip = raw.kinds?.indexOf("possible_implementation") ?? -1;
@@ -205,9 +250,63 @@ export function decodeDistrictSymbols(raw: DistrictSymbols): DecodedDistrictSymb
     cardContours: local => contours(raw.symbols[local]?.[ROW_FILE], raw.symbol_rings?.[local]),
     headerContours: local => contours(raw.symbols[local]?.[ROW_FILE], raw.header_rings?.[raw.symbol_indices[local]]),
     moduleContours: file => contours(file, raw.module_rings?.[file]),
+    cardGeometry: local => {
+      const cached = cardGeometryByLocal[local];
+      if (cached !== undefined) return cached;
+      const row = raw.symbols[local];
+      if (!row) return null;
+      rememberLocal(rowFile(row), local);
+      const ring = raw.symbol_rings?.[local]?.[0];
+      if (!ring || ring.length < 2) return cardGeometryByLocal[local] = null;
+      const bounds = emptyBounds();
+      let sx = 0, sy = 0;
+      const exteriorPath = decodeWorldRing(ring, true, (x, y) => {
+        includePoint(bounds, x, y);
+        sx += x;
+        sy += y;
+      });
+      const count = Math.floor(ring.length / 2);
+      return cardGeometryByLocal[local] = { bounds, centroid: [sx / count, sy / count], exteriorPath };
+    },
+    headerPath: local => {
+      const cached = headerPathByLocal[local];
+      if (cached !== undefined) return cached;
+      const row = raw.symbols[local];
+      if (!row) return null;
+      rememberLocal(rowFile(row), local);
+      const rings = raw.header_rings?.[raw.symbol_indices[local]];
+      const path = rings?.map(ring => decodeWorldRing(ring, true)).filter(Boolean).join(" ");
+      return headerPathByLocal[local] = path || null;
+    },
+    moduleGeometry: file => {
+      const cached = moduleGeometryByFile.get(file);
+      if (cached !== undefined) return cached;
+      const rings = raw.module_rings?.[file];
+      let geometry: ModuleGeometry | null = null;
+      if (rings?.length) {
+        const bounds = emptyBounds();
+        const measure = (x: number, y: number) => includePoint(bounds, x, y);
+        const exteriorPath = decodeWorldRing(rings[0], true, measure);
+        for (let i = 1; i < rings.length; i++) decodeWorldRing(rings[i], false, measure);
+        if (exteriorPath) geometry = { bounds, exteriorPath };
+      }
+      moduleGeometryByFile.set(file, geometry);
+      return geometry;
+    },
     retainContourFiles: files => {
       for (const file of contoursByFile.keys()) {
         if (!files.has(file)) contoursByFile.delete(file);
+      }
+      for (const [file, locals] of cachedLocalsByFile) {
+        if (files.has(file)) continue;
+        for (const local of locals) {
+          cardGeometryByLocal[local] = undefined;
+          headerPathByLocal[local] = undefined;
+        }
+        cachedLocalsByFile.delete(file);
+      }
+      for (const file of moduleGeometryByFile.keys()) {
+        if (!files.has(file)) moduleGeometryByFile.delete(file);
       }
     },
   };
