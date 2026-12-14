@@ -1434,13 +1434,71 @@ try {
     assert.equal(caches.neighbourhoodGutters.get(1), retainedGutters);
   }
 
+  const containment = renderer as unknown as {
+    districtContains: MapRenderer["districtContains"];
+  };
+  const countRingReads = (ring: [number, number][], read: () => void) =>
+    new Proxy(ring, {
+      get(target, key, receiver) {
+        if (typeof key === "string" && /^\d+$/.test(key)) read();
+        return Reflect.get(target, key, receiver);
+      },
+    });
+  {
+    const concave: [number, number][] = [[0, 0], [8, 0], [8, 2], [2, 2], [2, 8], [0, 8]];
+    const distant = rectangle([12, 4, 16, 8]);
+    let leftReads = 0, rightReads = 0;
+    const multi = state([]);
+    multi.doc.districts = {
+      0: { ...base.districts[0], blob: [
+        countRingReads(concave, () => leftReads++),
+        countRingReads(distant, () => rightReads++),
+        rectangle([1, 1, 3, 3]),
+      ] },
+    };
+    renderer.loadDocument(multi.doc, multi.pieces);
+    caches.state = multi;
+    const raycast = (ring: [number, number][], x: number, y: number) => {
+      let inside = false;
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        const [xi, yi] = ring[i], [xj, yj] = ring[j];
+        if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+      }
+      return inside;
+    };
+    assert.equal(containment.districtContains(0, 1, 4), true, "warm the ring bounds");
+    leftReads = rightReads = 0;
+    assert.equal(containment.districtContains(0, 13, 5), true);
+    assert.equal(leftReads, 0, "a query in the distant ring skips the concave ring");
+    assert.ok(rightReads > 0);
+    leftReads = rightReads = 0;
+    assert.equal(containment.districtContains(0, 10, 5), false);
+    assert.equal(leftReads + rightReads, 0, "a query in the gap skips both rings");
+    const rings = [concave, distant, rectangle([1, 1, 3, 3])];
+    for (let x = -1; x <= 17; x += 0.5) for (let y = -1; y <= 9; y += 0.5) {
+      assert.equal(containment.districtContains(0, x, y), rings.some(ring => raycast(ring, x, y)),
+        `district parity at (${x}, ${y})`);
+    }
+    const edgeProbe = { x: 2, y: 4, radius: 1e-9, inside: false };
+    assert.equal(containment.districtContains(0, edgeProbe.x, edgeProbe.y, edgeProbe), false);
+    assert.equal(edgeProbe.radius, 0, "an edge result cannot be reused at a rounded coordinate across the edge");
+    assert.equal(containment.districtContains(0, 2 - Number.EPSILON, 4), true);
+    renderer.loadDocument(multi.doc, multi.pieces);
+    caches.state = multi;
+    rightReads = 0;
+    assert.equal(containment.districtContains(0, 1, 4), true);
+    assert.equal(rightReads, distant.length, "reloading discards cached bounds even for a ring that is skipped");
+  }
+
+  let labelRingReads = 0;
+  const labelRing = countRingReads(rectangle([50, 20, 250, 220]), () => labelRingReads++);
   const districtState = state([{
     ...pieceA,
     files: { 0: { ...file(0, 150, "a.ts"), parcel: rectangle([142, 90, 198, 150]) } },
     neighbourhoods: {},
   }]);
   districtState.doc.districts = {
-    0: { ...base.districts[0], c: [150, 135], blob: [rectangle([50, 20, 250, 220])] },
+    0: { ...base.districts[0], c: [150, 135], blob: [labelRing] },
     1: { ...base.districts[1], c: [850, 135], blob: [rectangle([750, 20, 950, 220])] },
   };
   districtState.folderLabels = [
@@ -1488,10 +1546,26 @@ try {
       layers.placeDistrictLabels(group as unknown as SVGGElement, new Set(), 1, new Set(), placed, true, true, [], grid);
       return group.children.map(node => [node.textContent, node.getAttribute("x"), node.getAttribute("y")]);
     };
+    const beforeFirstLabel = labelRingReads;
     assert.deepEqual(placeDistricts([]), [["A", "150.0", "52.0"], ["3 files", "150.0", "68.0"]]);
+    assert.ok(labelRingReads > beforeFirstLabel, "the first label placement tests its polygon");
     assert.deepEqual(visited, [0], "a disjoint district with an offscreen centroid never enters the search");
+    const afterFirstLabel = labelRingReads;
+    Object.assign(caches, { tx: 12.3, ty: -4.7 });
+    assert.deepEqual(placeDistricts([]), [["A", "162.3", "47.3"], ["3 files", "162.3", "63.3"]]);
+    Object.assign(caches, { tx: -17.1, ty: 5.6 });
+    assert.deepEqual(placeDistricts([]), [["A", "132.9", "57.6"], ["3 files", "132.9", "73.6"]]);
+    assert.equal(labelRingReads, afterFirstLabel, "only the first placement reads vertices across constant-scale pans");
+    Object.assign(caches, { tx: 0, ty: 0 });
+    const beforeCentroid = labelRingReads;
     assert.deepEqual(placeDistricts([[0, 0, 600, 100]]), [["A", "150.0", "135.0"], ["3 files", "150.0", "151.0"]],
       "a blocker touching the last upper row sends the name and subtitle to the centroid");
+    assert.ok(labelRingReads > beforeCentroid, "the first placement leaves unvisited tiers cold");
+    const afterCentroid = labelRingReads;
+    Object.assign(caches, { tx: 12, ty: 4 });
+    assert.deepEqual(placeDistricts([[0, 0, 600, 104]]), [["A", "162.0", "139.0"], ["3 files", "162.0", "155.0"]]);
+    assert.equal(labelRingReads, afterCentroid, "the centroid reuses its tests after a pan");
+    Object.assign(caches, { tx: 0, ty: 0 });
 
     const hitHeights: number[] = [];
     const pick = (hits: (x: number, y: number, w: number, h: number) => boolean) =>
@@ -1502,6 +1576,32 @@ try {
       "a later subtitle in the same tier beats the first name-only spot");
     assert.deepEqual(pick((_x, y, _w, h) => h === 15 && y < 120), { at: [150, 52], subtitle: false },
       "the first name-only spot wins over a later tier with subtitle room");
+
+    const pickFine = () => {
+      let remaining = 71; // The two coarse grids and the centroid.
+      return pick(() => remaining-- > 0);
+    };
+    assert.deepEqual(pickFine(), { at: [150, 35], subtitle: true });
+    const afterFine = labelRingReads;
+    Object.assign(caches, { tx: 12, ty: 4 });
+    assert.deepEqual(pickFine(), { at: [162, 39], subtitle: true });
+    assert.equal(labelRingReads, afterFine, "fine-grid probes also survive a pan");
+    Object.assign(caches, { k: 2, tx: 0, ty: 0 });
+    assert.deepEqual(pick(() => false), { at: [300, 104], subtitle: true });
+    assert.ok(labelRingReads > afterFine, "changing scale drops the previous label probes");
+    const afterZoom = labelRingReads;
+    caches.k = 1;
+    caches.k = 2;
+    assert.deepEqual(pick(() => false), { at: [300, 104], subtitle: true });
+    assert.ok(labelRingReads > afterZoom, "returning to a scale without painting in between still drops its probes");
+    caches.k = 1;
+    assert.deepEqual(pick(() => false), { at: [150, 52], subtitle: true });
+    Object.assign(caches, { svg, HOVER: false });
+    renderer.loadDocument(districtState.doc, districtState.pieces);
+    Object.assign(caches, { svg: root, HOVER: true, state: districtState });
+    const afterReload = labelRingReads;
+    assert.deepEqual(pick(() => false), { at: [150, 52], subtitle: true });
+    assert.ok(labelRingReads > afterReload, "reloading recomputes label probes");
 
     let cardBoxes: typeof layers.cardLabelBoxes = [];
     let fileBoxes: typeof layers.cardedFileBBox = new Map();
