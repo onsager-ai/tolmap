@@ -78,6 +78,27 @@ labelBoxes.forEach((box, i) => {
 assert.deepEqual(gridAccepted, scanAccepted, "the grid accepts the same labels in the same order as the scan");
 assert.deepEqual(gridAccepted.filter(i => i < 6), [1, 5], "touching edges collide, including at cell boundaries");
 
+const keyLimit = 0x80000 * 64;
+const mixedBlockers: LabelBox[] = [
+  [-128, -65, 64, 1], [0, 0, 64, 64], [200, 200, 8192, 12],
+  [keyLimit - 8, 40, 16, 16], [15, -keyLimit - 8, 10, 8],
+  [30, keyLimit - 1, 1, 1], [-keyLimit - 1, 80, 1, 1],
+];
+const mixedGrid = new LabelCollisionGrid();
+for (const box of mixedBlockers) mixedGrid.add(box);
+const mixedQueries: LabelBox[] = [
+  [-64, -64, 0, 0], [-63, -64, 0, 0], [64, 64, 1, 1], [64.1, 64, 1, 1],
+  [8192, 212, 10, 20], [8192, 213, 10, 20], [-500, -128, 9000, 1], [-500, -64, 9000, 1],
+  [keyLimit, 48, 1, 1], [keyLimit - 1, 48, 0, 0], [keyLimit + 9, 48, 1, 1],
+  [20, -keyLimit - 1, 1, 1], [20, -keyLimit, 1, 1], [20, -keyLimit + 1, 1, 1],
+  [31, keyLimit, 1, 1], [-keyLimit, 81, 1, 1],
+  ...Array.from({ length: 160 }, (_, i): LabelBox => [(i * 41) % 512 - 256, (i * 73) % 512 - 256, i % 80, i % 15]),
+];
+for (const [x, y, w, h] of mixedQueries) {
+  const expected = mixedBlockers.some(([rx, ry, rw, rh]) => x + w >= rx && x <= rx + rw && y + h >= ry && y <= ry + rh);
+  assert.equal(mixedGrid.overlaps([x, y, w, h]), expected, `grid matches the inclusive scan for ${[x, y, w, h]}`);
+}
+
 const candidates = [
   { id: 5, bounds: [7, 0, 12, 10] as const },
   { id: 2, bounds: [-4, 0, 3, 10] as const },
@@ -712,6 +733,8 @@ const caches = renderer as unknown as {
   fileProminenceOrder: readonly number[];
   compareFileProminence: MapRenderer["compareFileProminence"];
   placeContentLabels: MapRenderer["placeContentLabels"];
+  cardedFileBBox: Map<number, [number, number, number, number]>;
+  repeatedBasenameGroups: ReadonlyMap<number, number>;
   anchor: MapRenderer["anchor"];
   footprintIndexes: Map<number, FootprintIndex>;
   footprintBatches: Map<number, unknown>;
@@ -1147,7 +1170,7 @@ const labelOrder = caches.fileProminenceOrder;
 assert.deepEqual(labelOrder, labelIds.slice().sort((a, b) => caches.compareFileProminence(labelState.doc, a, b)),
   "the global order matches the existing score and file ID tie-break across districts");
 
-Object.assign(caches, { state: labelState, k: 2, tx: 0, ty: 60, fitScale: () => 1, mapBoxW: 1280, mapBoxH: 720 });
+Object.assign(caches, { state: labelState, k: 2, tx: 0, ty: 60, fitScale: () => 1, VW: 600, VH: 400, mapBoxW: 1280, mapBoxH: 720 });
 renderer.render({ ...labelState, pieces: { ...labelState.pieces!, districts: new Map(labelState.pieces!.districts) } });
 assert.equal(caches.fileProminenceOrder, labelOrder, "a piece sync with unchanged districts reuses the order");
 const projectedFileLabels: number[] = [];
@@ -1170,8 +1193,8 @@ Object.defineProperty(globalThis, "document", { configurable: true, value: {
   },
 } });
 try {
-  const placeLabels = (inView = new Set([...labelIds].reverse())) => caches.placeContentLabels(
-    labelGroup, [[60, 40, 40, 20]], new Set(), 2, [], true, true, new Set([0]), new Set(), inView, new Set(),
+  const placeLabels = (inView = new Set([...labelIds].reverse()), blockers: readonly LabelBox[] | LabelCollisionGrid = [[60, 40, 40, 20]]) => caches.placeContentLabels(
+    labelGroup, blockers, new Set(), 2, [], true, true, new Set([0]), new Set(), inView, new Set(),
   );
   placeLabels();
   assert.deepEqual(placedFileLabels, [1, 4], "a collision leaves the basename available, a tie favors the lower file id, and later repeats are suppressed");
@@ -1184,6 +1207,38 @@ try {
   placeLabels();
   assert.deepEqual(placedFileLabels, [1], "only successful placements count against the budget");
   assert.deepEqual(projectedFileLabels, [7, 8, 0, 1], "the placement pass stops projecting files as soon as the budget fills");
+
+  caches.fitScale = () => 1;
+  placedFileLabels.length = 0;
+  caches.cardedFileBBox.set(1, [190, 61, 210, 67]);
+  placeLabels(new Set([1]));
+  assert.deepEqual(placedFileLabels, [1], "a card around the anchor leaves room for the label above it");
+  placedFileLabels.length = 0;
+  caches.cardedFileBBox.set(1, [-1e8, -1e8, 1e8, 1e8]);
+  caches.cardedFileBBox.set(4, [1000, 0, 1e8, 1e8]);
+  const cardGrid = new LabelCollisionGrid();
+  placeLabels(new Set([1, 4]), cardGrid);
+  assert.deepEqual(placedFileLabels, [], "a viewport-sized card still blocks content after clipping");
+  assert.equal(cardGrid.overlaps([200, 40, 30, 15]), true, "the grid reserves the label box even for another file");
+  assert.equal(cardGrid.overlaps([200, 402, 1, 1]), false, "the blocker ends at the viewport margin");
+  assert.equal(cardGrid.overlaps([1000, 0, 1, 1]), false, "fully offscreen cards are skipped");
+  assert.deepEqual((cardGrid as unknown as { large: LabelBox[] }).large, [], "clipped cards stay in the grid even when covering more than 64 cells");
+  caches.cardedFileBBox.clear();
+
+  const parts = [...labelState.pieces!.districts.values()];
+  const evicted = state(parts.slice(1));
+  caches.syncDocumentPieces(evicted.doc, labelState.pieces, evicted.pieces!);
+  assert.equal(caches.repeatedBasenameGroups.size, 0, "eviction removes the repeated basename entries");
+  const replacement = state([{ ...parts[0], files: { 1: labelFiles[1], 2: labelFiles[2] } }, ...parts.slice(1)]);
+  caches.syncDocumentPieces(replacement.doc, evicted.pieces, replacement.pieces!);
+  caches.state = replacement;
+  placeLabels(new Set([1, 2]));
+  assert.deepEqual(placedFileLabels, [1, 2], "two files sharing a basename do not suppress each other after reload");
+  placedFileLabels.length = 0;
+  caches.syncDocumentPieces(labelState.doc, replacement.pieces, labelState.pieces!);
+  caches.state = labelState;
+  placeLabels(new Set([1, 2]));
+  assert.deepEqual(placedFileLabels, [1], "reloading a third file restores basename suppression");
 
   renderer.loadDocument(labelState.doc);
   assert.deepEqual(caches.fileProminenceOrder, labelOrder, "full documents also index every file, including those without a parcel");
@@ -1426,7 +1481,9 @@ try {
     };
     const placeDistricts = (placed: [number, number, number, number][]) => {
       const group = new PaintNode();
-      layers.placeDistrictLabels(group as unknown as SVGGElement, new Set(), 1, new Set(), placed, true, true, []);
+      const grid = new LabelCollisionGrid();
+      for (const box of placed) grid.add(box);
+      layers.placeDistrictLabels(group as unknown as SVGGElement, new Set(), 1, new Set(), placed, true, true, [], grid);
       return group.children.map(node => [node.textContent, node.getAttribute("x"), node.getAttribute("y")]);
     };
     assert.deepEqual(placeDistricts([]), [["A", "150.0", "52.0"], ["3 files", "150.0", "68.0"]]);
@@ -1462,6 +1519,8 @@ try {
     assert.equal(subtitle.textContent, "3 files");
     const folders = () => content.children.flatMap(node => node.getAttribute("data-folder-label") ?? []);
     assert.deepEqual(folders(), ["far"], "the district subtitle reserves space before the folder pass");
+    const labelSnapshot = (group: PaintNode) => group.children.map(node => [node.textContent, [...node.attributes]]);
+    const fullPaintLabels = [labelSnapshot(districts), labelSnapshot(content)];
     assert.equal(root.indexCount, 0, "idle paint skips the full index scan");
     assert.equal(layers.keyElementsDirty, true);
     const groups = [cards, districts, content, refs];
@@ -1471,6 +1530,14 @@ try {
     assert.notEqual(cards.children[0], unindexedCard);
     assert.notEqual(districts.children[0], name, "the redraw also replaces labels when chrome changes");
     caches.reservedChromeBoxes = [];
+    assert.equal(layers.updatePaintedSymbolDetail(), true);
+    const previousName = districts.children[0];
+    fileBoxes.set(0, [1000, 0, 2000, 400]);
+    assert.equal(layers.updatePaintedSymbolDetail(), true);
+    assert.equal(districts.children[0], previousName, "a content-only redraw reuses the district layer");
+    assert.deepEqual([labelSnapshot(districts), labelSnapshot(content)], fullPaintLabels,
+      "reused district boxes produce identical content placement when the changed blocker is offscreen");
+    fileBoxes.clear();
     assert.equal(layers.updatePaintedSymbolDetail(), true);
     assert.deepEqual(groups.map(group => group.indexCount), [0, 0, 0, 0], "redraw skips group scans while the index is dirty");
     assert.equal(root.indexCount, 0);

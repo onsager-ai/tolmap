@@ -151,7 +151,7 @@ type DistrictIndex = {
   files: number[];
   neighbourhoods: string[];
   basenames: string[];
-  repeated: string[];
+  repeated: Map<number, number>;
   footprints: { file: number; area: number; box: Bounds }[];
   bounds: Bounds | undefined;
   medianArea: number | undefined;
@@ -202,6 +202,17 @@ const PHONE_DISTRICT_LABEL_OFFSETS: ReadonlyArray<readonly [number, number]> = [
 // character (0.667 / 0.636 em) and overran their boxes -- measured by
 // check-view-stability's checkLabelsFitTheirBoxes. At 12 px it is 7 of 7.44.
 const MONO_LABEL_PX = 12;
+const FOLDER_LABEL_MAX_X_SHIFT = 60;
+const FOLDER_LABEL_MAX_Y_SHIFT = 48;
+const DESKTOP_FOLDER_LABEL_OFFSETS = [[0, 0]] as const;
+const PHONE_FOLDER_LABEL_OFFSETS = [
+  [0, 0], [0, -16], [0, 16], [-20, 0], [20, 0],
+  [0, -32], [0, 32], [-40, 0], [40, 0],
+  [-20, -16], [20, -16], [-20, 16], [20, 16],
+  [0, -FOLDER_LABEL_MAX_Y_SHIFT], [0, FOLDER_LABEL_MAX_Y_SHIFT],
+  [-FOLDER_LABEL_MAX_X_SHIFT, 0], [FOLDER_LABEL_MAX_X_SHIFT, 0],
+] as const;
+
 function el<K extends keyof SVGElementTagNameMap>(
   name: K,
   attrs: Record<string, string | number> = {},
@@ -385,7 +396,9 @@ export class MapRenderer {
   private labelDistrictIds: string[] = [];
   private desktopLabelDistrictIds: string[] = [];
   private fileBasenames: string[] = [];
-  private repeatedBasenames = new Set<string>();
+  // Each repeated basename maps its file indices to the first member of
+  // that basename group in the district.
+  private repeatedBasenameGroups = new Map<number, number>();
   // A3 (import roads, issue #82): which district pairs get a road and their
   // world-space mouth radii, selected/precomputed once per document
   // (loadDocument) -- see roads.ts's buildRoadPlan for why (same
@@ -465,9 +478,7 @@ export class MapRenderer {
   // (`text[data-k=f:i]`, the file's own label, was the one a CI diagnostic
   // actually caught -- selecting the file instead of the symbol underneath).
   // Recording each carded file's screen bbox here lets paint() seed the
-  // SAME shared `placed` collision list every one of those passes already
-  // consults, so they all avoid the region for free rather than needing a
-  // bespoke check apiece.
+  // shared collision grid that each of those passes consults.
   private cardedFileBBox = new Map<number, [number, number, number, number]>();
   // docs/UX.md §5, review follow-up 2: every symbol-card tab and symbol
   // label box drawSymbolCardsPass drew this paint (its own local collision
@@ -768,7 +779,7 @@ export class MapRenderer {
     this.fileProminence.clear();
     this.fileProminenceOrder = [];
     this.fileBasenames = [];
-    this.repeatedBasenames.clear();
+    this.repeatedBasenameGroups.clear();
     this.unconnectedDistricts = new Set(Object.keys(doc.districts).map(Number)
       .filter(d => districtClass(doc.districts[d]) === "unconnected"));
     this.drawableDistrictIds = Object.keys(doc.districts)
@@ -854,6 +865,7 @@ export class MapRenderer {
         this.fileRank.delete(i);
         this.fileProminence.delete(i);
         delete this.fileBasenames[i];
+        this.repeatedBasenameGroups.delete(i);
         this.fileFootprintArea.delete(i);
         this.fileFootprintBounds.delete(i);
         this.fileWorldPath.delete(i);
@@ -872,8 +884,6 @@ export class MapRenderer {
       this.districtMaxima.delete(d);
       this.footprintIndexes.delete(d);
       this.districtFootprintBounds.delete(d);
-      const prefix = `${d}\0`;
-      for (const key of this.repeatedBasenames) if (key.startsWith(prefix)) this.repeatedBasenames.delete(key);
       const piece = next.districts.get(d);
       if (piece) this.installDistrictIndex(d, indexes?.get(d) ?? this.indexPiece(doc, piece));
     }
@@ -903,7 +913,7 @@ export class MapRenderer {
 
   private buildDistrictIndex(doc: MapDocument, files: number[], neighbourhoods: string[]): DistrictIndex {
     const basenames: string[] = [];
-    const basenameCounts = new Map<string, number>();
+    const basenameGroups = new Map<string, { first: number; count: number }>();
     const footprints: DistrictIndex["footprints"] = [];
     const prominence = new Map<number, number>();
     let bounds: Bounds | undefined;
@@ -911,7 +921,9 @@ export class MapRenderer {
     for (const i of files) {
       const basename = doc.F[i].split("/").pop()!;
       basenames.push(basename);
-      basenameCounts.set(basename, (basenameCounts.get(basename) ?? 0) + 1);
+      const group = basenameGroups.get(basename);
+      if (group) group.count++;
+      else basenameGroups.set(basename, { first: i, count: 1 });
       const fileLoc = LOC(doc, i);
       prominence.set(i, FI(doc, i) + fileLoc / 50);
       loc = Math.max(loc, fileLoc);
@@ -936,8 +948,11 @@ export class MapRenderer {
     // labels. Break ties by file index so overlapping elements stay stable.
     const order = [...files].sort((a, b) =>
       Number(this.landmarkFiles.has(b)) - Number(this.landmarkFiles.has(a)) || this.compareFileProminence(doc, a, b, prominence));
-    const repeated: string[] = [];
-    for (const [basename, count] of basenameCounts) if (count >= 3) repeated.push(basename);
+    const repeated = new Map<number, number>();
+    for (let offset = 0; offset < files.length; offset++) {
+      const { first, count } = basenameGroups.get(basenames[offset])!;
+      if (count >= 3) repeated.set(files[offset], first);
+    }
     return {
       files, neighbourhoods, basenames, repeated, footprints, bounds, order, prominence,
       medianArea: areas[areas.length >> 1],
@@ -957,7 +972,7 @@ export class MapRenderer {
     index.order.forEach((i, rank) => this.fileRank.set(i, rank));
     for (const [i, score] of index.prominence) this.fileProminence.set(i, score);
     index.files.forEach((i, offset) => { this.fileBasenames[i] = index.basenames[offset]; });
-    for (const basename of index.repeated) this.repeatedBasenames.add(`${d}\0${basename}`);
+    for (const [i, group] of index.repeated) this.repeatedBasenameGroups.set(i, group);
     for (const [id, shade] of index.shades) this.neighbourhoodShade.set(id, shade);
     for (const [id, point] of index.centroids) this.neighbourhoodCentroid.set(id, point);
     for (const { file, area, box } of index.footprints) {
@@ -2634,19 +2649,17 @@ export class MapRenderer {
     const districtPlacementDependencies: LabelBox[] = [];
     const drawLabels = (chromeBoxes: ReadonlyArray<[number, number, number, number]>, reuseDistricts = false) => {
       const placed = [...chromeBoxes, ...reservedMarkerBoxes, ...this.cardLabelBoxes];
-      if (reuseDistricts) {
-        placed.push(...placedDistrictBoxes);
-      } else {
+      if (reuseDistricts) placed.push(...placedDistrictBoxes);
+      const grid = new LabelCollisionGrid();
+      for (const box of placed) grid.add(box);
+      if (!reuseDistricts) {
         this.labelledDistricts.clear();
         districtPlacementDependencies.length = 0;
         const start = placed.length;
-        this.placeDistrictLabels(districtLabelLayer, alwaysDrawn, islandFadeFloorZf, islandExceptionDistricts, placed, desktopLabels, reserveMarkers, districtPlacementDependencies);
+        this.placeDistrictLabels(districtLabelLayer, alwaysDrawn, islandFadeFloorZf, islandExceptionDistricts, placed, desktopLabels, reserveMarkers, districtPlacementDependencies, grid);
         placedDistrictBoxes = placed.slice(start);
       }
-      // Keep lower-priority labels clear of symbol hit targets as well as
-      // the card text, while district names only reserve the card text.
-      for (const [x0, y0, x1, y1] of this.cardedFileBBox.values()) placed.push([x0, y0, x1 - x0, y1 - y0]);
-      if (!outlinesOnly) this.placeContentLabels(contentLabels, placed, alwaysDrawn, zf0, hubCandidates, desktopLabels, reserveMarkers, desktopRoomDistricts, desktopRoomExceptions, paintFiles, detailDistricts);
+      if (!outlinesOnly) this.placeContentLabels(contentLabels, grid, alwaysDrawn, zf0, hubCandidates, desktopLabels, reserveMarkers, desktopRoomDistricts, desktopRoomExceptions, paintFiles, detailDistricts);
     };
     detail.appendChild(contentLabels);
     drawLabels(reservedChromeBoxes);
@@ -3140,10 +3153,8 @@ export class MapRenderer {
    * profile reserves live chrome, hub rings and symbol-card labels
    * first (paint()); desktop/tablet then place selected and hovered districts
    * before the descending file-count/id remainder. */
-  private placeDistrictLabels(g: SVGGElement, alwaysDrawn: Set<number>, islandFadeFloorZf: number, islandExceptionDistricts: Set<number>, placed: Array<[number, number, number, number]>, desktopLabels: boolean, reserveMarkers: boolean, placementDependencies: LabelBox[]) {
+  private placeDistrictLabels(g: SVGGElement, alwaysDrawn: Set<number>, islandFadeFloorZf: number, islandExceptionDistricts: Set<number>, placed: Array<[number, number, number, number]>, desktopLabels: boolean, reserveMarkers: boolean, placementDependencies: LabelBox[], grid: LabelCollisionGrid) {
     const { doc, geo } = this.state!;
-    const grid = new LabelCollisionGrid();
-    for (const box of placed) grid.add(box);
     const hits = (x: number, y: number, w: number, h: number) => grid.overlaps([x, y, w, h]);
     // docs/UX.md §8.1: district names and their subtitles are UI text, in
     // Archivo, and measured with Archivo's own advance widths
@@ -4250,26 +4261,32 @@ export class MapRenderer {
     };
     // Determinism (CLAUDE.md): size-descending, ties by id ascending -- the
     // same rule every other label-priority sort in this file uses.
-    const ids = [...visible].flatMap(d => this.districtNeighbourhoods.get(d) ?? []).sort((a, b) =>
-      doc.neighbourhoods![b].size - doc.neighbourhoods![a].size || (a < b ? -1 : a > b ? 1 : 0));
-    for (const id of ids) {
-      const n = doc.neighbourhoods[id];
-      if (selD != null) {
-        if (n.d !== selD) continue;
-        if (n.size < NEIGHBOURHOOD_LABEL_MIN_FILES_FOCUSED) continue;
-      } else {
-        if (n.size < NEIGHBOURHOOD_LABEL_MIN_FILES) continue;
-        const [bx0, by0, bx1, by1] = blobBox(n.blob);
-        const shortSidePx = Math.min(bx1 - bx0, by1 - by0) * this.k;
-        if (shortSidePx < NEIGHBOURHOOD_LABEL_MIN_EXTENT_PX) continue;
+    const candidates: Array<{ id: string; size: number; label: string; x: number; y: number }> = [];
+    const minFiles = selD == null ? NEIGHBOURHOOD_LABEL_MIN_FILES : NEIGHBOURHOOD_LABEL_MIN_FILES_FOCUSED;
+    for (const d of visible) {
+      if (selD != null && d !== selD) continue;
+      const ids = this.districtNeighbourhoods.get(d);
+      if (!ids) continue;
+      for (const id of ids) {
+        const n = doc.neighbourhoods[id];
+        if (n.size < minFiles) continue;
+        const c = this.neighbourhoodCentroid.get(id);
+        if (!c) continue;
+        const x = this.X(c[0]);
+        const y = this.Y(c[1]);
+        if (x < 0 || x > this.VW || y < 0 || y > this.VH) continue;
+        if (selD == null) {
+          const [bx0, by0, bx1, by1] = blobBox(n.blob);
+          const shortSidePx = Math.min(bx1 - bx0, by1 - by0) * this.k;
+          if (shortSidePx < NEIGHBOURHOOD_LABEL_MIN_EXTENT_PX) continue;
+        }
+        candidates.push({ id, size: n.size, label: n.label, x, y });
       }
-      const c = this.neighbourhoodCentroid.get(id);
-      if (!c) continue;
-      const x = this.X(c[0]);
-      const y = this.Y(c[1]);
-      if (x < 0 || x > this.VW || y < 0 || y > this.VH) continue;
+    }
+    candidates.sort((a, b) => b.size - a.size || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    for (const { id, label, x, y } of candidates) {
       // docs/UX.md §8.1: 12 px on both profiles (was 10 phone / 11 desktop).
-      put(x, y, n.label, MIN_LABEL_PX, id);
+      put(x, y, label, MIN_LABEL_PX, id);
     }
   }
 
@@ -4919,12 +4936,10 @@ export class MapRenderer {
     this.setHover("hs:" + global);
   }
 
-  /** A5: folder labels, then file labels -- the tail of the pre-A5
-   * drawLabels(), unchanged except that `placed` is now shared with (and
-   * arrives already containing boxes from) placeDistrictLabels and hub rings. */
+  /** Folder, hub, neighbourhood and file labels share the district collision grid. */
   private placeContentLabels(
     g: SVGGElement,
-    placed: Array<[number, number, number, number]>,
+    placed: readonly LabelBox[] | LabelCollisionGrid,
     alwaysDrawn: Set<number>,
     zf0: number,
     hubCandidates: Array<{ hub: { i: number; fi: number; name: string }; cx: number; cy: number; r: number }>,
@@ -4936,15 +4951,34 @@ export class MapRenderer {
     visible: ReadonlySet<number>,
   ) {
     const { doc, geo } = this.state!;
-    const grid = new LabelCollisionGrid();
-    for (const box of placed) grid.add(box);
+    let grid: LabelCollisionGrid;
+    if (placed instanceof LabelCollisionGrid) {
+      grid = placed;
+    } else {
+      grid = new LabelCollisionGrid();
+      for (const box of placed) grid.add(box);
+    }
+    // Only content labels reserve the entire symbol hit target. Their boxes
+    // must fit inside the viewport when reserveMarkers is set. Leave a pixel
+    // of margin for rounding differences between clipping and box arithmetic.
+    for (const [x0, y0, x1, y1] of this.cardedFileBBox.values()) {
+      const left = reserveMarkers ? Math.max(-1, x0) : x0;
+      const top = reserveMarkers ? Math.max(-1, y0) : y0;
+      const right = reserveMarkers ? Math.min(this.VW + 1, x1) : x1;
+      const bottom = reserveMarkers ? Math.min(this.VH + 1, y1) : y1;
+      if (left <= right && top <= bottom) grid.add([left, top, right - left, bottom - top], reserveMarkers);
+    }
+    const candidateBox: [number, number, number, number] = [0, 0, 0, 0];
     const put = (x: number, y: number, txt: string, size: number, op: number, weight?: number, dk?: number, fi?: number) => {
       const w = txt.length * size * 0.62;
       const h = size * 1.25;
       if (reserveMarkers && (x - w / 2 < 0 || x + w / 2 > this.VW || y - h < 0 || y > this.VH)) return false;
-      const box = [x - w / 2, y - h, w, h] as const;
-      if (grid.overlaps(box)) return false;
-      grid.add(box);
+      candidateBox[0] = x - w / 2;
+      candidateBox[1] = y - h;
+      candidateBox[2] = w;
+      candidateBox[3] = h;
+      if (grid.overlaps(candidateBox)) return false;
+      grid.add([...candidateBox]);
       const t = el("text", {
         x: x.toFixed(1),
         y: y.toFixed(1),
@@ -4989,18 +5023,19 @@ export class MapRenderer {
     // the viewport's shorter side. World side, text and medians were all
     // computed when the document or district piece arrived. This pass only
     // projects candidates, and zf > 1 keeps the fitted overview uncluttered.
+    const offsets = desktopLabels ? DESKTOP_FOLDER_LABEL_OFFSETS : PHONE_FOLDER_LABEL_OFFSETS;
+    const xMargin = desktopLabels ? 0 : FOLDER_LABEL_MAX_X_SHIFT;
+    const yMargin = desktopLabels ? 0 : FOLDER_LABEL_MAX_Y_SHIFT;
+    const folderMinSide = Math.min(this.VW, this.VH) * 0.25;
     if (zf > 1) for (const label of this.state!.folderLabels) {
       if (this.state!.activeDirectory && this.state!.activeDirectory !== label.path) continue;
-      if (label.worldSide * this.k < Math.min(this.VW, this.VH) * 0.25) continue;
+      if (label.worldSide * this.k < folderMinSide) continue;
       const x = this.X(label.x), y = this.Y(label.y);
       const size = MONO_LABEL_PX; // was 11 on phones (see MONO_LABEL_PX)
       const h = size * 1.25;
-      const offsets: Array<[number, number]> = desktopLabels ? [[0, 0]] : [
-        [0, 0], [0, -16], [0, 16], [-20, 0], [20, 0],
-        [0, -32], [0, 32], [-40, 0], [40, 0],
-        [-20, -16], [20, -16], [-20, 16], [20, 16],
-        [0, -48], [0, 48], [-60, 0], [60, 0],
-      ];
+      // A median can fall outside its district, so cull it by the maximum
+      // screen offset allowed by the profile, independent of district bounds.
+      if (reserveMarkers && (x < -xMargin || x > this.VW + xMargin || y < h - yMargin || y > this.VH + yMargin)) continue;
       // Try two path segments for context, then the final segment when a
       // nearby district name leaves too little horizontal room. Phones first
       // try the existing median, then nearby points when a reserved marker
@@ -5011,8 +5046,8 @@ export class MapRenderer {
         for (const [dx, dy] of offsets) {
           const atX = x + dx;
           const atY = y + dy;
-          const box: [number, number, number, number] = [atX - width / 2, atY - h, width, h];
           const withinView = !reserveMarkers || (atX >= width / 2 && atX <= this.VW - width / 2 && atY >= h && atY <= this.VH);
+          if (!withinView) continue;
           // A phone folder label must sit on its own district. A shifted one
           // slid across a border names a neighbour's folder (django's
           // db/models/ read as part of gis & contrib), and a folder that
@@ -5020,7 +5055,9 @@ export class MapRenderer {
           // (django/contrib/ floated above its district). Desktop keeps its
           // single unshifted median as before.
           const onOwnDistrict = desktopLabels || geo === "t" || this.districtContains(+label.district, (atX - this.tx) / this.k, (atY - h / 2 - this.ty) / this.k);
-          if (withinView && onOwnDistrict && !grid.overlaps(box)) {
+          if (!onOwnDistrict) continue;
+          const box: [number, number, number, number] = [atX - width / 2, atY - h, width, h];
+          if (!grid.overlaps(box)) {
             placement = { text: candidate, x: atX, y: atY, width, box };
             break;
           }
@@ -5052,7 +5089,7 @@ export class MapRenderer {
     if (geo === "p" && zf > BUILD_ZOOM) return; // plots label themselves
     const budget = Math.round(Math.min(compact ? 18 : 60, Math.max(0, (zf - 1.5) * (compact ? 10 : 26))));
     if (budget > 0) {
-      const shownRepeated = new Set<string>();
+      const shownRepeated = new Set<number>();
       let n = 0;
       for (const i of this.fileProminenceOrder) {
         if (n >= budget) break;
@@ -5072,23 +5109,27 @@ export class MapRenderer {
         // would apply the OLD dot budget's arithmetic to a file whose
         // footprint is actually on screen, hiding labels for no reason.
         if (!this.hasFootprints && geo !== "t" && !alwaysDrawn.has(i) && this.dotFactor(i) <= 0) continue;
-        const basename = this.fileBasenames[i];
-        const repeatKey = `${district}\0${basename}`;
-        const repeated = this.repeatedBasenames.has(repeatKey);
-        if (repeated && shownRepeated.has(repeatKey)) continue;
         const p = this.anchor(i);
         const x = this.X(p[0]);
         const y = this.Y(p[1]);
         if (reserveMarkers && (x < 10 || x > this.VW - 10 || y < 14 || y > this.VH - 6)) continue;
+        const labelY = y - 9;
+        const card = this.cardedFileBBox.get(i);
+        // The label box includes its baseline centre. An anchor inside
+        // the card only guarantees overlap if that centre is inside too.
+        if (card && x > card[0] && x < card[2] && labelY > card[1] && y < card[3]) continue;
+        const repeatGroup = this.repeatedBasenameGroups.get(i);
+        if (repeatGroup !== undefined && shownRepeated.has(repeatGroup)) continue;
+        const basename = this.fileBasenames[i];
         // The anchor test above lets a long name run off the map's edge;
         // drop it rather than clip it on every profile.
         if (reserveMarkers) {
           const halfWidth = (basename.length * MONO_LABEL_PX * 0.62) / 2;
-          if (x - halfWidth < 0 || x + halfWidth > this.VW || y - 9 - MONO_LABEL_PX * 1.25 < 0) continue;
+          if (x - halfWidth < 0 || x + halfWidth > this.VW || labelY - MONO_LABEL_PX * 1.25 < 0) continue;
         }
-        if (put(x, y - 9, basename, MONO_LABEL_PX, 0.82, undefined, undefined, i)) {
+        if (put(x, labelY, basename, MONO_LABEL_PX, 0.82, undefined, undefined, i)) {
           n++;
-          if (repeated) shownRepeated.add(repeatKey);
+          if (repeatGroup !== undefined) shownRepeated.add(repeatGroup);
         }
       }
     }
