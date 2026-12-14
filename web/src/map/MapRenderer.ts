@@ -2415,7 +2415,7 @@ export class MapRenderer {
     // than a synthetic circle ever was, for every batched file at once).
     const symbolCards = FOOTPRINTS ? el("g", { "data-symbol-card-layer": "" }) : null;
     const drawCards = (group: SVGGElement, chromeBoxes: ReadonlyArray<[number, number, number, number]>) => this.drawSymbolCardsPass(
-      group, filesNeedingCards, selHSym, chromeBoxes, reservedMarkerBoxes, reserveMarkers,
+      group, filesNeedingCards, selHSym, detailView, chromeBoxes, reservedMarkerBoxes, reserveMarkers,
     );
     if (FOOTPRINTS && symbolCards) {
       const fills = el("g", { transform: world });
@@ -4214,7 +4214,7 @@ export class MapRenderer {
    * `reservedChrome` and `reservedMarkers` supply the shared placement
    * boxes; when `reserveMarkers` is true, a tab or name under chrome, on a
    * marker or past the map's edge is dropped (docs/UX.md §5, #195/#201/#203). */
-  private drawSymbolCardsPass(g: SVGGElement, filesNeedingCards: readonly number[], selHSym: number | null, reservedChrome: ReadonlyArray<[number, number, number, number]> | null, reservedMarkers: ReadonlyArray<[number, number, number, number]>, reserveMarkers: boolean) {
+  private drawSymbolCardsPass(g: SVGGElement, filesNeedingCards: readonly number[], selHSym: number | null, detailView: Bounds, reservedChrome: ReadonlyArray<[number, number, number, number]> | null, reservedMarkers: ReadonlyArray<[number, number, number, number]>, reserveMarkers: boolean) {
     const { doc } = this.state!;
     this.refreshDecodedSymbols(this.state!.districtSymbols, filesNeedingCards);
     this.symVisible = new Set();
@@ -4244,6 +4244,16 @@ export class MapRenderer {
     // on every hover in/out was judged not worth the added bookkeeping for
     // a case a pointer itself can never trigger).
     const hoverGlobal = this.hoverKey?.startsWith("hs:") ? Number(this.hoverKey.slice(3)) : null;
+    // Keep the path to the hovered card through expanded ancestors. Hover
+    // ancestry affects viewport culling only. Expansion still uses selection.
+    const exemptAncestryGlobal = hoverGlobal == null ? selAncestryGlobal : new Set(selAncestryGlobal);
+    if (hoverGlobal != null) {
+      exemptAncestryGlobal.add(hoverGlobal);
+      const entry = this.symLocalByGlobal.get(hoverGlobal);
+      if (entry) {
+        for (const a of ancestorsOf(entry.decoded, entry.local)) exemptAncestryGlobal.add(entry.decoded.raw.symbol_indices[a]);
+      }
+    }
 
     const gCards = el("g", {});
     g.appendChild(gCards);
@@ -4286,7 +4296,7 @@ export class MapRenderer {
     // denser neighbour won the fight for the same screen space. Draw
     // eligibility has to be decided AFTER collision is resolved, not
     // before it -- so this pass now runs in three stages instead of one
-    // interleaved walk: (1) collect() builds the whole candidate tree per
+    // interleaved walk: (1) collect() builds the candidate tree per
     // file (geometry + label text only, nothing painted yet); (2) every
     // candidate competes in the SAME depth/area-ordered greedy label
     // placement as before, marking `won` on whoever actually gets a
@@ -4336,8 +4346,9 @@ export class MapRenderer {
       if (!decoded) continue; // requested above; degrades silently until it arrives
       const fileColor = this.tint(i);
       const moduleContours = decoded.moduleContours(i);
-      if (moduleContours) {
-        const [mbx0, mby0, mbx1, mby1] = contoursBounds(moduleContours);
+      const moduleBounds = moduleContours && ringBounds(moduleContours[0]);
+      if (moduleContours && moduleBounds && viewportOverlap(moduleBounds, detailView)) {
+        const [mbx0, mby0, mbx1, mby1] = moduleContours.length === 1 ? moduleBounds : contoursBounds(moduleContours);
         const moduleWidthPx = Math.abs(this.X(mbx1) - this.X(mbx0));
         const moduleHeightPx = Math.abs(this.Y(mby1) - this.Y(mby0));
         // Issue #82 follow-up: a module-level-code region follows the same
@@ -4383,15 +4394,19 @@ export class MapRenderer {
         const rings = decoded.cardContours(local);
         if (!rings || rings.length === 0) return null;
         const global = decoded.raw.symbol_indices[local];
-        const row = decoded.raw.symbols[local];
-        const kind = rowKind(row);
         const exterior = rings[0];
-        const [bx0, by0, bx1, by1] = ringBounds(exterior);
+        const bounds = ringBounds(exterior);
+        // A disjoint class can skip its members unless it is on the path
+        // to the selected or hovered symbol.
+        if (!exemptAncestryGlobal.has(global) && !viewportOverlap(bounds, detailView)) return null;
+        const [bx0, by0, bx1, by1] = bounds;
         const sx0 = this.X(bx0), sx1 = this.X(bx1), sy0 = this.Y(by0), sy1 = this.Y(by1);
         const widthPx = Math.abs(sx1 - sx0);
         const heightPx = Math.abs(sy1 - sy0);
         const shortSidePx = Math.min(widthPx, heightPx);
         if (shortSidePx < CARD_HARD_FLOOR_PX) return null;
+        const row = decoded.raw.symbols[local];
+        const kind = rowKind(row);
         const isSelfOrAncestorOfSelection = selAncestryGlobal.has(global);
         const isHovered = global === hoverGlobal;
         const childrenLocal = decoded.children[local];
@@ -4586,7 +4601,7 @@ export class MapRenderer {
       }
       if (node.expanded && node.memberCount > 0) {
         const header = node.decoded.headerContours(node.local);
-        if (header) {
+        if (header && (exemptAncestryGlobal.has(node.global) || viewportOverlap(contoursBounds(header), detailView))) {
           gCards.appendChild(
             drawContourFill(header, {
               fill: cardFill(node.fileColor, Math.min(1, ratio + 0.15)),

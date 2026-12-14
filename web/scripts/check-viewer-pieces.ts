@@ -12,7 +12,7 @@ import { MapRenderer, worldRingPath, type MapRenderState } from "../src/map/MapR
 import { LabelCollisionGrid, type LabelBox } from "../src/map/labelCollisionGrid";
 import { openMapInFrames } from "../src/map/openMapInFrames";
 import type { RenderGate } from "../src/map/renderGate";
-import { decodeDistrictSymbols, externalReferences, type DecodedDistrictSymbols } from "../src/map/symbolCards";
+import { decodeDistrictSymbols, externalReferences, rollReferences, type DecodedDistrictSymbols } from "../src/map/symbolCards";
 import { ApiRequestError, getMapPiece, getServiceDistrictSymbols } from "../src/api/client";
 import { getLoadProgress } from "../src/api/loadProgress";
 import { terminateJsonWorker } from "../src/api/streaming";
@@ -686,6 +686,10 @@ const caches = renderer as unknown as {
   releaseRenders(): boolean;
   getFootprintBatches: MapRenderer["getFootprintBatches"];
   drawFootprintBatches: MapRenderer["drawFootprintBatches"];
+  drawSymbolCardsPass: MapRenderer["drawSymbolCardsPass"];
+  hoverKey: string | null;
+  symVisible: Set<number>;
+  symScreenAnchor: Map<number, [number, number]>;
   symDecodedByDistrict: Map<number, DecodedDistrictSymbols>;
   symLocalByGlobal: Map<number, { decoded: DecodedDistrictSymbols }>;
   symFullAsked: Set<number>;
@@ -1117,12 +1121,22 @@ const labelGroup = { appendChild: ({ attributes }: { attributes: Map<string, str
 } } as unknown as SVGGElement;
 const documentDescriptor = Object.getOwnPropertyDescriptor(globalThis, "document");
 const styleDescriptor = Object.getOwnPropertyDescriptor(globalThis, "getComputedStyle");
+interface SvgNode {
+  tag: string;
+  attributes: Map<string, string>;
+  children: SvgNode[];
+  appendChild(child: SvgNode): void;
+  setAttribute(name: string, value: string): void;
+  style: Record<string, string>;
+}
+function svgNode(tag: string): SvgNode {
+  const attributes = new Map<string, string>();
+  const children: SvgNode[] = [];
+  return { tag, attributes, children, appendChild: child => children.push(child), setAttribute: attributes.set.bind(attributes), style: {} };
+}
 Object.defineProperty(globalThis, "document", { configurable: true, value: {
   documentElement: {},
-  createElementNS: () => {
-    const attributes = new Map<string, string>();
-    return { attributes, setAttribute: attributes.set.bind(attributes) };
-  },
+  createElementNS: (_namespace: string, tag: string) => svgNode(tag),
 } });
 try {
   const placeLabels = (inView = new Set([...labelIds].reverse())) => caches.placeContentLabels(
@@ -1187,6 +1201,70 @@ try {
   caches.fileFootprintBounds.delete(4);
   assert.deepEqual(drawBatches(edgeView), [["0:0", rings(2, 3, 4, 5, 6)], ["0:1", rings(1)]],
     "a ring with missing bounds is kept");
+
+  const packedRectangle = ([x0, y0, x1, y1]: Bounds) => [
+    [x0, y0, x1 - x0, 0, 0, y1 - y0, x0 - x1, 0].map(n => n * 1e11),
+  ];
+  const visibleLeaf: Bounds = [220, 20, 340, 100];
+  const visibleClass: Bounds = [40, -160, 180, 140];
+  const visibleChild: Bounds = [54, 40, 156, 100];
+  const offscreenHeader: Bounds = [590, 20, 760, 60];
+  const parcel = rectangle([20, -180, 800, 260]);
+  const cardSymbols: DistrictSymbols = {
+    district: 0, files: [0], symbol_indices: [10, 20, 30, 31, 40, 41],
+    symbols: [
+      [0, "leaf", 1, 1, 2, -1, 2, false],
+      [0, "other", 1, 3, 4, -1, 2, false],
+      [0, "Class", 0, 5, 10, -1, 6, false],
+      [0, "member", 2, 7, 9, 30, 3, false],
+      [0, "Remote", 0, 11, 16, -1, 6, false],
+      [0, "remoteMember", 2, 13, 15, 40, 3, false],
+    ],
+    edges: [[10, 41, 1, 0]], kinds: ["call"], module_code_lines: {},
+    symbol_rings: [visibleLeaf, [460, 20, 560, 100], visibleClass, visibleChild,
+      [590, 20, 760, 210], [610, 100, 740, 190]].map(packedRectangle),
+    header_rings: { 30: packedRectangle([40, -160, 180, -110]), 40: packedRectangle(offscreenHeader) },
+    module_rings: { 0: packedRectangle([450, 140, 560, 220]) },
+  };
+  const cardState = state([{ ...pieceA, files: { 0: { ...a, parcel } }, symbols: cardSymbols }]);
+  renderer.loadDocument(cardState.doc, cardState.pieces);
+  Object.assign(caches, { k: 1, tx: 0, ty: 0, VW: 400, VH: 300 });
+  const drawCards = (selHSym: number | null = null, hoverKey: string | null = null, reserveMarkers = true) => {
+    caches.state = { ...cardState, selHSym };
+    caches.hoverKey = hoverKey;
+    const group = svgNode("g");
+    caches.drawSymbolCardsPass(group as unknown as SVGGElement, [0], selHSym, [-32, -32, 432, 332], null, [], reserveMarkers);
+    return { cards: group.children[0].children, labels: group.children[1].children };
+  };
+  const screenPath = (ring: ReturnType<typeof rectangle>) =>
+    ring.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)} ${y.toFixed(1)}`).join("") + "Z";
+  const { cards, labels } = drawCards();
+  assert.deepEqual(cards.map(node => [node.tag, node.attributes.get("data-k"), node.attributes.get("d")]), [
+    ["path", "hs:30", screenPath(rectangle(visibleClass))],
+    ["path", "hs:10", screenPath(rectangle(visibleLeaf))],
+    ["path", "hs:31", screenPath(rectangle(visibleChild))],
+    ["path", undefined, screenPath(parcel)],
+  ], "only visible card geometry and the file outline are emitted, in paint order");
+  assert.deepEqual(labels.map(node => [node.tag, node.attributes.get("data-label-for")]), [["text", "10"], ["text", "31"]]);
+  assert.deepEqual([...caches.symVisible], [30, 10, 31], "a drawn member keeps its class visible with the header and class label clipped");
+  assert.deepEqual(caches.symScreenAnchor.get(30), [110, -10]);
+  const rolledTargets = () => [...rollReferences(decodeDistrictSymbols(cardSymbols), 0, caches.symVisible).out.keys()];
+  assert.deepEqual(rolledTargets(), ["f:0"], "references to a culled card roll up to the file");
+
+  const unreserved = drawCards(null, null, false);
+  assert.deepEqual(unreserved.cards.map(node => node.attributes.get("data-k")), ["hs:30", "hs:10", "hs:31", undefined]);
+  assert.equal(unreserved.labels.some(node => ["20", "40", "41"].includes(node.attributes.get("data-label-for") ?? "")), false,
+    "disjoint symbols are culled even before label placement can reject them");
+
+  for (const [selected, hovered] of [[41, null], [null, "hs:41"]] as const) {
+    const exempt = drawCards(selected, hovered);
+    assert.deepEqual(caches.symScreenAnchor.get(40), [675, 115]);
+    assert.deepEqual(caches.symScreenAnchor.get(41), [675, 145]);
+    assert(caches.symVisible.has(40) && caches.symVisible.has(41), "an offscreen selection or hover keeps its expanded ancestry");
+    assert(exempt.cards.some(node => node.attributes.get("d") === screenPath(rectangle(offscreenHeader))));
+    assert.deepEqual(rolledTargets(), ["s:41"], "links still land on the exempt symbol card");
+  }
+  caches.hoverKey = null;
 } finally {
   caches.anchor = anchor;
   if (styleDescriptor) Object.defineProperty(globalThis, "getComputedStyle", styleDescriptor);
