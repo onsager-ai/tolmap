@@ -7,7 +7,7 @@ import { buildPiecePackageLayout } from "../src/map/packageLayout";
 import { rankViewportDistricts, retainDistricts, viewportRequests, type Bounds, type DistrictViewport } from "../src/map/districtViewport";
 import { buildFootprintIndex, hitTestFootprint, MAX_CELLS_PER_POLY, type FootprintIndex } from "../src/map/footprints";
 import { buildAdj, buildPieceAdjacency } from "../src/map/graph";
-import { FI, LOC } from "../src/map/geometry";
+import { districtColor, FI, LOC } from "../src/map/geometry";
 import { MapRenderer, worldRingPath, type MapRenderState } from "../src/map/MapRenderer";
 import { LabelCollisionGrid, type LabelBox } from "../src/map/labelCollisionGrid";
 import { openMapInFrames } from "../src/map/openMapInFrames";
@@ -1461,6 +1461,8 @@ try {
     reapplyHover(): void;
     keyElements: ReadonlyMap<string, PaintNode[]>;
     keyElementsDirty: boolean;
+    gSymRefs: PaintNode | null;
+    renderSymbolRefs: MapRenderer["renderSymbolRefs"];
     symScreenAnchor: Map<number, [number, number]>;
     cardLabelBoxes: [number, number, number, number][];
     cardedFileBBox: Map<number, [number, number, number, number]>;
@@ -1665,6 +1667,110 @@ try {
     assert.deepEqual(pathAttrs("stroke-opacity", "0.55"), [outline, String(1.6 / 40), null]);
     const header = paths.children.find(node => node.getAttribute("d") === headerPath);
     assert.equal(header?.getAttribute("fill-rule"), "evenodd");
+
+    const packedRectangle = ([x0, y0, x1, y1]: Bounds) =>
+      [x0, y0, x1 - x0, 0, 0, y1 - y0, x0 - x1, 0].map(n => n * 1e11);
+    const cardBounds: Bounds[] = [
+      [20, 90, 200, 320], [30, 160, 170, 220], [410, 90, 560, 260], [420, 160, 550, 220],
+      [690, 90, 790, 260], [700, 160, 775, 220], [60, 330, 65, 335], [20, 330, 45, 355],
+    ];
+    const coordinateReads = cardBounds.map(() => 0);
+    const moduleBounds: Bounds[] = [[20, 45, 100, 80], [380, 45, 460, 80]];
+    const headerBounds: Bounds[] = [[20, 90, 200, 145], [410, 90, 560, 145]];
+    const batchSymbols: DistrictSymbols = {
+      ...cardSymbols,
+      files: [0, 1],
+      symbols: [
+        [0, "A", 0, 1, 20, -1, 20, false], [0, "a", 2, 2, 3, 60, 2, false],
+        [1, "B", 0, 1, 20, -1, 20, false], [1, "b", 2, 2, 3, 62, 2, false],
+        [1, "Far", 0, 21, 40, -1, 20, false], [1, "farChild", 2, 22, 23, 64, 2, false],
+        [0, "tiny", 1, 21, 22, -1, 2, false],
+        [0, "aNameFarTooLongToFitInTheCard", 1, 23, 24, -1, 2, false],
+      ],
+      symbol_indices: [60, 61, 62, 63, 64, 65, 66, 67],
+      symbol_rings: cardBounds.map((bounds, local) => [new Proxy(packedRectangle(bounds), {
+        get(target, prop, receiver) {
+          if (typeof prop === "string" && /^\d+$/.test(prop)) coordinateReads[local]++;
+          return Reflect.get(target, prop, receiver);
+        },
+      })]),
+      header_rings: { 60: [packedRectangle(headerBounds[0])], 62: [packedRectangle(headerBounds[1])] },
+      module_rings: { 0: [packedRectangle(moduleBounds[0])], 1: [packedRectangle(moduleBounds[1])] },
+      edges: [[65, 61, 1, 0]],
+    };
+    const batchState = state([{
+      ...pieceA,
+      files: {
+        0: { ...file(0, 100, "a.ts"), parcel: rectangle([10, 40, 350, 390]) },
+        1: { ...file(0, 500, "b.ts"), parcel: rectangle([370, 40, 860, 390]) },
+      },
+      symbols: batchSymbols,
+    }]);
+    renderer.loadDocument(batchState.doc, batchState.pieces);
+    Object.assign(caches, { state: batchState, k: 1, tx: 0, ty: 0, mapBoxW: 1280, mapBoxH: 720 });
+    const drawBatch = (files: readonly number[], selected: number | null = null) => {
+      caches.state = { ...batchState, selHSym: selected };
+      const cardLayer = new PaintNode();
+      originalCards.call(layers, cardLayer as unknown as SVGGElement, "translate(0 0) scale(1)", files, selected, null, [], selected != null);
+      return cardLayer.children;
+    };
+    const [batchedPaths, batchedLabels] = drawBatch([0, 1]);
+    const batchAttrs = (node: PaintNode) => [
+      node.getAttribute("data-k"), node.getAttribute("d"), node.getAttribute("fill-rule"), node.getAttribute("pointer-events"),
+    ];
+    const boxPath = (bounds: Bounds) => worldRingPath(rectangle(bounds));
+    const batchOutline = [0, 1].map(file => worldRingPath(batchState.doc.P![file])).join(" ");
+    assert.deepEqual(batchedPaths.children.map(batchAttrs), [
+      [null, moduleBounds.map(boxPath).join(" "), "evenodd", "none"],
+      ["hs:60", boxPath(cardBounds[0]), "evenodd", "all"],
+      ["hs:62", boxPath(cardBounds[2]), "evenodd", "all"],
+      [null, headerBounds.map(boxPath).join(" "), "evenodd", "none"],
+      ["hs:61", boxPath(cardBounds[1]), "evenodd", "all"],
+      ["hs:63", boxPath(cardBounds[3]), "evenodd", "all"],
+      [null, batchOutline, null, "none"],
+    ], "module paths go below the cards, headers between depths, and outlines on top");
+    const ink = districtColor(batchState.doc, 0);
+    const attrs = (node: PaintNode, names: string[]) => names.map(name => node.getAttribute(name));
+    assert.deepEqual(attrs(batchedPaths.children[0], ["fill", "stroke", "stroke-width", "stroke-dasharray"]),
+      [`color-mix(in srgb, var(--canvas) 75%, ${ink} 25%)`, "var(--dim)", "0.8", "4 3"]);
+    assert.equal(batchedPaths.children[3].getAttribute("fill"), `color-mix(in srgb, var(--canvas) 30%, ${ink} 70%)`);
+    assert.deepEqual(attrs(batchedPaths.children[6], ["fill", "stroke", "stroke-width", "stroke-opacity"]),
+      ["none", "var(--ink)", "1.6", "0.55"]);
+    assert.deepEqual(batchedLabels.children.flatMap(node => node.getAttribute("data-label-for") ?? []), ["60", "62", "61", "63"]);
+    assert.deepEqual(coordinateReads, [16, 16, 16, 16, 8, 0, 8, 8],
+      "offscreen, below-floor and unlabelled cards measure once without formatting an SVG path");
+    assert.equal(layers.symScreenAnchor.has(64), false);
+
+    drawBatch([0, 1], 65);
+    assert.deepEqual(layers.symScreenAnchor.get(64), [740, 175], "a selected member expands its offscreen class");
+    assert.deepEqual(layers.symScreenAnchor.get(65), [737.5, 190]);
+    const refsLayer = new PaintNode();
+    layers.gSymRefs = refsLayer;
+    layers.renderSymbolRefs(65);
+    assert.equal(refsLayer.children[0].getAttribute("data-symref-target"), "s:61");
+    assert.equal(refsLayer.children[0].getAttribute("d"), "M737.5 190.0 L100.0 190.0",
+      "reference lines join the selected offscreen card to a visible card");
+    layers.gSymRefs = null;
+
+    const batchDecoded = caches.symDecodedByDistrict.get(0)!;
+    const warmCard = batchDecoded.cardGeometry(2);
+    const warmModule = batchDecoded.moduleGeometry(1);
+    drawBatch([0]);
+    drawBatch([0, 1]);
+    assert.deepEqual(coordinateReads.slice(2, 4), [16, 16], "panning back reuses both packed metrics and paths");
+    assert.equal(batchDecoded.cardGeometry(2), warmCard);
+    assert.equal(batchDecoded.moduleGeometry(1), warmModule);
+    Object.assign(caches, { HOVER: false });
+    drawBatch([0]);
+    assert.notEqual(batchDecoded.cardGeometry(2), warmCard, "touch views still prune offscreen geometry");
+    Object.assign(caches, { HOVER: true });
+    const currentModule = batchDecoded.moduleGeometry(1);
+    caches.refreshDecodedSymbols(batchState.districtSymbols, []);
+    assert.notEqual(batchDecoded.moduleGeometry(1), currentModule, "returning to overview clears module paths");
+    const currentCard = batchDecoded.cardGeometry(2);
+    caches.refreshDecodedSymbols(new Map(), [0]);
+    assert.equal(caches.symDecodedByDistrict.has(0), false);
+    assert.notEqual(batchDecoded.cardGeometry(2), currentCard, "district eviction drops geometry while the raw document is still held");
 
     const findNodes = (node: PaintNode, predicate: (node: PaintNode) => boolean): PaintNode[] => [
       ...(predicate(node) ? [node] : []),

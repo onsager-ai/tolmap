@@ -113,7 +113,7 @@ export function ringCentroid(ring: WorldRing): [number, number] {
 }
 
 type ModuleGeometry = { bounds: ReturnType<typeof ringBounds>; exteriorPath: string };
-type CardGeometry = ModuleGeometry & { centroid: [number, number] };
+export type CardGeometry = ModuleGeometry & { centroid: [number, number] };
 
 function emptyBounds(): ModuleGeometry["bounds"] {
   return [Infinity, Infinity, -Infinity, -Infinity];
@@ -206,8 +206,7 @@ export function decodeDistrictSymbols(raw: DistrictSymbols): DecodedDistrictSymb
   for (const bucket of topByFile.values()) bucket.sort((a, b) => rowStart(raw.symbols[a]) - rowStart(raw.symbols[b]));
   for (const bucket of children) bucket.sort((a, b) => rowStart(raw.symbols[a]) - rowStart(raw.symbols[b]));
 
-  // Keep the packed geometry for the district. Cache decoded contours only
-  // for files reached by the current view, which prunes this cache each paint.
+  // Keep packed geometry for the district and decode contours on demand.
   const contoursByFile = new Map<number, Map<number[][], WorldContours>>();
   const contours = (file: number | undefined, rings: number[][] | null | undefined) => {
     if (file == null || !rings?.length) return null;
@@ -260,13 +259,18 @@ export function decodeDistrictSymbols(raw: DistrictSymbols): DecodedDistrictSymb
       if (!ring || ring.length < 2) return cardGeometryByLocal[local] = null;
       const bounds = emptyBounds();
       let sx = 0, sy = 0;
-      const exteriorPath = decodeWorldRing(ring, true, (x, y) => {
+      decodeWorldRing(ring, false, (x, y) => {
         includePoint(bounds, x, y);
         sx += x;
         sy += y;
       });
       const count = Math.floor(ring.length / 2);
-      return cardGeometryByLocal[local] = { bounds, centroid: [sx / count, sy / count], exteriorPath };
+      let exteriorPath: string | undefined;
+      return cardGeometryByLocal[local] = {
+        bounds,
+        centroid: [sx / count, sy / count],
+        get exteriorPath() { return exteriorPath ??= decodeWorldRing(ring, true); },
+      };
     },
     headerPath: local => {
       const cached = headerPathByLocal[local];
@@ -283,12 +287,16 @@ export function decodeDistrictSymbols(raw: DistrictSymbols): DecodedDistrictSymb
       if (cached !== undefined) return cached;
       const rings = raw.module_rings?.[file];
       let geometry: ModuleGeometry | null = null;
-      if (rings?.length) {
+      const exterior = rings?.[0];
+      if (rings && exterior && exterior.length >= 2) {
         const bounds = emptyBounds();
         const measure = (x: number, y: number) => includePoint(bounds, x, y);
-        const exteriorPath = decodeWorldRing(rings[0], true, measure);
-        for (let i = 1; i < rings.length; i++) decodeWorldRing(rings[i], false, measure);
-        if (exteriorPath) geometry = { bounds, exteriorPath };
+        for (const ring of rings) decodeWorldRing(ring, false, measure);
+        let exteriorPath: string | undefined;
+        geometry = {
+          bounds,
+          get exteriorPath() { return exteriorPath ??= decodeWorldRing(exterior, true); },
+        };
       }
       moduleGeometryByFile.set(file, geometry);
       return geometry;
