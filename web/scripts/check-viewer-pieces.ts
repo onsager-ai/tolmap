@@ -1525,7 +1525,7 @@ try {
     cardLabelBoxes: [number, number, number, number][];
     cardedFileBBox: Map<number, [number, number, number, number]>;
   };
-  const root = new PaintNode();
+  const root = Object.assign(new PaintNode(), { ownerDocument: { ...fakeSvg.ownerDocument, querySelectorAll: () => [] } });
   const previousHoverProfile = (caches as unknown as { HOVER: boolean }).HOVER;
   const originalSpot = layers.desktopDistrictLabelSpot;
   const originalCards = layers.drawSymbolCardsPass;
