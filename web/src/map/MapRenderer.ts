@@ -2234,6 +2234,14 @@ export class MapRenderer {
         })()
       : null;
     const filesNeedingCards: number[] = [];
+    let footprintGroup: SVGGElement | null = null;
+    const ensureFootprintGroup = () => {
+      if (!footprintGroup) {
+        footprintGroup = el("g", { transform: world });
+        detail.appendChild(footprintGroup);
+      }
+      return footprintGroup;
+    };
     for (const i of filesInView) {
       if (this.unconnectedDistricts.has(D_(doc, i)) || !this.hasFileGeometry(i)) continue;
       if (CELL && doc.P![String(i)]) {
@@ -2241,6 +2249,7 @@ export class MapRenderer {
         const cx = this.X(p[0]);
         const cy = this.Y(p[1]);
         if (cx < -260 || cx > this.VW + 260 || cy < -260 || cy > this.VH + 260) continue;
+        footprintGroup = null;
         this.plot(detail, defs!, i, dim, ROOMS);
         continue;
       }
@@ -2262,7 +2271,7 @@ export class MapRenderer {
         const d = D_(doc, i);
         const inSymbolGate = !!symbolGateFiles?.has(i);
         if (batchDistricts.has(d) && !alwaysDrawn.has(i) && !inSymbolGate && this.fileFootprintArea.has(i)) continue;
-        const drawn = this.footprint(detail, i, dim, zf0, islandFadeFloorZf, islandExceptionDistricts, folderFiles);
+        const drawn = this.footprint(ensureFootprintGroup, i, dim, zf0, islandFadeFloorZf, islandExceptionDistricts, folderFiles);
         // Use footprint bounds for card culling: older maps can place the
         // file's layout anchor far outside its visible polygon.
         if (inSymbolGate && drawn) filesNeedingCards.push(i);
@@ -2358,6 +2367,7 @@ export class MapRenderer {
       // package/district fills beneath it remain strongly coloured. It is a
       // separate pointer-free element so the generous transparent touch
       // stroke on `node` stays intact.
+      footprintGroup = null;
       if (folderFiles?.has(i)) {
         if (node.tagName === "circle") {
           detail.appendChild(
@@ -2654,11 +2664,12 @@ export class MapRenderer {
       for (const node of Array.from(g.querySelectorAll<SVGElement>("path[data-k],rect[data-k],circle[data-k]:not([data-hub-ring])"))) {
         const [kind, raw] = (node.getAttribute("data-k") ?? "").split(":");
         if (!(kind === "f" && paths.has(doc.F[Number(raw)])) && !(kind === "d" && districts.has(Number(raw)))) continue;
+        const inWorld = kind === "d" || node.hasAttribute("data-footprint-cell");
         const copy = node.cloneNode(false) as SVGElement;
         copy.removeAttribute("data-k"); copy.removeAttribute("class");
-        if (kind === "d") copy.setAttribute("transform", world);
+        if (inWorld) copy.setAttribute("transform", world);
         copy.setAttribute("fill", "none"); copy.setAttribute("stroke", "var(--accent)");
-        copy.setAttribute("stroke-width", String(kind === "d" ? 2 / this.k : 2));
+        copy.setAttribute("stroke-width", String(inWorld ? 2 / this.k : 2));
         copy.setAttribute("stroke-dasharray", kind === "d" ? `${6 / this.k} ${4 / this.k}` : "none");
         copy.setAttribute("pointer-events", "none"); copy.setAttribute("data-impact", kind);
         outlines.appendChild(copy);
@@ -3865,7 +3876,7 @@ export class MapRenderer {
    * fill. Returns whether the footprint was drawn, so the symbol-card pass
    * can use the same viewport and island visibility decisions. */
   private footprint(
-    g: SVGGElement,
+    getGroup: () => SVGGElement,
     i: number,
     dim: ReadonlySet<number> | null,
     zf0: number,
@@ -3874,24 +3885,25 @@ export class MapRenderer {
     folderFiles: ReadonlySet<number> | null,
   ): boolean {
     const { doc, sel, layer } = this.state!;
-    const poly = doc.P![String(i)];
     const d = D_(doc, i);
     const dIsland = this.islandFadeForDistrict(d, zf0, islandFadeFloorZf, islandExceptionDistricts);
     if (!this.islandFadeVisible(dIsland)) return false;
-    let dAttr = "M";
-    let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
-    for (let n = 0; n < poly.length; n++) {
-      const X_ = this.X(poly[n][0]);
-      const Y_ = this.Y(poly[n][1]);
-      dAttr += (n ? "L" : "") + X_.toFixed(1) + " " + Y_.toFixed(1);
-      if (X_ < x0) x0 = X_;
-      if (X_ > x1) x1 = X_;
-      if (Y_ < y0) y0 = Y_;
-      if (Y_ > y1) y1 = Y_;
+    let bounds = this.fileFootprintBounds.get(i);
+    if (!bounds) {
+      const poly = doc.P?.[i];
+      if (!poly) return false;
+      bounds = ringBounds(poly);
     }
-    dAttr += "Z";
+    const [wx0, wy0, wx1, wy1] = bounds;
+    const x0 = this.X(wx0);
+    const y0 = this.Y(wy0);
+    const x1 = this.X(wx1);
+    const y1 = this.Y(wy1);
     const margin = 20;
     if (x1 < -margin || x0 > this.VW + margin || y1 < -margin || y0 > this.VH + margin) return false;
+    const dAttr = this.getFileWorldPath(doc, i);
+    if (!dAttr) return false;
+    const g = getGroup();
     const faded = !!(dim && !dim.has(i));
     const neigh = doc.file_neighbourhoods?.[i];
     const shade = neigh != null ? this.neighbourhoodShade.get(neigh) ?? null : null;
@@ -3921,7 +3933,7 @@ export class MapRenderer {
       fill: fillColor,
       "fill-opacity": dIsland === 1 ? baseOpacity : Math.round(baseOpacity * dIsland * 1000) / 1000,
       stroke: "var(--canvas)",
-      "stroke-width": 0.7,
+      "stroke-width": 0.7 / this.k,
       "stroke-opacity": faded ? 0.35 : 0.85,
       "stroke-linejoin": "round",
       class: "hit",
@@ -3938,6 +3950,7 @@ export class MapRenderer {
     if (sel === i) {
       g.appendChild(el("path", {
         d: dAttr, fill: "none", stroke: "var(--hot)", "stroke-width": 2.2,
+        "vector-effect": "non-scaling-stroke",
         "pointer-events": "none", "data-selected-footprint": i,
       }));
     }
@@ -3945,7 +3958,10 @@ export class MapRenderer {
     // dimming matches #61's selection opacity) -- a separate pointer-free
     // element so the footprint's own hit area is untouched.
     if (folderFiles?.has(i)) {
-      g.appendChild(el("path", { d: dAttr, fill: "none", stroke: "var(--ink)", "stroke-width": 1.4, "pointer-events": "none", "data-folder-highlight": i }));
+      g.appendChild(el("path", {
+        d: dAttr, fill: "none", stroke: "var(--ink)", "stroke-width": 1.4 / this.k,
+        "pointer-events": "none", "data-folder-highlight": i,
+      }));
     }
     return true;
   }

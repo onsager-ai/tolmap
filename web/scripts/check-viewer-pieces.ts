@@ -1242,8 +1242,18 @@ try {
     indexCount = 0;
     textContent = "";
 
+    constructor(public tagName = "") {}
+
     setAttribute(name: string, value: string) { this.attributes.set(name, value); }
     getAttribute(name: string) { return this.attributes.get(name) ?? null; }
+    hasAttribute(name: string) { return this.attributes.has(name); }
+    removeAttribute(name: string) { this.attributes.delete(name); }
+    cloneNode(deep = false): PaintNode {
+      const copy = new PaintNode(this.tagName);
+      copy.attributes = new Map(this.attributes);
+      if (deep) for (const child of this.children) copy.appendChild(child.cloneNode(true));
+      return copy;
+    }
     appendChild(node: PaintNode) { node.parentNode = this; this.children.push(node); }
     replaceChildren() {
       this.clearCount++;
@@ -1254,15 +1264,30 @@ try {
       return this === node || this.children.some(child => child.contains(node));
     }
     querySelectorAll(selector: string): PaintNode[] {
-      assert.equal(selector, "[data-k]");
-      this.indexCount++;
-      return this.children.flatMap(child => [
-        ...(child.attributes.has("data-k") ? [child] : []),
-        ...child.querySelectorAll(selector),
-      ]);
+      if (selector === "[data-k]") {
+        this.indexCount++;
+        return this.children.flatMap(child => [
+          ...(child.attributes.has("data-k") ? [child] : []),
+          ...child.querySelectorAll(selector),
+        ]);
+      }
+      if (selector === "path[data-k],rect[data-k],circle[data-k]:not([data-hub-ring])") {
+        const matches = (node: PaintNode) => node.attributes.has("data-k") && (
+          node.tagName === "path" || node.tagName === "rect" ||
+          (node.tagName === "circle" && !node.attributes.has("data-hub-ring"))
+        );
+        return this.children.flatMap(child => [
+          ...(matches(child) ? [child] : []),
+          ...child.querySelectorAll(selector),
+        ]);
+      }
+      assert.fail(`unexpected selector: ${selector}`);
     }
   }
-  Object.defineProperty(globalThis, "document", { configurable: true, value: { createElementNS: () => new PaintNode() } });
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: { createElementNS: (_ns: string, tagName = "") => new PaintNode(tagName) },
+  });
 
   const districtState = state([{
     ...pieceA,
@@ -1284,6 +1309,7 @@ try {
     desktopDistrictLabelSpot: MapRenderer["desktopDistrictLabelSpot"];
     placeDistrictLabels: MapRenderer["placeDistrictLabels"];
     drawSymbolCardsPass: MapRenderer["drawSymbolCardsPass"];
+    footprint: MapRenderer["footprint"];
     updatePaintedSymbolDetail(): boolean;
     hoverKey: string | null;
     symScreenAnchor: Map<number, [number, number]>;
@@ -1399,6 +1425,7 @@ try {
       state: { ...districtState, selHSym: 10, districtSymbols: new Map([[0, cardSymbols]]) },
       k: 40, tx: 10, ty: 20,
     });
+    caches.fileWorldPath.clear();
     const cardLayer = new PaintNode();
     const world = "translate(10 20) scale(40)";
     originalCards.call(layers, cardLayer as unknown as SVGGElement, world, [0], 10, null, [], false);
@@ -1423,6 +1450,162 @@ try {
     assert.deepEqual(pathAttrs("stroke-opacity", "0.55"), [outline, String(1.6 / 40), null]);
     const header = paths.children.find(node => node.getAttribute("d") === headerPath);
     assert.equal(header?.getAttribute("fill-rule"), "evenodd");
+
+    const findNodes = (node: PaintNode, predicate: (node: PaintNode) => boolean): PaintNode[] => [
+      ...(predicate(node) ? [node] : []),
+      ...node.children.flatMap(child => findNodes(child, predicate)),
+    ];
+    let footprintPolyReads = 0;
+    const rawPoly0 = rectangle([142, 90, 198, 150]);
+    const trackedPoly0 = new Proxy(rawPoly0, {
+      get(target, prop, receiver) {
+        footprintPolyReads++;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const rawPoly2 = rectangle([200, 90, 240, 150]);
+    const rawPoly3 = rectangle([205, 95, 235, 145]);
+    const rawPoly4 = rectangle([900, 90, 940, 150]);
+    const footprintDoc: MapDocument = {
+      ...base,
+      F: ["a.ts", "dot.ts", "c.ts", "d.ts", "offscreen.ts"],
+      N: [
+        [0, 150, 120, 12, 1, 1, 0, 150, 0, 1, 1],
+        [0, 199, 120, 12, 1, 1, 0, 199, 0, 1, 1],
+        [0, 220, 120, 12, 1, 1, 0, 220, 0, 1, 1],
+        [0, 225, 120, 12, 1, 1, 0, 225, 0, 1, 1],
+        [0, 920, 120, 12, 1, 1, 0, 920, 0, 1, 1],
+      ],
+      P: {
+        "0": trackedPoly0,
+        "2": rawPoly2,
+        "3": rawPoly3,
+        "4": rawPoly4,
+      },
+      E: [],
+      districts: {
+        0: { ...base.districts[0], size: 5, c: [180, 120], blob: [rectangle([50, 20, 250, 220])] },
+      },
+      neighbourhoods: {},
+    };
+    const footprintState: MapRenderState = {
+      doc: footprintDoc,
+      districtSymbols: new Map(),
+      geo: "r",
+      layer: "d",
+      sel: 0,
+      selD: null,
+      selSym: null,
+      selHSym: null,
+      route: null,
+      packageGrouping: { depth: 1, groups: [], filePackages: [], fileColors: [] },
+      districtPaths: new Map(),
+      folderFiles: new Set([0]),
+      folderOnlyIslands: false,
+      folderLabels: [],
+      impactFiles: ["a.ts", "dot.ts"],
+      impactDistricts: [0],
+    };
+    renderer.loadDocument(footprintDoc);
+    layers.drawSymbolCardsPass = noop;
+    footprintPolyReads = 0;
+    Object.assign(caches, {
+      state: footprintState, k: 2, tx: 10, ty: 20, VW: 600, VH: 400,
+      fitScale: () => 0.5, mapBoxW: 1280, mapBoxH: 720, reservedChromeBoxes: [],
+    });
+    root.replaceChildren();
+    layers.paint();
+
+    const footprintWorld = "translate(10 20) scale(2)";
+    const expectedWorldPath0 = worldRingPath(rawPoly0);
+    const detail = caches.detailLayer as unknown as PaintNode;
+    const cell0 = findNodes(detail, node => node.getAttribute("data-footprint-cell") === "0")[0];
+    const dot1 = findNodes(detail, node => node.tagName === "circle" && node.getAttribute("data-k") === "f:1")[0];
+    const cell2 = findNodes(detail, node => node.getAttribute("data-footprint-cell") === "2")[0];
+    const cell3 = findNodes(detail, node => node.getAttribute("data-footprint-cell") === "3")[0];
+    assert.ok(cell0 && dot1 && cell2 && cell3, "visible footprints and interleaved dot all render");
+    assert.equal(findNodes(detail, node => node.getAttribute("data-footprint-cell") === "4").length, 0,
+      "offscreen footprints are culled");
+
+    const group0 = cell0.parentNode!;
+    const group2 = cell2.parentNode!;
+    assert.equal(group0.tagName, "g");
+    assert.equal(group0.getAttribute("transform"), footprintWorld, "individual footprints sit inside a world-transformed group");
+    assert.equal(group2.getAttribute("transform"), footprintWorld);
+    assert.equal(cell3.parentNode, group2, "consecutive individual footprints share one world-transformed group");
+    assert.notEqual(group0, group2, "an interleaved non-footprint mark splits the footprint group to preserve z-order");
+    assert.ok(detail.children.indexOf(group0) < detail.children.indexOf(dot1));
+    assert.ok(detail.children.indexOf(dot1) < detail.children.indexOf(group2));
+
+    assert.equal(caches.fileWorldPath.get(0), expectedWorldPath0, "footprint paint caches the file world path");
+    assert.equal(cell0.getAttribute("d"), expectedWorldPath0);
+    assert.equal(cell0.getAttribute("data-cx"), "310.0", "data-cx stays in screen space");
+    assert.equal(cell0.getAttribute("data-cy"), "260.0", "data-cy stays in screen space");
+    assert.equal(cell0.getAttribute("stroke-width"), String(0.7 / 2), "footprint stroke scales by 1/k in world space");
+    assert.equal(cell0.children.length, 1);
+    assert.equal(cell0.children[0].tagName, "title");
+    assert.equal(cell0.children[0].textContent, "a.ts\n12 loc · churn 1 · cplx 1");
+
+    const selected0 = group0.children.find(node => node.getAttribute("data-selected-footprint") === "0");
+    assert.ok(selected0, "selected footprint outline renders in the same world group");
+    assert.equal(selected0.getAttribute("d"), cell0.getAttribute("d"));
+    assert.equal(selected0.getAttribute("stroke-width"), "2.2");
+    assert.equal(selected0.getAttribute("vector-effect"), "non-scaling-stroke");
+
+    const folder0 = group0.children.find(node => node.getAttribute("data-folder-highlight") === "0");
+    assert.ok(folder0, "folder highlight outline renders in the same world group");
+    assert.equal(folder0.getAttribute("d"), cell0.getAttribute("d"));
+    assert.equal(folder0.getAttribute("stroke-width"), String(1.4 / 2));
+
+    const comparisonGroup = findNodes(root, node => node.hasAttribute("data-comparison-outlines"))[0];
+    assert.ok(comparisonGroup, "comparison outlines render");
+    const impactFootprint = comparisonGroup.children.find(
+      node => node.getAttribute("data-impact") === "f" && node.hasAttribute("data-footprint-cell"),
+    );
+    const impactDot = comparisonGroup.children.find(
+      node => node.getAttribute("data-impact") === "f" && node.tagName === "circle",
+    );
+    const impactDistrict = comparisonGroup.children.find(node => node.getAttribute("data-impact") === "d");
+    assert.ok(impactFootprint && impactDot && impactDistrict);
+    assert.equal(impactFootprint.getAttribute("d"), expectedWorldPath0);
+    assert.equal(impactFootprint.getAttribute("transform"), footprintWorld, "cloned footprint carries world transform");
+    assert.equal(impactFootprint.getAttribute("stroke-width"), String(2 / 2));
+    assert.equal(impactFootprint.getAttribute("stroke-dasharray"), "none");
+    assert.equal(impactDot.getAttribute("transform"), null, "screen-space marks stay untransformed");
+    assert.equal(impactDot.getAttribute("stroke-width"), "2");
+    assert.equal(impactDistrict.getAttribute("transform"), footprintWorld);
+    assert.equal(impactDistrict.getAttribute("stroke-dasharray"), `${6 / 2} ${4 / 2}`);
+
+    const readsAfterFirstPaint = footprintPolyReads;
+    assert.ok(readsAfterFirstPaint > 0, "cold paint reads the polygon once to cache its world path");
+    Object.assign(caches, { tx: -30, ty: 5 });
+    root.replaceChildren();
+    layers.paint();
+    assert.equal(footprintPolyReads, readsAfterFirstPaint,
+      "panning reuses cached bounds and fileWorldPath without scanning polygon vertices");
+    const pannedCell0 = findNodes(root, node => node.getAttribute("data-footprint-cell") === "0")[0];
+    assert.equal(pannedCell0.parentNode?.getAttribute("transform"), "translate(-30 5) scale(2)");
+    assert.equal(pannedCell0.getAttribute("d"), expectedWorldPath0);
+    assert.equal(pannedCell0.getAttribute("data-cx"), "270.0");
+    assert.equal(pannedCell0.getAttribute("data-cy"), "245.0");
+
+    caches.fileFootprintBounds.delete(4);
+    let culledGroupCalls = 0;
+    const culledDrawn = layers.footprint(
+      () => { culledGroupCalls++; return new PaintNode("g") as unknown as SVGGElement; },
+      4, null, 4, 1, new Set(), null,
+    );
+    assert.equal(culledDrawn, false, "missing cached bounds falls back to ring bounds and still culls offscreen files");
+    assert.equal(culledGroupCalls, 0, "culled footprints never allocate an empty world group");
+
+    caches.fileFootprintBounds.delete(0);
+    const fallbackGroup = new PaintNode("g");
+    const fallbackDrawn = layers.footprint(
+      () => fallbackGroup as unknown as SVGGElement,
+      0, null, 4, 1, new Set(), null,
+    );
+    assert.equal(fallbackDrawn, true, "missing cached bounds falls back to ring bounds and draws visible files");
+    assert.equal(fallbackGroup.children[0]?.getAttribute("d"), expectedWorldPath0);
   } finally {
     layers.desktopDistrictLabelSpot = originalSpot;
     layers.drawSymbolCardsPass = originalCards;
