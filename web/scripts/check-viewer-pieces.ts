@@ -718,7 +718,9 @@ const caches = renderer as unknown as {
   fileFootprintBounds: Map<number, Bounds>;
   fileWorldPath: Map<number, string>;
   getFileWorldPath: MapRenderer["getFileWorldPath"];
-  neighbourhoodGutters: Map<number, string>;
+  neighbourhoodGutters: Map<number, unknown>;
+  drawNeighbourhoodGutters: MapRenderer["drawNeighbourhoodGutters"];
+  syncDocumentPieces: MapRenderer["syncDocumentPieces"];
   indexPiece(doc: MapDocument, piece: MapDistrictDetail): unknown;
   holdRenders(): void;
   releaseRenders(): boolean;
@@ -1288,6 +1290,90 @@ try {
     configurable: true,
     value: { createElementNS: (_ns: string, tagName = "") => new PaintNode(tagName) },
   });
+
+  {
+    const near = rectangle([1, 1, 2, 2]);
+    const far = rectangle([1, 7, 2, 8]);
+    const edge = rectangle([3, 1, 5, 2]);
+    const otherNeighbourhood = rectangle([1, 9, 2, 10]);
+    const otherDistrict = rectangle([12, 1, 13, 2]);
+    let ringReads = 0;
+    const tracked = new Proxy(near, {
+      get(target, prop, receiver) {
+        ringReads++;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const gutterPieceA: MapDistrictDetail = {
+      ...pieceA, neighbourhoods: {
+        "0-0": { ...pieceA.neighbourhoods["0-0"], blob: [tracked, [], far, edge] },
+        "0-1": { d: 0, label: "Far", size: 1, blob: [otherNeighbourhood] },
+      },
+    };
+    const gutterPieceB: MapDistrictDetail = {
+      ...pieceB, neighbourhoods: {
+        "1-0": { d: 1, label: "Other", size: 1, blob: [otherDistrict] },
+      },
+    };
+    const gutterState = state([gutterPieceA, gutterPieceB]);
+    gutterState.doc.districts = { ...base.districts, 0: { ...base.districts[0], class: "island" } };
+    renderer.loadDocument(gutterState.doc, gutterState.pieces);
+    Object.assign(caches, { state: gutterState, k: 2 });
+    const transform = "translate(5 10) scale(2)";
+    const drawGutters = (view: Bounds, focused: number | null = null, world = transform) => {
+      const group = new PaintNode("g");
+      caches.drawNeighbourhoodGutters(group as unknown as SVGGElement, world, view, 0.75, 0.5,
+        new Set(), focused, new Set([0, 1]));
+      return group.children;
+    };
+    const path = (...rings: (typeof near)[]) => rings.map(worldRingPath).join("");
+    const nearView: Bounds = [0, 0, 4, 3];
+    assert.deepEqual(drawGutters([6, 0, 7, 10]), [], "disjoint gutter districts emit no SVG group");
+    assert.deepEqual(drawGutters([0, 4, 4, 5]), [], "a view between blobs emits no paths");
+    assert.deepEqual(drawGutters(nearView).flatMap(group => group.children.map(node => node.getAttribute("d"))),
+      [path(near, edge), path(near, edge)], "unfocused gutters join visible subpaths across a gap");
+    const cachedGutters = caches.neighbourhoodGutters.get(0) as { path: string };
+    assert.equal(cachedGutters.path, path(near, far, edge, otherNeighbourhood));
+    const [contained] = drawGutters([0, 0, 6, 10]);
+    assert.deepEqual(contained.children.map(node => node.getAttribute("d")), [cachedGutters.path, cachedGutters.path],
+      "a contained district emits its full cached path");
+    assert.equal(contained.children[1].getAttribute("stroke-opacity"), String(0.3 * 0.5));
+    const [allOverlap] = drawGutters([1.5, 0, 4, 10]);
+    assert.deepEqual(allOverlap.children.map(node => node.getAttribute("d")), [cachedGutters.path, cachedGutters.path],
+      "all blobs intersecting the view keep the full cached path");
+
+    const [focused] = drawGutters(nearView, 0);
+    const [halo, ink] = focused.children;
+    assert.equal(focused.tagName, "g");
+    assert.equal(focused.getAttribute("transform"), transform);
+    assert.equal(focused.children.length, 2, "focus culls the offscreen neighbourhood");
+    assert.equal(halo.getAttribute("d"), path(near, edge));
+    assert.equal(ink.getAttribute("d"), path(near, edge));
+    assert.equal(halo.getAttribute("stroke-width"), String(3.2 / 2));
+    assert.equal(halo.getAttribute("stroke-opacity"), String(0.9 * 0.5));
+    assert.equal(ink.getAttribute("stroke-width"), String(0.7 / 2));
+    assert.equal(ink.getAttribute("stroke-opacity"), String(0.35 * 0.5));
+    assert.equal(ink.getAttribute("data-k"), "n:0-0");
+    const mixed = drawGutters([0, 0, 14, 10], 0);
+    assert.equal(mixed.length, 1, "focused and unfocused gutters share one world group");
+    assert.deepEqual(mixed[0].children.map(node => node.getAttribute("data-k")), [null, "n:0-0", null, "n:0-1", null, null]);
+
+    const cachedReads = ringReads;
+    assert.ok(cachedReads > 0);
+    const pannedTransform = "translate(-3 -12) scale(2)";
+    const [panned] = drawGutters([0, 6, 4, 8], 0, pannedTransform);
+    assert.equal(panned.getAttribute("transform"), pannedTransform);
+    assert.deepEqual(panned.children.map(node => node.getAttribute("d")), [path(far), path(far)]);
+    assert.equal(ringReads, cachedReads, "panning uses cached world paths and does not read ring coordinates");
+    assert.equal(caches.neighbourhoodGutters.get(0), cachedGutters);
+
+    const remaining = state([gutterPieceB]);
+    const retainedGutters = caches.neighbourhoodGutters.get(1);
+    caches.syncDocumentPieces(remaining.doc, gutterState.pieces, remaining.pieces!);
+    assert.equal(caches.neighbourhoodGutters.has(0), false, "eviction drops the district's cached gutters");
+    assert.ok(retainedGutters);
+    assert.equal(caches.neighbourhoodGutters.get(1), retainedGutters);
+  }
 
   const districtState = state([{
     ...pieceA,

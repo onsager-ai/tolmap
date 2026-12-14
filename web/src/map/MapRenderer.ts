@@ -112,6 +112,41 @@ type FootprintBatch = {
   parts: { file: number; end: number }[];
 };
 
+type GutterBlob = { bounds: Bounds; end: number };
+type NeighbourhoodGutter = { id: string; bounds: Bounds; path: string; blobs: readonly GutterBlob[] };
+type NeighbourhoodGutters = {
+  bounds: Bounds | null;
+  path: string;
+  blobs: readonly GutterBlob[];
+  items: readonly NeighbourhoodGutter[];
+};
+
+function extendGutterBounds(bounds: Bounds | null, box: Bounds): Bounds {
+  return bounds ? [
+    Math.min(bounds[0], box[0]), Math.min(bounds[1], box[1]),
+    Math.max(bounds[2], box[2]), Math.max(bounds[3], box[3]),
+  ] : box;
+}
+
+function sliceVisibleGutters(path: string, blobs: readonly GutterBlob[], bounds: Bounds, view: Bounds): string {
+  if (bounds[0] >= view[0] && bounds[1] >= view[1] && bounds[2] <= view[2] && bounds[3] <= view[3]) return path;
+
+  let visible = "";
+  let start = 0;
+  let runStart = 0;
+  for (const { bounds: blobBounds, end } of blobs) {
+    if (!viewportOverlap(blobBounds, view)) {
+      if (runStart < start) visible += path.slice(runStart, start);
+      runStart = end;
+    }
+    start = end;
+  }
+  // No excluded blobs means we can reuse the whole path, even for a partial view.
+  if (runStart === 0) return path;
+  if (runStart < path.length) visible += path.slice(runStart);
+  return visible;
+}
+
 type DistrictIndex = {
   files: number[];
   neighbourhoods: string[];
@@ -397,7 +432,7 @@ export class MapRenderer {
   // and the spatial index is built on the district's first hit test.
   private districtMedianArea: Map<number, number> = new Map();
   private footprintBatches = new Map<number, FootprintBatch[]>();
-  private neighbourhoodGutters = new Map<number, string>();
+  private neighbourhoodGutters = new Map<number, NeighbourhoodGutters>();
   private footprintIndexes = new Map<number, FootprintIndex>();
   private fileFootprintBounds = new Map<number, Bounds>();
   private fileWorldPath = new Map<number, string>();
@@ -2431,7 +2466,7 @@ export class MapRenderer {
       const fills = el("g", { transform: world });
       detail.appendChild(fills);
       this.drawFootprintBatches(fills, batchDistricts, detailView, alwaysDrawn, symbolGateFiles!, dim != null, zf0, islandFadeFloorZf, islandExceptionDistricts);
-      this.drawNeighbourhoodGutters(detail, world, zf0, islandFadeFloorZf, islandExceptionDistricts, selD, detailDistricts);
+      this.drawNeighbourhoodGutters(detail, world, detailView, zf0, islandFadeFloorZf, islandExceptionDistricts, selD, detailDistricts);
       // Issue #82 C2: symbol cards, drawn on top of every footprint/gutter
       // above. Populates symVisible/symScreenAnchor/symDecodedByDistrict for
       // the reference-line pass at the very end of paint() (below) and for a
@@ -4105,11 +4140,23 @@ export class MapRenderer {
    * neighbourhood path has no way to expose one neighbourhood's outline on
    * its own (the SAME reason a multi-polygon district gets one path PER
    * polygon under a shared data-k rather than one path for all of them). */
-  private drawNeighbourhoodGutters(g: SVGGElement, transform: string, zf0: number, islandFadeFloorZf: number, islandExceptionDistricts: Set<number>, focusedDistrict: number | null, visible: ReadonlySet<number>) {
+  private drawNeighbourhoodGutters(g: SVGGElement, transform: string, detailView: Bounds, zf0: number, islandFadeFloorZf: number, islandExceptionDistricts: Set<number>, focusedDistrict: number | null, visible: ReadonlySet<number>) {
     const { doc } = this.state!;
     if (!doc.neighbourhoods) return;
-    const seg = (poly: Array<[number, number]>) => "M" + poly.map((q) => this.X(q[0]).toFixed(1) + " " + this.Y(q[1]).toFixed(1)).join("L") + "Z";
     let world: SVGGElement | undefined;
+    const appendGutter = (path: string, iFade: number, id?: string) => {
+      if (!world) {
+        world = el("g", { transform });
+        g.appendChild(world);
+      }
+      world.appendChild(el("path", { d: path, fill: "none", stroke: "var(--canvas)", "stroke-width": 3.2 / this.k, "stroke-opacity": 0.9 * iFade, "stroke-linejoin": "round", "pointer-events": "none" }));
+      const outline = el("path", {
+        d: path, fill: "none", stroke: "var(--ink)", "stroke-width": 0.7 / this.k,
+        "stroke-opacity": (id === undefined ? 0.3 : 0.35) * iFade, "stroke-linejoin": "round", "pointer-events": "none",
+      });
+      if (id !== undefined) outline.setAttribute("data-k", "n:" + id);
+      world.appendChild(outline);
+    };
     for (const [d, ids] of this.districtNeighbourhoods) {
       if (!visible.has(d) || !ids.length) continue;
       const district = doc.districts[String(d)];
@@ -4117,32 +4164,49 @@ export class MapRenderer {
       const faint = districtClass(district) === "island";
       const iFade = faint ? this.islandFadeForDistrict(d, zf0, islandFadeFloorZf, islandExceptionDistricts) : 1;
       if (faint && !this.islandFadeVisible(iFade)) continue;
+      const cache = this.getNeighbourhoodGutters(doc.neighbourhoods, d, ids);
+      if (!cache.bounds || !viewportOverlap(cache.bounds, detailView)) continue;
       if (d === focusedDistrict) {
-        world = undefined;
-        for (const id of ids) {
-          const n = doc.neighbourhoods![id];
-          let segD = "";
-          for (const poly of n.blob) if (poly.length >= 3) segD += seg(poly);
-          if (!segD) continue;
-          g.appendChild(el("path", { d: segD, fill: "none", stroke: "var(--canvas)", "stroke-width": 3.2, "stroke-opacity": 0.9 * iFade, "stroke-linejoin": "round", "pointer-events": "none" }));
-          g.appendChild(el("path", { d: segD, fill: "none", stroke: "var(--ink)", "stroke-width": 0.7, "stroke-opacity": 0.35 * iFade, "stroke-linejoin": "round", "pointer-events": "none", "data-k": "n:" + id }));
+        for (const { id, path, blobs, bounds } of cache.items) {
+          if (!viewportOverlap(bounds, detailView)) continue;
+          const visiblePath = sliceVisibleGutters(path, blobs, bounds, detailView);
+          if (visiblePath) appendGutter(visiblePath, iFade, id);
         }
       } else {
-        let combined = this.neighbourhoodGutters.get(d);
-        if (combined === undefined) {
-          combined = ids.flatMap(id => doc.neighbourhoods![id].blob)
-            .filter(poly => poly.length >= 3).map(worldRingPath).join("");
-          this.neighbourhoodGutters.set(d, combined);
-        }
-        if (!combined) continue;
-        if (!world) {
-          world = el("g", { transform });
-          g.appendChild(world);
-        }
-        world.appendChild(el("path", { d: combined, fill: "none", stroke: "var(--canvas)", "stroke-width": 3.2 / this.k, "stroke-opacity": 0.9 * iFade, "stroke-linejoin": "round", "pointer-events": "none" }));
-        world.appendChild(el("path", { d: combined, fill: "none", stroke: "var(--ink)", "stroke-width": 0.7 / this.k, "stroke-opacity": 0.3 * iFade, "stroke-linejoin": "round", "pointer-events": "none" }));
+        const combined = sliceVisibleGutters(cache.path, cache.blobs, cache.bounds, detailView);
+        if (combined) appendGutter(combined, iFade);
       }
     }
+  }
+
+  private getNeighbourhoodGutters(neighbourhoods: NonNullable<MapDocument["neighbourhoods"]>, district: number, ids: readonly string[]): NeighbourhoodGutters {
+    const cached = this.neighbourhoodGutters.get(district);
+    if (cached) return cached;
+    let bounds: Bounds | null = null;
+    let path = "";
+    const blobs: GutterBlob[] = [];
+    const items: NeighbourhoodGutter[] = [];
+    for (const id of ids) {
+      let itemBounds: Bounds | null = null;
+      let itemPath = "";
+      const itemBlobs: GutterBlob[] = [];
+      for (const poly of neighbourhoods[id].blob) {
+        if (poly.length < 3) continue;
+        const box = ringBounds(poly);
+        itemBounds = extendGutterBounds(itemBounds, box);
+        itemPath += worldRingPath(poly);
+        itemBlobs.push({ bounds: box, end: itemPath.length });
+        // The district path contains the same subpaths at a different offset.
+        blobs.push({ bounds: box, end: path.length + itemPath.length });
+      }
+      if (!itemBounds) continue;
+      items.push({ id, bounds: itemBounds, path: itemPath, blobs: itemBlobs });
+      bounds = extendGutterBounds(bounds, itemBounds);
+      path += itemPath;
+    }
+    const gutters = { bounds, path, blobs, items };
+    this.neighbourhoodGutters.set(district, gutters);
+    return gutters;
   }
 
   /** B4 scope item 5: neighbourhood labels, from `neighbourhoods[id].label`.
