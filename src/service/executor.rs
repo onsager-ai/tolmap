@@ -108,6 +108,10 @@ pub trait EventSink {
     /// Checked early map bytes, before the write-map stage event is delivered.
     /// The default ignores early maps and waits for final artifact adoption.
     fn map_written(&mut self, _map: Bytes) {}
+    /// Whether to log the service warning when running as an ordinary user.
+    fn warn_if_unprivileged(&self) -> bool {
+        true
+    }
 }
 
 /// Cancellation state and the child process group to kill. `child_started`
@@ -923,7 +927,7 @@ pub(crate) fn run_child(
             command.uid(hardening.uid);
             command.gid(hardening.gid);
             announce_drop_once(hardening.uid, hardening.gid);
-        } else {
+        } else if sink.warn_if_unprivileged() {
             warn_unprivileged_once();
         }
     }

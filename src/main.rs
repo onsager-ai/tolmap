@@ -61,10 +61,10 @@ enum Command {
     PersonalGithubCredential { operation: String },
     /// Register and index committed local or GitHub source.
     Add(tolmap::personal::AddArgs),
-    /// List registrations and last observed freshness; never index or fetch.
+    /// List registered repositories and their last observed freshness.
     Repos {
-        /// Output format: `json` (default) or tab-separated `text`.
-        #[arg(long, default_value = "json", value_parser = ["json", "text"])]
+        /// Output format: `text` table (default) or `json`.
+        #[arg(long, default_value = "text", value_parser = ["json", "text"])]
         format: String,
     },
     /// Browse and manage the shared personal repository library.
@@ -75,13 +75,13 @@ enum Command {
     },
     /// Remove a registration and its tolmap-owned history and source.
     Rm { name: String },
-    /// Summarize districts in a stored map (docs/QUERY.md).
+    /// Summarize districts in a stored map.
     Overview(tolmap::query::QueryOptions),
-    /// Locate a file or symbol in a stored map (docs/QUERY.md).
+    /// Locate a file or symbol in a stored map.
     Where(tolmap::query::WhereArgs),
-    /// Direct incoming/outgoing map imports (docs/QUERY.md).
+    /// List direct incoming and outgoing imports.
     Deps(tolmap::query::DepsArgs),
-    /// Find a file import path, never a runtime call chain (docs/QUERY.md).
+    /// Find an import path between files.
     Route(tolmap::query::RouteArgs),
     /// Inspect committed snapshot freshness without indexing.
     Status(StatusCliArgs),
@@ -106,26 +106,19 @@ enum Command {
         #[arg(long, conflicts_with_all=["checkout","graph"])]
         snapshot: Option<String>,
         /// Source root inside the repository. Detected when omitted (see
-        /// `tolmap detect`) -- an explicit value always wins over detection,
-        /// since the repository holds intent and a maintainer's override is
-        /// intent (docs/ARCHITECTURE.md). Required with `--graph`.
+        /// `tolmap detect`). An explicit value overrides detection.
         ///
         /// Repeatable, paired positionally with `--lang` by occurrence order
         /// (the Nth `--pkg` pairs with the Nth `--lang`): `--pkg . --lang go
-        /// --pkg web/ui --lang ts` unions two sources (see
-        /// `extract::build_multi_source`) instead of building one. With 0 or
-        /// 1 occurrences, behaves exactly as before (single source, detected
-        /// when omitted).
+        /// --pkg web/ui --lang ts` maps both sources together.
         #[arg(long)]
         pkg: Vec<String>,
-        /// Required with `--graph`; detected when omitted otherwise. See
-        /// `--pkg` for the repeatable/paired form.
+        /// Source language. Detected when omitted. Each occurrence pairs
+        /// with the corresponding `--pkg`.
         #[arg(long, value_parser = ["py", "go", "ts", "rs"])]
         lang: Vec<String>,
-        /// Union every source `tolmap detect` finds that clears the
-        /// `--all-sources` floor (`detect::ALL_SOURCES_MIN_FILES` files and
-        /// `detect::ALL_SOURCES_MIN_SHARE` of detected source files) instead
-        /// of building one language. Mutually exclusive with `--pkg`/`--lang`.
+        /// Map every detected source above the minimum file count and share.
+        /// Mutually exclusive with `--pkg` and `--lang`.
         #[arg(long)]
         all_sources: bool,
         /// Name for the output map; required with `--graph`.
@@ -159,14 +152,10 @@ enum Command {
         /// OpenRouter model id when `--namer model` is selected.
         #[arg(long)]
         namer_model: Option<String>,
-        /// A pre-extracted graph (from `dump-graph`) to run the pipeline on
-        /// instead of parsing `repo`. `pkg`/`lang`/`--all-sources` are
-        /// ignored with this (the graph already carries its source(s)), and
-        /// `name` is required, since there is no repository directory to
-        /// name the map after.
+        /// Build from an extracted graph with its own sources. Requires `--name`.
         #[arg(long)]
         graph: Option<PathBuf>,
-        /// Reference graph source (issue #110): `hand` (the default), the
+        /// Reference graph source: `hand` (the default), the
         /// tree-sitter resolver, or `scip`, which runs each language's SCIP
         /// indexer (scip-python, scip-go, scip-typescript on PATH, or
         /// TOLMAP_SCIP_PYTHON/_GO/_TYPESCRIPT) without installing any
@@ -177,7 +166,7 @@ enum Command {
         /// `--graph`.
         #[arg(long, default_value_t = tolmap::extract::RefsMode::default())]
         refs: tolmap::extract::RefsMode,
-        /// With `--refs scip` (issue #110 P1c): `off` installs nothing;
+        /// With `--refs scip`, `off` installs nothing;
         /// `sandbox` installs a TypeScript workspace's npm dependencies
         /// from its pnpm or npm lockfile before scip-typescript, inside
         /// nsjail with lifecycle scripts off and network only to
@@ -199,6 +188,7 @@ enum Command {
         out: PathBuf,
     },
     /// Dump the weighted graph after blending and pruning.
+    #[command(hide = true)]
     DumpBlend {
         /// Repository checkout to extract.
         repo: PathBuf,
@@ -220,11 +210,8 @@ enum Command {
         #[arg(long, default_value_t = tolmap::pipeline::PruneVariant::NodeRelative)]
         prune_variant: tolmap::pipeline::PruneVariant,
     },
-    /// Extraction only: parse a repository and dump the resulting graph as
-    /// JSON, without running blend/prune/partition/layout. Exists so a small
-    /// fixture's graph can be pre-extracted once and checked in for CI to
-    /// consume via `build --graph`, since CI cannot clone the fixture repos
-    /// on every push.
+    /// Extract a repository's reference graph as JSON for `build --graph`.
+    #[command(hide = true)]
     DumpGraph {
         repo: PathBuf,
         /// Defaults to a single "." / "py" source when neither `--pkg`,
@@ -238,17 +225,13 @@ enum Command {
         all_sources: bool,
         #[arg(long)]
         out: PathBuf,
-        /// Eval instrumentation only (finding 47). Which reference graph to
-        /// dump: `hand` (the default, as for `build`) keeps every existing
-        /// dump, including the checked-in `data/ci/*.graph.json`,
-        /// byte-identical. No dependency installs, whatever `build` is
-        /// configured to do. `scip` dumps exactly the graph a `build --refs
-        /// scip` partitions, so `eval/scip_churn.py` can take it apart and
-        /// rebuild variants of it through `build --graph`.
+        /// Reference graph source. Defaults to `hand`. With `scip`, dumps
+        /// the graph that `build --refs scip` would partition. Skips dependency installs.
         #[arg(long, default_value_t = tolmap::extract::RefsMode::Hand)]
         refs: tolmap::extract::RefsMode,
     },
     /// Compare district placement and modularity between two maps.
+    #[command(hide = true)]
     Parity {
         /// Reference map JSON file.
         reference: PathBuf,
@@ -258,10 +241,7 @@ enum Command {
         #[arg(long)]
         idf_names: Option<PathBuf>,
     },
-    /// Auto-detect language and source root from a bare clone, and print
-    /// what was found and why -- the thing to run when a map looks wrong
-    /// (see docs/FINDINGS.md finding 7: a wrong `--pkg` fails silently, not
-    /// loudly, so this exists to make the choice visible and overridable).
+    /// Show the detected language and source root, with evidence for the selection.
     Detect {
         checkout: Option<PathBuf>,
         #[arg(long, conflicts_with = "checkout")]
@@ -271,9 +251,8 @@ enum Command {
         #[arg(long, conflicts_with = "checkout")]
         snapshot: Option<String>,
     },
-    /// What a change does to the map (issue #170, docs/CHECK.md): the
-    /// districts it crosses and the change in modularity with the base
-    /// partition held fixed, with the cross-district edges behind it. Exits
+    /// Measure which districts a change crosses and how modularity changes
+    /// with the base partition held fixed. Lists the cross-district edges. Exits
     /// 0 pass, 1 a threshold crossed, 2 usage or input error, 3 internal
     /// error. With no threshold flag the calibrated defaults apply
     /// (--max-districts 4 --max-dq 0.0001); --report-only applies none.
@@ -327,11 +306,9 @@ enum Command {
         #[arg(long, default_value = "text", value_parser = ["text", "json"])]
         format: String,
     },
-    /// Structural debt findings (issues #250, #251, #303; docs/API.md): district
-    /// cycles, misplaced files, god files, hotspots, files with no inbound
-    /// edge found and hidden coupling, computed from a stored map alone.
-    /// Prints a `DebtReport` as
-    /// text or JSON, or the equivalent lens TOML (`--format lens`), which
+    /// Report structural debt from a stored map, including district cycles,
+    /// misplaced files, god files, hotspots, files with no inbound edge found
+    /// and hidden coupling. Prints text, JSON, or lens TOML (`--format lens`), which
     /// `tolmap lens check` accepts. Counts are lower bounds; the map is
     /// never changed. Exits 0, or 2 when the map cannot be read.
     Debt {
@@ -371,28 +348,21 @@ enum Command {
         partition_from: Option<PathBuf>,
     },
 
-    /// Lenses (issue #241, docs/API.md): named overlays of areas, paths and
-    /// notes kept in `.tolmap/lenses/<name>.toml`.
+    /// Work with named map overlays of areas, paths and notes.
     Lens {
         #[command(subcommand)]
         command: LensCommand,
     },
-    /// Organization maps (issue #255, docs/API.md): several repositories,
+    /// Work with organization maps of several repositories,
     /// each pinned to a full commit in a `<name>.org.toml` manifest, read
     /// as one system through their declared dependencies.
     Org {
         #[command(subcommand)]
         command: OrgCommand,
     },
-    /// Step 2 of the polyglot union-extraction work (docs/FINDINGS.md
-    /// finding 13): measures what `--all-sources` (or an explicit
-    /// `--pkg`/`--lang` set) actually produces on a repository -- candidate
-    /// and kept edges split intra/cross-language, per-signal cross-language
-    /// edge mass, below-prune-floor share per language, NMI/adjusted-Rand
-    /// between district membership and language, and projection drift
-    /// against each language's own single-source map. Writes the full
-    /// measurement to `--out` as JSON and prints a human summary. Does not
-    /// change the map pipeline itself -- see `src/polyglot.rs`'s module doc.
+    /// Measure how combining sources affects graph edges and districts across languages.
+    /// Writes the full measurements to `--out` as JSON and prints a summary.
+    #[command(hide = true)]
     PolyglotReport {
         repo: PathBuf,
         #[arg(long)]
@@ -410,10 +380,11 @@ enum Command {
         prune_variant: tolmap::pipeline::PruneVariant,
     },
     /// Run one isolated indexing job from JSON on stdin.
+    #[command(hide = true)]
     Worker,
     #[command(hide = true)]
     EtaReplay { timeline: PathBuf },
-    /// Runs COMMAND inside the dependency-install sandbox (issue #110 P1c)
+    /// Runs COMMAND inside the dependency-install sandbox
     /// exactly as `--install sandbox` would run the package manager: same
     /// nsjail mounts, uid, environment and registry-only egress proxy, with
     /// REPO mounted read-write at its own path and as the working
@@ -449,9 +420,9 @@ enum LensCommand {
         #[arg(long, default_value = "text", value_parser = ["text", "json"])]
         format: String,
     },
-    /// Proposes starting lenses from a stored map's landmarks and edges
-    /// (issue #249): `entry-routes`, `district-tour` and `crossings`. Every
-    /// hop is computed and a lower bound; the same map gives byte-identical
+    /// Proposes `entry-routes`, `district-tour` and `crossings` lenses from a
+    /// stored map's landmarks and edges. Every hop is computed and a lower
+    /// bound; the same map gives byte-identical
     /// files. Writes `<name>.toml` into `--out`, or prints them to stdout
     /// without it, so nothing is written into a repository unasked. A lens
     /// with nothing to suggest (no `entry` landmark, say) is not written, and
@@ -702,18 +673,38 @@ fn render_repos_text(rows: &[serde_json::Value]) -> String {
             .unwrap_or("-")
     }
 
-    rows.iter()
-        .map(|row| {
+    if rows.is_empty() {
+        return "No repositories indexed yet. Run `tolmap add .` to map a repository.".to_owned();
+    }
+
+    let headers = ["NAME", "KIND", "FRESHNESS", "COMMIT", "INDEXED"];
+    let table = std::iter::once(headers)
+        .chain(rows.iter().map(|row| {
             let commit = value(row, &["snapshot", "commit"]);
-            let short_commit = commit.get(..12).unwrap_or(commit);
             [
                 value(row, &["repository", "name"]),
                 value(row, &["repository", "kind"]),
                 value(row, &["freshness"]),
-                short_commit,
+                commit.get(..12).unwrap_or(commit),
                 value(row, &["snapshot", "indexed_at"]),
             ]
-            .join("\t")
+        }))
+        .collect::<Vec<_>>();
+    let [name_width, kind_width, freshness_width, commit_width] = std::array::from_fn(|column| {
+        table
+            .iter()
+            .map(|row| row[column].chars().count())
+            .max()
+            .unwrap_or(0)
+    });
+
+    table
+        .into_iter()
+        .map(|[name, kind, freshness, commit, indexed]| {
+            format!(
+                "{name:<name_width$}  {kind:<kind_width$}  {freshness:<freshness_width$}  \
+                 {commit:<commit_width$}  {indexed}"
+            )
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -797,7 +788,7 @@ fn run_query(
                 .collect::<Vec<_>>();
             if format == "json" {
                 writeln!(stdout, "{}", serde_json::to_string(&rows)?)?;
-            } else if !rows.is_empty() {
+            } else {
                 writeln!(stdout, "{}", render_repos_text(&rows))?;
             }
             0
@@ -1220,7 +1211,8 @@ fn main() -> Result<()> {
                     );
                 }
                 println!(
-                    "pass --all-sources to `tolmap build`/`dump-graph`/`dump-blend`/`polyglot-report` to merge every included candidate, or --pkg/--lang to pick one explicitly"
+                    "Use --all-sources with `tolmap add` or `tolmap build` to map every included \
+                     candidate together, or use --pkg and --lang to select a source."
                 );
             }
             Ok(())
@@ -1464,18 +1456,49 @@ mod tests {
     }
 
     #[test]
-    fn repos_format_defaults_to_json_and_accepts_text() {
+    fn top_level_help_hides_plumbing_but_direct_invocation_still_works() {
+        let mut command = Cli::command();
+        let help = command.render_long_help().to_string();
+        for args in [
+            &["dump-blend", ".", "--out", "blend.json"][..],
+            &["dump-graph", ".", "--out", "graph.json"][..],
+            &["parity", "ref.json", "candidate.json"][..],
+            &["polyglot-report", ".", "--out", "report.json"][..],
+            &["worker"][..],
+        ] {
+            let name = args[0];
+            assert!(!help.contains(name), "{name}");
+            assert!(
+                Cli::try_parse_from(std::iter::once("tolmap").chain(args.iter().copied())).is_ok()
+            );
+            let help = Cli::try_parse_from(["tolmap", name, "--help"]).unwrap_err();
+            assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        }
+        let build_help = command
+            .find_subcommand_mut("build")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(build_help.contains("--refs"));
+        for help in [help, build_help] {
+            assert!(!help.contains("issue #"));
+            assert!(!help.contains("docs/FINDINGS.md"));
+        }
+    }
+
+    #[test]
+    fn repos_format_defaults_to_text_and_accepts_json() {
         assert!(matches!(
             Cli::try_parse_from(["tolmap", "repos"])
                 .expect("default format parses")
                 .command,
-            Command::Repos { format } if format == "json"
+            Command::Repos { format } if format == "text"
         ));
         assert!(matches!(
-            Cli::try_parse_from(["tolmap", "repos", "--format", "text"])
-                .expect("text format parses")
+            Cli::try_parse_from(["tolmap", "repos", "--format", "json"])
+                .expect("json format parses")
                 .command,
-            Command::Repos { format } if format == "text"
+            Command::Repos { format } if format == "json"
         ));
         assert!(Cli::try_parse_from(["tolmap", "repos", "--format", "yaml"]).is_err());
     }
@@ -1492,13 +1515,19 @@ mod tests {
         })];
         assert_eq!(
             render_repos_text(&rows),
-            "engine\tlocal\tfresh\t0123456789ab\t2026-11-17T03:00:00Z"
+            concat!(
+                "NAME    KIND   FRESHNESS  COMMIT        INDEXED\n",
+                "engine  local  fresh      0123456789ab  2026-11-17T03:00:00Z"
+            )
         );
     }
 
     #[test]
-    fn repos_text_renders_nothing_for_an_empty_library() {
-        assert_eq!(render_repos_text(&[]), "");
+    fn repos_text_suggests_adding_a_repository_when_empty() {
+        assert_eq!(
+            render_repos_text(&[]),
+            "No repositories indexed yet. Run `tolmap add .` to map a repository."
+        );
     }
 
     fn build_refs(args: &[&str]) -> tolmap::extract::RefsMode {

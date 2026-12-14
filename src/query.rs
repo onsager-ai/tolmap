@@ -8,6 +8,7 @@ use anyhow::{bail, Context, Result};
 use clap::Args;
 use sha2::{Digest, Sha256};
 
+use crate::lens::RouteKind;
 use crate::query_contract::{
     DepsDirections, Direction, DirectionCounts, MapIdentity, Query, QueryCoverage, QueryEnvelope,
     QueryResponse, QueryResult, QuerySymbol, ReferenceMode, QUERY_SCHEMA,
@@ -404,7 +405,7 @@ impl Snapshot {
             .zip(self.map.files.iter().position(|p| p == to));
         let route = endpoints.and_then(|(a, b)| {
             if a == b {
-                Some((vec![a], crate::lens::RouteKind::SameFile))
+                Some((vec![a], RouteKind::SameFile))
             } else {
                 crate::lens::Routes::new(&self.map).find(a, b)
             }
@@ -588,18 +589,6 @@ pub fn text(report: &QueryResponse) -> String {
             ));
         }
     }
-    out.push_str(&format!(
-        "{} commit={} sha256={} limit={}\n",
-        report.schema,
-        report.map.commit.as_deref().unwrap_or("unknown"),
-        report.map.sha256,
-        report.limit
-    ));
-    out.push_str(&format!(
-        "query={} coverage={}\n",
-        serde_json::to_string(&report.query).expect("query serializes"),
-        serde_json::to_string(&report.coverage).expect("coverage serializes")
-    ));
     if matches!(
         report.query,
         Query::Where {
@@ -643,9 +632,23 @@ pub fn text(report: &QueryResponse) -> String {
                 "excluded test files: {count}; rule: {test_exclusion_rule}\n"
             ));
         }
-        Query::Route { edge_kind, .. } => out.push_str(&format!(
-            "file import path ({edge_kind:?}); not a runtime call chain\n"
-        )),
+        Query::Route {
+            edge_kind: Some(kind),
+            ..
+        } => {
+            let label = match kind {
+                RouteKind::Imports => "imports",
+                RouteKind::ImportedBy => "imported-by",
+                RouteKind::Undirected => "undirected",
+                RouteKind::SameFile => "same-file",
+            };
+            out.push_str(&format!(
+                "file import path ({label}); not a runtime call chain\n"
+            ));
+        }
+        Query::Route {
+            edge_kind: None, ..
+        } => out.push_str("no import path found\n"),
         _ => {}
     }
     for result in &report.results {

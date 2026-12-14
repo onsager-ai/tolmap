@@ -1,6 +1,7 @@
 //! Committed snapshot capture and isolated indexing for the personal library.
 use crate::{
     service::{
+        error::ErrorBody,
         executor::{self, CancelProbe, EventSink, ExecEnv, JobInputs, PreviousMapInput},
         worker_result,
     },
@@ -139,7 +140,17 @@ impl CancelProbe for Probe {
         self.pid.store(0, Ordering::SeqCst);
     }
 }
-struct Sink(Arc<SnapshotIndex>);
+struct Sink {
+    index: Arc<SnapshotIndex>,
+    service_logs: bool,
+}
+
+fn should_log_worker_message(service_logs: bool, message: &str) -> bool {
+    service_logs
+        || (message.starts_with("Mapping ")
+            && message.contains("Detected languages omitted from this map:"))
+}
+
 impl EventSink for Sink {
     fn clone_started(&mut self) {
         self.stage("Preparing committed source");
@@ -149,24 +160,51 @@ impl EventSink for Sink {
         match event {
             WorkerEvent::StageStarted { stage, .. } => self.stage(&format!("{stage:?}")),
             WorkerEvent::Progress { value, .. } => self.stage(&value.label),
-            WorkerEvent::Log { message, .. } => eprintln!("{message}"),
+            WorkerEvent::Log { message, .. }
+                if should_log_worker_message(self.service_logs, &message) =>
+            {
+                eprintln!("{message}");
+            }
             _ => {}
         }
     }
     fn install_tick(&self) {}
     fn peak_rss(&mut self, _: u64) {}
+    fn warn_if_unprivileged(&self) -> bool {
+        self.service_logs
+    }
 }
 impl Sink {
     fn stage(&self, text: &str) {
-        eprintln!("{text}");
-        if let Some(j) = self.0.job.lock().unwrap().as_mut() {
+        if self.service_logs {
+            eprintln!("{text}");
+        }
+        if let Some(j) = self.index.job.lock().unwrap().as_mut() {
             j.stage = text.into();
         }
-        if let Some(attempt) = self.0.attempt.lock().unwrap().as_mut() {
+        if let Some(attempt) = self.index.attempt.lock().unwrap().as_mut() {
             attempt.state = crate::schema::FreshnessState::Indexing;
         }
     }
 }
+
+fn executor_error(error: ErrorBody, service_mode: bool) -> anyhow::Error {
+    if !service_mode && error.error == "detection_uncertain" {
+        anyhow::anyhow!(
+            "Could not confidently select a source root: {}.\n\
+             To choose a source, run:\n  \
+             tolmap add <path> --pkg <dir> --lang <py|go|ts|rs>",
+            error.message
+        )
+    } else {
+        anyhow::anyhow!(
+            "personal executor stopped: {}: {}",
+            error.error,
+            error.message
+        )
+    }
+}
+
 fn private(path: &Path) -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new()
@@ -381,11 +419,17 @@ fn run_configured(
         worker_gid: config.map(|c| c.worker_gid).unwrap_or(10001),
         allow_openrouter_key: false,
     };
-    let mut local_sink = Sink(s.clone());
+    let mut local_sink = Sink {
+        index: s.clone(),
+        service_logs: false,
+    };
     let mut personal_sink;
     let sink: &mut dyn EventSink = if let Some(control) = control {
         personal_sink = PersonalSink {
-            local: Sink(s.clone()),
+            local: Sink {
+                index: s.clone(),
+                service_logs: true,
+            },
             control,
         };
         &mut personal_sink
@@ -397,7 +441,7 @@ fn run_configured(
     } else {
         executor::execute(&env, id, &spec, &inputs, sink, cancel.as_ref())
     }
-    .map_err(|e| anyhow::anyhow!("personal executor stopped: {}: {}", e.error, e.message))?;
+    .map_err(|e| executor_error(e, control.is_some()))?;
     let work = result.job_dir.clone();
     let publish = (|| -> Result<()> {
         ensure!(
@@ -674,6 +718,27 @@ pub(crate) fn personal_refresh(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_stderr_only_keeps_language_advisory_from_worker_logs() {
+        for message in [
+            "index_timing {\"wall_s\":0.1}",
+            "index_work {}",
+            "phase extract imports",
+            "index_reuse {}",
+            "generated coverage: 0 files",
+            "merge_tiny: 1 district",
+            "cold start: no previous map",
+            "warm start from abc123",
+            "names cache: 1 entries in hand",
+        ] {
+            assert!(!should_log_worker_message(false, message), "{message}");
+            assert!(should_log_worker_message(true, message), "{message}");
+        }
+        let advisory = "Mapping py by default. Detected languages omitted from this map: ts.";
+        assert!(should_log_worker_message(false, advisory));
+        assert!(should_log_worker_message(true, advisory));
+    }
 
     fn git(repo: &Path, args: &[&str]) -> String {
         let output = std::process::Command::new("git")

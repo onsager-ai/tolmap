@@ -265,7 +265,12 @@ impl Library {
     pub fn add(&self, input: &str, name: Option<&str>, sources: &SourceArgs) -> Result<Repository> {
         let repo = self.register(input, name)?;
         self.refresh(&repo, None, sources)?;
-        Ok(repo)
+        Ok(self
+            .store
+            .repositories()?
+            .into_iter()
+            .find(|updated| updated.id == repo.id)
+            .unwrap_or(repo))
     }
     pub(crate) fn validate_source(&self, input: &str) -> Result<(&'static str, String)> {
         let local = input.starts_with(['.', '/'])

@@ -1,4 +1,4 @@
-//! The public executor and worker JSON cannot grant local owner confirmation.
+//! Low-confidence scope admission at the worker, executor and CLI boundaries.
 #![cfg(unix)]
 use std::{
     fs,
@@ -117,6 +117,47 @@ fn public_executor_rejects_low_confidence_even_for_local_jobs() {
     assert!(sink.0.iter().any(
         |event| matches!(event, WorkerEvent::Error { code, .. } if code == "detection_uncertain")
     ));
+}
+
+#[test]
+fn add_explains_low_confidence_and_reports_the_observed_head_after_indexing() {
+    let temp = tempfile::tempdir().unwrap();
+    let (job, chosen) = fixture(temp.path());
+    let repo = Path::new(&job.source);
+    let run_add = || {
+        Command::new(env!("CARGO_BIN_EXE_tolmap"))
+            .args(["add", &job.source, "--data"])
+            .arg(temp.path().join("library"))
+            .env("XDG_CONFIG_HOME", temp.path())
+            .env("TOLMAP_WORKER_UID", unsafe { libc::geteuid() }.to_string())
+            .env("TOLMAP_WORKER_GID", unsafe { libc::getegid() }.to_string())
+            .output()
+            .unwrap()
+    };
+    let refusal = run_add();
+    assert_eq!(refusal.status.code(), Some(1));
+    let stderr = String::from_utf8(refusal.stderr).unwrap();
+    assert!(stderr.contains(&chosen), "{stderr}");
+    assert!(stderr.contains("tolmap add <path> --pkg <dir> --lang <py|go|ts|rs>"));
+    assert!(!stderr.contains("personal executor stopped"));
+    assert!(!stderr.contains("worker hardening: service is not running as root"));
+
+    fs::write(repo.join("module_0.py"), "from module_1 import alpha\n").unwrap();
+    fs::write(repo.join("module_1.py"), "from module_2 import alpha\n").unwrap();
+    fs::write(repo.join("ui.ts"), "export const ready = true;\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-qm", "identify the Python source root"]);
+    let head = git(repo, &["rev-parse", "HEAD"]);
+    let output = run_add();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("Mapping py by default. Detected languages omitted from this map:"));
+    assert!(!stderr.contains("cold start:"), "{stderr}");
+    assert!(!stderr.contains("index_timing"), "{stderr}");
+    assert!(!stderr.lines().any(|line| line == "Detect"), "{stderr}");
+    let registration: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(registration["observed_head"], head);
+    assert!(registration["observed_at"].as_str().is_some());
 }
 
 #[test]
