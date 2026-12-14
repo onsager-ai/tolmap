@@ -444,3 +444,77 @@ fn hierarchical_symbols_and_unknown_coverage() {
         .contains("cycle"));
     assert_eq!(s.where_is(&s.map.files[0], 8).unwrap().total, 1);
 }
+
+#[test]
+fn saved_query_discloses_head_sample_to_the_provided_stderr_only() {
+    use tolmap::{
+        personal::Library,
+        query::{write_with_data, QueryOptions},
+        service::store::{PersonalSnapshot, Repository},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let library = Library::open(Some(temp.path())).unwrap();
+    let repository = Repository {
+        id: "fixture".into(),
+        name: "fixture".into(),
+        kind: "local".into(),
+        location: temp
+            .path()
+            .join("missing-checkout")
+            .to_string_lossy()
+            .into_owned(),
+        observed_head: None,
+        observed_at: None,
+    };
+    library.store.register(&repository).unwrap();
+    library
+        .store
+        .personal_begin(&repository.id, "fixture")
+        .unwrap();
+    let snapshot = PersonalSnapshot {
+        id: "saved".into(),
+        repository: repository.id,
+        commit: "a".repeat(40),
+        map_path: Path::new(env!("CARGO_MANIFEST_DIR")).join("data/flask.json"),
+        source_path: temp.path().join("source"),
+        indexed_at: String::new(),
+    };
+    library
+        .store
+        .personal_finish("fixture", Ok(&snapshot))
+        .unwrap();
+    let options = QueryOptions {
+        map: None,
+        repo: Some(repository.name),
+        commit: None,
+        snapshot: None,
+        format: "json".into(),
+        limit: None,
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    assert_eq!(
+        write_with_data(
+            &options,
+            Some(temp.path()),
+            |map| Ok(map.overview(1)),
+            &mut stdout,
+            &mut stderr
+        ),
+        0,
+    );
+    let output: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(output["schema"], QUERY_SCHEMA);
+    assert!(output.get("observed_at").is_none());
+    let disclosure = String::from_utf8(stderr).unwrap();
+    assert!(disclosure.contains("freshness=missing"));
+    let timestamp = disclosure.trim_end().split_once("observed_at=").unwrap().1;
+    assert_eq!(
+        chrono::DateTime::parse_from_rfc3339(timestamp)
+            .unwrap()
+            .offset()
+            .local_minus_utc(),
+        0
+    );
+}

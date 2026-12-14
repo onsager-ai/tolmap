@@ -130,6 +130,49 @@ async fn start_mcp(cwd: &Path, data: &Path) -> (Child, ChildStdin, BufReader<Chi
     (child, stdin, stdout)
 }
 
+fn normalize_status_clock(actual: &mut Value, expected: &Value) {
+    for report in [&*actual, expected] {
+        let observed_at = report["observed_at"].as_str().unwrap();
+        let timestamp = chrono::DateTime::parse_from_rfc3339(observed_at).unwrap();
+        assert_eq!(observed_at.len(), 24, "{observed_at}");
+        assert_eq!(
+            observed_at,
+            timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        );
+    }
+
+    // The fixture has a published snapshot. Its age can tick between calls.
+    let actual_age = actual["snapshot_age_seconds"].as_u64().unwrap();
+    let expected_age = expected["snapshot_age_seconds"].as_u64().unwrap();
+    assert!(
+        actual_age.abs_diff(expected_age) <= 5,
+        "{actual_age} vs {expected_age}"
+    );
+
+    actual["observed_at"] = expected["observed_at"].clone();
+    actual["snapshot_age_seconds"] = expected["snapshot_age_seconds"].clone();
+}
+
+fn assert_live_report_parity(tool: &str, actual: &str, expected: &str) {
+    let [mut actual, expected] = [actual, expected].map(|text| {
+        let report: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(text, format!("{report}\n"), "{tool}");
+        report
+    });
+    if tool == "repos" {
+        let actual_rows = actual.as_array_mut().unwrap();
+        let expected_rows = expected.as_array().unwrap();
+        assert_eq!(actual_rows.len(), expected_rows.len(), "{tool}");
+        assert!(!expected_rows.is_empty(), "{tool}");
+        for (actual_row, expected_row) in actual_rows.iter_mut().zip(expected_rows) {
+            normalize_status_clock(actual_row, expected_row);
+        }
+    } else {
+        normalize_status_clock(&mut actual, &expected);
+    }
+    assert_eq!(actual, expected, "{tool}");
+}
+
 #[tokio::test]
 async fn stdio_tools_return_the_cli_report_bytes() {
     let temp = tempfile::tempdir().unwrap();
@@ -269,11 +312,17 @@ async fn stdio_tools_return_the_cli_report_bytes() {
         )
         .await;
         assert_eq!(response["content"][0]["type"], "text");
-        assert_eq!(
-            response["content"][0]["text"].as_str().unwrap().as_bytes(),
-            expected.stdout,
-            "{tool}"
-        );
+        let actual = response["content"][0]["text"].as_str().unwrap();
+        match tool {
+            "status" | "repos" => {
+                assert_live_report_parity(
+                    tool,
+                    actual,
+                    std::str::from_utf8(&expected.stdout).unwrap(),
+                );
+            }
+            _ => assert_eq!(actual.as_bytes(), expected.stdout, "{tool}"),
+        }
     }
 
     let expected = cli(&cwd, &data, &["check"], &[".", "--report-only"]);

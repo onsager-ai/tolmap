@@ -2,7 +2,7 @@
 import type { FreshnessState } from "./FreshnessState";
 
 /**
- * Metadata separate from deterministic map geometry. `complete` means the
- * recorded request is complete, never that a provider's branch is current.
+ * Freshness metadata separate from deterministic map geometry. The HEAD
+ * sample time does not imply an atomic read of the saved snapshot.
  */
-export type SnapshotFreshness = { indexed_commit: string | null, requested_commit: string | null, state: FreshnessState, failure_reason: string | null, failure_code: string | null, retryable: boolean, job_id: string | null, };
+export type SnapshotFreshness = { indexed_commit: string | null, requested_commit: string | null, state: FreshnessState, failure_reason: string | null, failure_code: string | null, retryable: boolean, job_id: string | null, observed_at?: string, commits_behind?: number, snapshot_age_seconds?: number, };

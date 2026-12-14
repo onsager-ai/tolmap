@@ -583,8 +583,10 @@ fn refresh_revision(
         failure_code: None,
         retryable: false,
         job_id: Some(id.to_string()),
+        observed_at: None,
+        commits_behind: None,
+        snapshot_age_seconds: None,
     };
-    crate::incremental::atomic_write(&s.data.join("attempt.json"), &serde_json::to_vec(&attempt)?)?;
     *s.attempt.lock().unwrap() = Some(attempt.clone());
     let result = (|| -> Result<()> {
         prepare_revision(&s, &commit)?;
@@ -635,7 +637,6 @@ fn refresh_revision(
             attempt.retryable = true;
         }
     }
-    crate::incremental::atomic_write(&s.data.join("attempt.json"), &serde_json::to_vec(&attempt)?)?;
     *s.attempt.lock().unwrap() = Some(attempt);
     *s.job.lock().unwrap() = None;
     result

@@ -11,7 +11,7 @@ pub mod jobs;
 pub mod lens;
 pub mod personal_web;
 pub mod store;
-mod time;
+pub(crate) mod time;
 pub mod worker_result;
 
 async fn shutdown_signal() {

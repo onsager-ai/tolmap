@@ -1032,4 +1032,4 @@ mod tests {
 
 #[path = "personal_store.rs"]
 mod personal;
-pub use personal::{PersonalSnapshot, Repository};
+pub use personal::{PersonalAttempt, PersonalSnapshot, Repository};

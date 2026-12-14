@@ -4,7 +4,11 @@ use std::{
     io::{Read, Write},
     path::Path,
     process::{Command, Output, Stdio},
+    time::{Duration, Instant},
 };
+
+const HEAD_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const HEAD_PROBE_ENV: &str = "TOLMAP_GITHUB_HEAD_PROBE";
 
 const ACCESS_ERROR: &str = "GitHub access failed; configure a git credential helper or run gh auth login externally, check repository access, then retry";
 
@@ -48,15 +52,27 @@ fn helper_command(program: &str) -> Command {
     command
 }
 
-fn exchange(mut command: Command, input: &[u8]) -> Result<Output> {
+fn exchange(command: Command, input: &[u8]) -> Result<Output> {
+    exchange_bounded(command, input, Duration::from_secs(15), true)
+}
+
+fn exchange_bounded(
+    mut command: Command,
+    input: &[u8],
+    timeout: Duration,
+    own_process_group: bool,
+) -> Result<Output> {
     use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    let deadline = Instant::now() + timeout;
+    if own_process_group {
+        command.process_group(0);
+    }
     let mut child = command
-        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .context("credential provider unavailable")?;
+        .context("Git subprocess unavailable")?;
     let pid = child.id();
     let mut stdin = child.stdin.take();
     let mut stdout = child.stdout.take().unwrap();
@@ -66,18 +82,14 @@ fn exchange(mut command: Command, input: &[u8]) -> Result<Output> {
             ensure!(
                 flags >= 0
                     && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0,
-                "credential pipe unavailable"
+                "Git subprocess pipe unavailable"
             );
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let mut written = 0;
         let mut bytes = Vec::new();
         let mut eof = false;
         loop {
-            ensure!(
-                std::time::Instant::now() < deadline,
-                "credential provider timed out"
-            );
+            ensure!(Instant::now() < deadline, "Git subprocess timed out");
             if let Some(pipe) = stdin.as_mut() {
                 match pipe.write(&input[written..]) {
                     Ok(n) => written += n,
@@ -94,7 +106,10 @@ fn exchange(mut command: Command, input: &[u8]) -> Result<Output> {
                     Ok(0) => eof = true,
                     Ok(n) => {
                         bytes.extend_from_slice(&buffer[..n]);
-                        ensure!(bytes.len() <= 64 * 1024, "credential response too large");
+                        ensure!(
+                            bytes.len() <= 64 * 1024,
+                            "Git subprocess response too large"
+                        );
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(error) => return Err(error.into()),
@@ -123,14 +138,22 @@ fn exchange(mut command: Command, input: &[u8]) -> Result<Output> {
                     revents: 0,
                 },
             ];
+            let wait_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(50) as i32;
             unsafe {
-                libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 50);
+                libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait_ms);
             }
         }
     })();
     if result.is_err() {
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
+        if own_process_group {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        } else {
+            let _ = child.kill();
         }
         let _ = child.wait();
     }
@@ -146,11 +169,20 @@ pub fn credential(operation: &str) -> Result<()> {
     }
     let mut input = Vec::new();
     std::io::stdin().take(16 * 1024).read_to_end(&mut input)?;
-    std::io::stdout().write_all(&provider_response(&input)?)?;
+    let in_head_probe = std::env::var_os(HEAD_PROBE_ENV).is_some();
+    std::io::stdout().write_all(&provider_response(&input, in_head_probe)?)?;
     Ok(())
 }
 
-fn provider_response(input: &[u8]) -> Result<Vec<u8>> {
+fn provider_response(input: &[u8], in_head_probe: bool) -> Result<Vec<u8>> {
+    // Keep nested providers in the ls-remote group so its deadline kills them too.
+    let run = |command| {
+        if in_head_probe {
+            exchange_bounded(command, input, HEAD_PROBE_TIMEOUT, false)
+        } else {
+            exchange(command, input)
+        }
+    };
     let request = std::str::from_utf8(input).context("invalid credential request")?;
     ensure!(
         request.lines().any(|line| line == "protocol=https")
@@ -159,7 +191,7 @@ fn provider_response(input: &[u8]) -> Result<Vec<u8>> {
     );
     let mut git = helper_command("git");
     git.args(["-c", "credential.interactive=false", "credential", "fill"]);
-    if let Ok(output) = exchange(git, &input) {
+    if let Ok(output) = run(git) {
         if output.status.success() {
             return Ok(output.stdout);
         }
@@ -171,7 +203,7 @@ fn provider_response(input: &[u8]) -> Result<Vec<u8>> {
         }
     }
     gh.args(["auth", "git-credential", "get"]);
-    if let Ok(output) = exchange(gh, &input) {
+    if let Ok(output) = run(gh) {
         if output.status.success() {
             return Ok(output.stdout);
         }
@@ -236,6 +268,36 @@ fn attempt(mut run: impl FnMut(bool) -> Result<Output>) -> Result<(Output, bool)
     Ok((authenticated, true))
 }
 
+pub(crate) fn observe_head(location: &str) -> Option<String> {
+    // Ignore checkout Git config and ask for credentials only on an HTTPS challenge.
+    let mut git = command(Path::new("/"), true).ok()?;
+    git.env(HEAD_PROBE_ENV, "1")
+        .env("GIT_ALLOW_PROTOCOL", "https")
+        .args([
+            "-c",
+            "http.proactiveAuth=none",
+            "ls-remote",
+            "--exit-code",
+            "--",
+            &format!("https://{location}.git"),
+            "HEAD",
+        ]);
+    probe_head(git, HEAD_PROBE_TIMEOUT)
+}
+
+fn probe_head(command: Command, timeout: Duration) -> Option<String> {
+    let output = exchange_bounded(command, &[], timeout, true).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&output.stdout)
+        .ok()?
+        .lines()
+        .filter_map(|line| line.strip_suffix("\tHEAD"))
+        .find(|head| crate::source::valid_commit(head))
+        .map(str::to_owned)
+}
+
 pub fn acquire(root: &Path, path: &Path, location: &str) -> Result<()> {
     let url = format!("https://{location}.git");
     let (head, _) = attempt(|authenticated| {
@@ -290,6 +352,27 @@ pub fn acquire(root: &Path, path: &Path, location: &str) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
+    #[test]
+    fn head_probe_parses_only_a_successful_head_line() {
+        let sha = "a".repeat(40);
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", r#"printf '%s\tHEAD\n' "$1""#, "head-fixture", &sha]);
+        assert_eq!(probe_head(command, HEAD_PROBE_TIMEOUT), Some(sha));
+
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "printf 'invalid\tHEAD\n'"]);
+        assert_eq!(probe_head(command, HEAD_PROBE_TIMEOUT), None);
+    }
+
+    #[test]
+    fn head_probe_times_out_with_a_nested_process_holding_stdout() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "/bin/sleep 30 & wait"]);
+        let start = Instant::now();
+        assert_eq!(probe_head(command, Duration::from_millis(150)), None);
+        assert!(start.elapsed() < HEAD_PROBE_TIMEOUT);
+    }
+
     fn output(success: bool, stderr: &str) -> Output {
         Output {
             status: std::process::ExitStatus::from_raw(if success { 0 } else { 256 }),

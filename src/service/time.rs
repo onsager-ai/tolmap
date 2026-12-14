@@ -1,6 +1,4 @@
-//! A minimal RFC3339 (UTC) timestamp formatter, so the job service does not
-//! need a date/time crate for the one thing it needs one for: stamping
-//! `started_at`/`finished_at`/`indexed_at` in API responses. The civil-date
+//! RFC3339 UTC timestamps for the job service and HEAD observations. The civil-date
 //! algorithm is Howard Hinnant's `civil_from_days`
 //! (<http://howardhinnant.github.io/date_algorithms.html>), which is exact
 //! and branch-free for the proleptic Gregorian calendar -- there is no
@@ -15,6 +13,19 @@ pub fn now_rfc3339() -> String {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0),
+    )
+}
+
+/// Match the millisecond precision of SQLite snapshot publication timestamps.
+pub(crate) fn observation_rfc3339() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let seconds = format_unix(now.as_secs() as i64);
+    format!(
+        "{}.{:03}Z",
+        seconds.trim_end_matches('Z'),
+        now.subsec_millis()
     )
 }
 
