@@ -355,6 +355,12 @@ type MapSurface = Element & {
   ): void;
 };
 
+type DistrictLabelProbe = { x: number; y: number; radius: number; inside: boolean };
+
+function outsideBounds(bounds: Bounds, x: number, y: number): boolean {
+  return x < bounds[0] || y < bounds[1] || x > bounds[2] || y > bounds[3];
+}
+
 export class MapRenderer {
   private svg: SVGSVGElement;
   private surface: MapSurface;
@@ -383,6 +389,8 @@ export class MapRenderer {
   } | null = null;
   private overviewGlide: "hidden" | "released" | null = null;
   private districtWorldBounds = new Map<number, Bounds>();
+  private districtRingBounds = new Map<number, Bounds[]>();
+  private districtLabelProbes = new Map<number, DistrictLabelProbe[]>();
   private fileRank = new Map<number, number>();
   private fileProminence = new Map<number, number>();
   private fileProminenceOrder: number[] = [];
@@ -522,7 +530,12 @@ export class MapRenderer {
     full: number;
   } | null = null;
 
-  private k = 1;
+  private scale = 1;
+  private get k() { return this.scale; }
+  private set k(value: number) {
+    if (value !== this.scale && this.districtLabelProbes.size) this.districtLabelProbes.clear();
+    this.scale = value;
+  }
   private tx = 0;
   private ty = 0;
   private VW = 1000;
@@ -775,6 +788,8 @@ export class MapRenderer {
     this.districtOrder.clear();
     this.districtArea.clear();
     this.districtWorldBounds.clear();
+    this.districtRingBounds.clear();
+    this.districtLabelProbes.clear();
     this.districtBlobPaths.clear();
     this.fileRank.clear();
     this.fileProminence.clear();
@@ -2977,15 +2992,48 @@ export class MapRenderer {
 
   /** Even-odd point-in-polygon over a district's blob polygons, in world
    * coordinates. A point inside any one of them is inside the district. */
-  private districtContains(d: number, x: number, y: number): boolean {
+  private districtContains(d: number, x: number, y: number, probe?: DistrictLabelProbe): boolean {
     const bounds = this.districtWorldBounds.get(d);
-    if (!bounds || x < bounds[0] || y < bounds[1] || x > bounds[2] || y > bounds[3]) return false;
-    for (const poly of this.state!.doc.districts[String(d)].blob) {
+    if (!bounds || outsideBounds(bounds, x, y)) {
+      if (probe) probe.radius = 0;
+      return false;
+    }
+    const polygons = this.state!.doc.districts[String(d)].blob;
+    let rings = this.districtRingBounds.get(d);
+    if (!rings) {
+      rings = polygons.length === 1 ? [bounds] : polygons.map(ringBounds);
+      this.districtRingBounds.set(d, rings);
+    }
+    const radius = probe?.radius ?? 0;
+    const x0 = x - radius, x1 = x + radius, y0 = y - radius, y1 = y + radius;
+    if (probe && (outsideBounds(bounds, x0, y0) || outsideBounds(bounds, x1, y1))) probe.radius = 0;
+    for (let ring = 0; ring < polygons.length; ring++) {
+      const box = rings[ring];
+      if (outsideBounds(box, x, y)) {
+        if (probe?.radius && x1 >= box[0] && x0 <= box[2] && y1 >= box[1] && y0 <= box[3]) probe.radius = 0;
+        continue;
+      }
+      if (probe?.radius && (outsideBounds(box, x0, y0) || outsideBounds(box, x1, y1))) probe.radius = 0;
+      const poly = polygons[ring];
       let inside = false;
       for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
         const [xi, yi] = poly[i];
         const [xj, yj] = poly[j];
-        if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+        // Screen-to-world round trips can shift a probe slightly when panning.
+        // The crossing's x coordinate is monotone in y, so the two endpoints
+        // certify the whole box if it stays on one side of both comparisons.
+        if (probe?.radius && yi !== yj && ((yi > y0) !== (yi > y1) || (yj > y0) !== (yj > y1))) {
+          probe.radius = 0;
+        }
+        if ((yi > y) !== (yj > y)) {
+          const dx = xj - xi, dy = yj - yi;
+          if (x < (dx * (y - yi)) / dy + xi) inside = !inside;
+          if (probe?.radius) {
+            const a = (dx * (y0 - yi)) / dy + xi;
+            const b = (dx * (y1 - yi)) / dy + xi;
+            if (!(x1 < Math.min(a, b) || x0 >= Math.max(a, b))) probe.radius = 0;
+          }
+        }
       }
       if (inside) return true;
     }
@@ -3038,7 +3086,26 @@ export class MapRenderer {
     const subtitleHeight = MIN_LABEL_PX * 1.25;
     const onScreen = (x: number, y: number, w: number, h: number) =>
       x >= 0 && x + w <= this.VW && y >= 0 && y + h <= this.VH;
-    const inside = (sx: number, sy: number) => this.districtContains(d, (sx - this.tx) / this.k, (sy - this.ty) / this.k);
+    let probes = this.districtLabelProbes.get(d);
+    let nextCandidate = 0;
+    let candidate: number | undefined;
+    const inside = (sx: number, sy: number, sample: number) => {
+      const x = (sx - this.tx) / this.k, y = (sy - this.ty) / this.k;
+      if (candidate === undefined) return this.districtContains(d, x, y);
+      const index = candidate * 4 + sample;
+      const cached = probes?.[index];
+      // Compare actual probe coordinates so changes in text metrics or in the
+      // fine-grid row count can reuse an entry only if its result still holds.
+      if (cached && x >= cached.x - cached.radius && x <= cached.x + cached.radius &&
+          y >= cached.y - cached.radius && y <= cached.y + cached.radius) return cached.inside;
+      // This window only absorbs floating-point drift. The raycast shrinks it
+      // to the exact point whenever the window could change a crossing.
+      const probe = { x, y, radius: 1e-9, inside: false };
+      probe.inside = this.districtContains(d, x, y, probe);
+      if (!probes) this.districtLabelProbes.set(d, probes = []);
+      probes[index] = probe;
+      return probe.inside;
+    };
     // How much of the name must sit on the district: 2 = its centre and
     // both quarter points, 1 = its centre and at least one quarter point,
     // 0 = no polygon test (the selected district's last resort).
@@ -3053,20 +3120,21 @@ export class MapRenderer {
         return by >= this.Y(wy0) && cy <= this.Y(wy1);
       }
       const midY = cy - nameHeight / 2;
-      if (!inside(cx, midY)) return false;
-      const left = inside(cx - nameWidth / 4, midY);
-      return fit === 2 ? left && inside(cx + nameWidth / 4, midY) : left || inside(cx + nameWidth / 4, midY);
+      if (!inside(cx, midY, 0)) return false;
+      const left = inside(cx - nameWidth / 4, midY, 1);
+      return fit === 2 ? left && inside(cx + nameWidth / 4, midY, 2) : left || inside(cx + nameWidth / 4, midY, 2);
     };
     const subtitleFits = (cx: number, cy: number, fit: Fit) => {
       if (!subtitle) return false;
       const bx = cx - subtitleWidth / 2;
       const by = cy + SUBTITLE_OFFSET_PX - subtitleHeight;
       if ((reserveMarkers && !onScreen(bx, by, subtitleWidth, subtitleHeight)) || hits(bx, by, subtitleWidth, subtitleHeight)) return false;
-      return fit === 0 || inside(cx, by + subtitleHeight / 2);
+      return fit === 0 || inside(cx, by + subtitleHeight / 2, 3);
     };
     type Spot = { at: [number, number]; subtitle: boolean };
     let spot: Spot | null = null;
-    const tryPoint = (cx: number, cy: number, fit: Fit): boolean => {
+    const tryPoint = (cx: number, cy: number, fit: Fit, fixed = true): boolean => {
+      candidate = fixed ? nextCandidate++ : undefined;
       if (!nameFits(cx, cy, fit)) return false;
       const withSubtitle = subtitleFits(cx, cy, fit);
       if (!subtitle || withSubtitle) {
@@ -3142,7 +3210,7 @@ export class MapRenderer {
       if (!isSelected) return;
       visible ??= visibleGrid();
       for (const { at: [px, py] } of visible) {
-        if (tryPoint(px, py, fit)) return;
+        if (tryPoint(px, py, fit, false)) return;
       }
     };
     search(2);
