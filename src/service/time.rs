@@ -16,16 +16,16 @@ pub fn now_rfc3339() -> String {
     )
 }
 
-/// Keep fractional seconds so the sample can be ordered against SQLite publication.
+/// Match the millisecond precision of SQLite snapshot publication timestamps.
 pub(crate) fn observation_rfc3339() -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let seconds = format_unix(now.as_secs() as i64);
     format!(
-        "{}.{:09}Z",
+        "{}.{:03}Z",
         seconds.trim_end_matches('Z'),
-        now.subsec_nanos()
+        now.subsec_millis()
     )
 }
 

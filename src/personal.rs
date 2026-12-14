@@ -90,6 +90,8 @@ pub(crate) struct HeadObservation {
 
 impl HeadObservation {
     fn sample(repo: &Repository, probe: impl FnOnce() -> Option<String>) -> Self {
+        // A refresh can publish a snapshot while the HEAD probe is running.
+        let observed_at = crate::service::time::observation_rfc3339();
         if repo.kind == "local" {
             let path = Path::new(&repo.location);
             let metadata = path.metadata();
@@ -97,7 +99,6 @@ impl HeadObservation {
             let head = exists
                 .then(|| read_git_output(path, &["rev-parse", "HEAD^{commit}"]))
                 .flatten();
-            let observed_at = crate::service::time::observation_rfc3339();
             let dirty = exists
                 .then(|| {
                     read_git_output(
@@ -122,7 +123,7 @@ impl HeadObservation {
         let head = probe();
         Self {
             head,
-            observed_at: crate::service::time::observation_rfc3339(),
+            observed_at,
             dirty: None,
             missing: false,
         }
@@ -135,7 +136,7 @@ impl HeadObservation {
             Some((observed, indexed))
         });
         let age = timestamps.map(|(observed, indexed)| {
-            let seconds = observed.timestamp().saturating_sub(indexed.timestamp());
+            let seconds = (observed - indexed).num_seconds();
             u32::try_from(seconds.max(0)).unwrap_or(u32::MAX)
         });
         let freshness = match (snapshot, self.head.as_deref()) {
@@ -1130,26 +1131,24 @@ mod tests {
         current.commit = "c".repeat(40);
         let status = library
             .status_with(&repo, || {
-                let observation = HeadObservation {
-                    head: Some(observed_head),
-                    observed_at: "2000-01-01T00:00:00.000000000Z".into(),
-                    dirty: None,
-                    missing: false,
-                };
-                library.store.personal_begin(&repo.id, "published").unwrap();
-                library
-                    .store
-                    .personal_finish("published", Ok(&current))
-                    .unwrap();
-                observation
+                HeadObservation::sample(&repo, || {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    library.store.personal_begin(&repo.id, "published").unwrap();
+                    library
+                        .store
+                        .personal_finish("published", Ok(&current))
+                        .unwrap();
+                    Some(observed_head.clone())
+                })
             })
             .unwrap();
         assert_eq!(status["snapshot"]["id"], current.id);
         assert_eq!(status["attempt"][0], "done");
+        assert_eq!(status["checkout_commit"], observed_head);
         assert_eq!(status["freshness"], "unknown");
         assert!(status["commits_behind"].is_null());
         assert_eq!(status["snapshot_age_seconds"], 0);
-        assert_eq!(status["observed_at"], "2000-01-01T00:00:00.000000000Z");
+        assert_eq!(status["observed_at"].as_str().unwrap().len(), 24);
         let persisted = library.store.repositories().unwrap().pop().unwrap();
         assert_eq!(persisted.observed_head, repo.observed_head);
     }
@@ -1189,18 +1188,18 @@ mod tests {
         };
         let mut observation = HeadObservation {
             head: Some(tip.clone()),
-            observed_at: "2026-01-01T00:00:30.200000000Z".into(),
+            observed_at: "2026-01-01T00:00:30.200Z".into(),
             dirty: None,
             missing: false,
         };
         assert_eq!(
             observation.compare(Some(&snapshot), path),
-            (Freshness::Stale, Some(2), Some(30))
+            (Freshness::Stale, Some(2), Some(29))
         );
         snapshot.commit = tip.clone();
         assert_eq!(
             observation.compare(Some(&snapshot), path),
-            (Freshness::Fresh, Some(0), Some(30))
+            (Freshness::Fresh, Some(0), Some(29))
         );
         observation.head = Some(middle.clone());
         assert_eq!(observation.compare(Some(&snapshot), path).1, None);
