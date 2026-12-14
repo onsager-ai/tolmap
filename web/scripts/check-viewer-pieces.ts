@@ -1187,6 +1187,166 @@ try {
   caches.fileFootprintBounds.delete(4);
   assert.deepEqual(drawBatches(edgeView), [["0:0", rings(2, 3, 4, 5, 6)], ["0:1", rings(1)]],
     "a ring with missing bounds is kept");
+
+  class PaintNode {
+    attributes = new Map<string, string>();
+    children: PaintNode[] = [];
+    parentNode: PaintNode | null = null;
+    style = {};
+    classList = { add: noop, remove: noop };
+    isConnected = true;
+    clearCount = 0;
+    indexCount = 0;
+    textContent = "";
+
+    setAttribute(name: string, value: string) { this.attributes.set(name, value); }
+    getAttribute(name: string) { return this.attributes.get(name) ?? null; }
+    appendChild(node: PaintNode) { node.parentNode = this; this.children.push(node); }
+    replaceChildren() {
+      this.clearCount++;
+      for (const child of this.children) child.parentNode = null;
+      this.children = [];
+    }
+    contains(node: PaintNode): boolean {
+      return this === node || this.children.some(child => child.contains(node));
+    }
+    querySelectorAll(selector: string): PaintNode[] {
+      assert.equal(selector, "[data-k]");
+      this.indexCount++;
+      return this.children.flatMap(child => [
+        ...(child.attributes.has("data-k") ? [child] : []),
+        ...child.querySelectorAll(selector),
+      ]);
+    }
+  }
+  Object.defineProperty(globalThis, "document", { configurable: true, value: { createElementNS: () => new PaintNode() } });
+
+  const districtState = state([{
+    ...pieceA,
+    files: { 0: { ...file(0, 150, "a.ts"), parcel: rectangle([142, 90, 198, 150]) } },
+    neighbourhoods: {},
+  }]);
+  districtState.doc.districts = {
+    0: { ...base.districts[0], c: [150, 135], blob: [rectangle([50, 20, 250, 220])] },
+    1: { ...base.districts[1], c: [850, 135], blob: [rectangle([750, 20, 950, 220])] },
+  };
+  districtState.folderLabels = [
+    { district: 0, path: "near", x: 150, y: 72, worldSide: 200, longText: "near/", shortText: "near/" },
+    { district: 0, path: "far", x: 460, y: 320, worldSide: 200, longText: "far/", shortText: "far/" },
+  ];
+  renderer.loadDocument(districtState.doc, districtState.pieces);
+  const layers = renderer as unknown as {
+    paint(): void;
+    paintedSymbolDetail: MapRenderer["paintedSymbolDetail"];
+    desktopDistrictLabelSpot: MapRenderer["desktopDistrictLabelSpot"];
+    placeDistrictLabels: MapRenderer["placeDistrictLabels"];
+    drawSymbolCardsPass: MapRenderer["drawSymbolCardsPass"];
+    updatePaintedSymbolDetail(): boolean;
+    hoverKey: string | null;
+    cardLabelBoxes: [number, number, number, number][];
+    cardedFileBBox: Map<number, [number, number, number, number]>;
+  };
+  const root = new PaintNode();
+  const previousHoverProfile = (caches as unknown as { HOVER: boolean }).HOVER;
+  const originalSpot = layers.desktopDistrictLabelSpot;
+  const originalCards = layers.drawSymbolCardsPass;
+  try {
+    Object.assign(caches, {
+      svg: root, HOVER: true, state: districtState, k: 1, tx: 0, ty: 0, VW: 600, VH: 400,
+      fitScale: () => 0.5, mapBoxW: 1280, mapBoxH: 720, reservedChromeBoxes: [],
+    });
+    const visited: number[] = [];
+    layers.desktopDistrictLabelSpot = (d, ...args) => {
+      visited.push(d);
+      return originalSpot.call(layers, d, ...args);
+    };
+    const placeDistricts = (placed: [number, number, number, number][]) => {
+      const group = new PaintNode();
+      layers.placeDistrictLabels(group as unknown as SVGGElement, new Set(), 1, new Set(), placed, true, true, []);
+      return group.children.map(node => [node.textContent, node.getAttribute("x"), node.getAttribute("y")]);
+    };
+    assert.deepEqual(placeDistricts([]), [["A", "150.0", "52.0"], ["3 files", "150.0", "68.0"]]);
+    assert.deepEqual(visited, [0], "a disjoint district with an offscreen centroid never enters the search");
+    assert.deepEqual(placeDistricts([[0, 0, 600, 100]]), [["A", "150.0", "135.0"], ["3 files", "150.0", "151.0"]],
+      "a blocker touching the last upper row sends the name and subtitle to the centroid");
+
+    const hitHeights: number[] = [];
+    const pick = (hits: (x: number, y: number, w: number, h: number) => boolean) =>
+      originalSpot.call(layers, 0, "A", 16, false, false, hits, true);
+    assert.deepEqual(pick((_x, _y, _w, h) => { hitHeights.push(h); return false; }), { at: [150, 52], subtitle: true });
+    assert.deepEqual(hitHeights, [20, 15], "a first-point hit stops at that name and subtitle");
+    assert.deepEqual(pick((x, y, _w, h) => h === 15 && y === 53 && x > 120), { at: [120, 52], subtitle: true },
+      "a later subtitle in the same tier beats the first name-only spot");
+    assert.deepEqual(pick((_x, y, _w, h) => h === 15 && y < 120), { at: [150, 52], subtitle: false },
+      "the first name-only spot wins over a later tier with subtitle room");
+
+    let cardBoxes: typeof layers.cardLabelBoxes = [];
+    let fileBoxes: typeof layers.cardedFileBBox = new Map();
+    layers.drawSymbolCardsPass = () => {
+      layers.cardLabelBoxes = cardBoxes.map(box => [...box]);
+      layers.cardedFileBBox = new Map([...fileBoxes].map(([file, box]) => [file, [...box] as typeof box]));
+    };
+    layers.paint();
+    assert.ok(layers.paintedSymbolDetail?.redraw, "the paint mounted a redrawable card layer");
+    const [cards, districts, content, refs] = layers.paintedSymbolDetail.groups as unknown as PaintNode[];
+    const [name, subtitle] = districts.children;
+    assert.equal(name.textContent, "A");
+    assert.equal(subtitle.textContent, "3 files");
+    const folders = () => content.children.flatMap(node => node.getAttribute("data-folder-label") ?? []);
+    assert.deepEqual(folders(), ["far"], "the district subtitle reserves space before the folder pass");
+    const redrawLayers = (district: boolean, otherLabels: boolean, reason: string) => {
+      const groups = [cards, districts, content, refs];
+      const counts = groups.map(group => [group.clearCount, group.indexCount]);
+      assert.equal(layers.updatePaintedSymbolDetail(), true);
+      for (const [i, group] of groups.entries()) {
+        const changed = [true, district, otherLabels, true][i];
+        assert.equal(group.clearCount > counts[i][0], changed, reason);
+        assert.equal(group.indexCount > counts[i][1], changed, reason);
+      }
+    };
+    redrawLayers(false, false, "equal boxes leave both label layers and their hover index entries in place");
+    cardBoxes = [[450, 300, 20, 20]];
+    redrawLayers(false, true, "adding a distant card only replaces content labels");
+    assert.equal(districts.children[0], name);
+    assert.equal(districts.children[1], subtitle);
+    assert.deepEqual(folders(), [], "the content pass reserves both the retained district labels and the new card label");
+    fileBoxes.set(0, [400, 300, 420, 320]);
+    redrawLayers(false, true, "a changed carded-file hit box only replaces content labels");
+    redrawLayers(false, false, "new box objects with equal values reuse both layers");
+    cardBoxes = [[145, 52, 10, 1], ...cardBoxes];
+    redrawLayers(true, true, "a card touching a district name replaces both layers");
+    cardBoxes = cardBoxes.slice(1);
+    redrawLayers(true, true, "removing a card label can free a better spot");
+    caches.reservedChromeBoxes = [[0, 0, 1, 1]];
+    redrawLayers(true, true, "changed chrome replaces both layers");
+    layers.hoverKey = "d:0";
+    redrawLayers(true, true, "changed pointer hover replaces both layers");
+    renderer.highlightDistricts([0]);
+    redrawLayers(true, true, "changed overview highlighting replaces both layers");
+
+    root.replaceChildren();
+    cardBoxes = [];
+    fileBoxes = new Map();
+    layers.hoverKey = null;
+    renderer.highlightDistricts(null);
+    districtState.doc.districts[0].c = [150, 160];
+    Object.assign(caches, {
+      state: { ...districtState, selD: 0 }, mapBoxW: 390, mapBoxH: 800,
+      reservedChromeBoxes: [[0, 70, 600, 120]],
+    });
+    layers.paint();
+    assert.ok(layers.paintedSymbolDetail?.redraw);
+    const phoneDistricts = layers.paintedSymbolDetail.groups[1] as unknown as PaintNode;
+    assert.deepEqual(phoneDistricts.children.map(node => [node.textContent, node.getAttribute("x")]), [["A", "150.0"]]);
+    cardBoxes = [[149, 60, 2, 1]];
+    assert.equal(layers.updatePaintedSymbolDetail(), true);
+    assert.deepEqual(phoneDistricts.children.map(node => [node.textContent, node.getAttribute("x")]), [["A", "120.0"]],
+      "a card blocking the phone fallback's undrawn subtitle changes its preferred name spot");
+  } finally {
+    layers.desktopDistrictLabelSpot = originalSpot;
+    layers.drawSymbolCardsPass = originalCards;
+    Object.assign(caches, { svg, HOVER: previousHoverProfile });
+  }
 } finally {
   caches.anchor = anchor;
   if (styleDescriptor) Object.defineProperty(globalThis, "getComputedStyle", styleDescriptor);
