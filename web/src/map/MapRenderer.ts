@@ -110,7 +110,7 @@ const NS = "http://www.w3.org/2000/svg";
 type FootprintBatch = {
   shade: number | null;
   path: string;
-  // Offsets let a mixed batch omit individually drawn files without
+  // Offsets let a mixed batch omit individual subpaths without
   // retaining a second copy of every polygon string.
   parts: { file: number; end: number }[];
 };
@@ -2420,7 +2420,7 @@ export class MapRenderer {
     if (FOOTPRINTS && symbolCards) {
       const fills = el("g", { transform: world });
       detail.appendChild(fills);
-      this.drawFootprintBatches(fills, batchDistricts, alwaysDrawn, symbolGateFiles!, dim != null, zf0, islandFadeFloorZf, islandExceptionDistricts);
+      this.drawFootprintBatches(fills, batchDistricts, detailView, alwaysDrawn, symbolGateFiles!, dim != null, zf0, islandFadeFloorZf, islandExceptionDistricts);
       this.drawNeighbourhoodGutters(detail, world, zf0, islandFadeFloorZf, islandExceptionDistricts, selD, detailDistricts);
       // Issue #82 C2: symbol cards, drawn on top of every footprint/gutter
       // above. Populates symVisible/symScreenAnchor/symDecodedByDistrict for
@@ -3851,11 +3851,12 @@ export class MapRenderer {
     return true;
   }
 
-  /** District shading allows one fill per shade. Only districts with an
-   * individually drawn file need to splice any of their cached paths. */
+  /** District shading allows one fill per shade, with cached paths spliced
+   * as needed to omit individually drawn or offscreen files. */
   private drawFootprintBatches(
     g: SVGGElement,
     districts: ReadonlySet<number>,
+    detailView: Bounds,
     alwaysDrawn: ReadonlySet<number>,
     symbolGate: ReadonlySet<number>,
     faded: boolean,
@@ -3878,25 +3879,40 @@ export class MapRenderer {
 
     const draws: { d: number; shade: number | null; first: number; path: string; islandFade: number }[] = [];
     for (const d of districts) {
+      const distBounds = this.districtFootprintBounds.get(d);
+      const contained = distBounds && distBounds[0] >= detailView[0] && distBounds[1] >= detailView[1] &&
+        distBounds[2] <= detailView[2] && distBounds[3] <= detailView[3];
+      if (distBounds && !contained && !viewportOverlap(distBounds, detailView)) continue;
       const islandFade = this.islandFadeForDistrict(d, zf0, islandFadeFloorZf, islandExceptionDistricts);
       if (!this.islandFadeVisible(islandFade)) continue;
       const excluded = excludedByDistrict.get(d);
       for (const batch of this.getFootprintBatches(doc, d)) {
-        let first = batch.parts[0].file;
+        let first: number | undefined;
         let path = batch.path;
-        if (excluded && batch.parts.some(({ file }) => excluded.has(file))) {
+        if (!contained || (excluded && batch.parts.some(({ file }) => excluded.has(file)))) {
           let start = 0;
-          const parts: string[] = [];
+          let runStart = 0;
+          const runs: string[] = [];
           for (const { file, end } of batch.parts) {
-            if (!excluded.has(file)) {
-              if (parts.length === 0) first = file;
-              parts.push(batch.path.slice(start, end));
+            const individuallyDrawn = excluded?.has(file);
+            // The first batch member still sets the shade order when offscreen.
+            if (!individuallyDrawn) first ??= file;
+            const bounds = !contained && !individuallyDrawn ? this.fileFootprintBounds.get(file) : undefined;
+            if (individuallyDrawn || (bounds && !viewportOverlap(bounds, detailView))) {
+              if (runStart < start) runs.push(path.slice(runStart, start));
+              runStart = end;
             }
             start = end;
           }
-          path = parts.join("");
+          if (runStart > 0) {
+            // Each ring ends in Z and the next starts with M, so runs join directly.
+            if (runStart < path.length) runs.push(path.slice(runStart));
+            path = runs.join("");
+          }
+        } else {
+          first = batch.parts[0].file;
         }
-        if (path) draws.push({ d, shade: batch.shade, first, path, islandFade });
+        if (path && first !== undefined) draws.push({ d, shade: batch.shade, first, path, islandFade });
       }
     }
 
