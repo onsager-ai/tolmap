@@ -5,14 +5,20 @@ import { DESKTOP_PANEL_LEFT_PX, DESKTOP_PANEL_TOP_PX, DESKTOP_PANEL_WIDTH_PX } f
 
 export function FreshnessStatus({ value }: { value: SnapshotFreshness }) {
   const indexed = value.indexed_commit?.slice(0, 10);
-  const requested = value.requested_commit?.slice(0, 10);
+  const messages = {
+    queued: "Indexing is queued. The saved snapshot stays available.",
+    indexing: "Indexing. The saved snapshot stays available.",
+    failed: `Indexing failed. ${value.failure_reason ?? ""} `,
+    stale: "The current revision differs from this snapshot.",
+    complete: null,
+    unknown: value.snapshot_age_seconds === undefined
+      ? "Current revision unavailable."
+      : `Current revision unavailable. Snapshot age: ${value.snapshot_age_seconds}s.`,
+  };
   return <div role="status" data-snapshot-state={value.state}>
     <span>{indexed ? `Viewing ${indexed}. ` : "No complete snapshot. "}</span>
-    {value.state === "queued" && <span>{requested} is queued. The saved snapshot stays available.</span>}
-    {value.state === "indexing" && <span>Indexing {requested}. The saved snapshot stays available.</span>}
-    {value.state === "failed" && <span>Indexing {requested} failed. {value.failure_reason} </span>}
-    {value.state === "stale" && <span>A newer saved or requested snapshot is available.</span>}
-    {value.retryable && <a className="underline" href="/">Retry indexing</a>}
+    {messages[value.state] && <span>{messages[value.state]}</span>}
+    {value.state === "failed" && value.retryable && <a className="underline" href="/">Retry indexing</a>}
   </div>;
 }
 

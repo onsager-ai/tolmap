@@ -2,14 +2,14 @@
 use super::{
     error::{ApiError, ApiJson, ApiQuery},
     jobs::{JobSnapshot, JobStatus},
-    store::{JobRow, PersonalSnapshot, Repository},
+    store::{JobRow, PersonalAttempt, PersonalSnapshot, Repository},
 };
 use crate::{
     catalogue::*,
     map_pieces::{self, MapOverview, MapPiece, MapPieceQuery, SearchIndex, StoredOverview},
-    personal::{Library, SourceArgs},
+    personal::{Freshness, HeadObservation, Library, SourceArgs},
     personal_index::PersonalControl,
-    schema::DistrictSymbols,
+    schema::{DistrictSymbols, FreshnessState, SnapshotFreshness},
 };
 use axum::{
     body::Body,
@@ -37,11 +37,17 @@ use uuid::Uuid;
 
 pub struct WebState {
     pub library: Library,
-    controls: Mutex<HashMap<String, Arc<PersonalControl>>>,
+    controls: Mutex<HashMap<String, WebJob>>,
     slots: Arc<tokio::sync::Semaphore>,
     search: Mutex<Option<CachedSearch>>,
     symbols: Mutex<VecDeque<CachedDistrictSymbols>>,
 }
+struct WebJob {
+    repository: String,
+    control: Arc<PersonalControl>,
+    snapshot: Arc<Mutex<JobSnapshot>>,
+}
+
 impl WebState {
     pub fn new(library: Library) -> Arc<Self> {
         Arc::new(Self {
@@ -54,6 +60,21 @@ impl WebState {
             symbols: Mutex::new(VecDeque::new()),
         })
     }
+    fn active_job(&self, repository: &str) -> Option<(JobStatus, String, String)> {
+        let snapshot = self
+            .controls
+            .lock()
+            .unwrap()
+            .values()
+            .find(|job| job.repository == repository)
+            .map(|job| job.snapshot.clone())?;
+        let job = snapshot.lock().unwrap();
+        if job.finished_at.is_some() || matches!(job.status, JobStatus::Done | JobStatus::Failed) {
+            return None;
+        }
+        Some((job.status, job.job_id.to_string(), job.stage.clone()))
+    }
+
     fn repository(&self, id: &str) -> Result<Repository, ApiError> {
         self.library
             .store
@@ -105,29 +126,41 @@ fn repository_status(
     state: &WebState,
     repo: &Repository,
 ) -> Result<Option<RepositoryStatus>, ApiError> {
-    let status = state.library.status(repo).map_err(invalid)?;
-    for id in state.library.store.personal_repository_jobs(&repo.id)? {
-        if state.controls.lock().unwrap().contains_key(&id) {
-            let job = read_job(state, &id)?;
-            return Ok(Some(RepositoryStatus::Indexing {
-                phase: job.stage,
-                job_id: Some(id),
-            }));
-        }
+    let (_, attempt) = state
+        .library
+        .read_consistent_state(repo)
+        .map_err(refresh_state_error)?;
+    if let Some((_, id, phase)) = state.active_job(&repo.id) {
+        return Ok(Some(RepositoryStatus::Indexing {
+            phase,
+            job_id: Some(id),
+        }));
     }
-    Ok(match status["attempt"][0].as_str() {
-        Some("running") => Some(RepositoryStatus::Indexing {
-            phase: "Indexing committed source".into(),
-            job_id: None,
-        }),
-        Some("failed") => Some(RepositoryStatus::Failed {
-            message: status["attempt"][1]
-                .as_str()
-                .unwrap_or("Indexing failed")
-                .into(),
-        }),
-        _ => None,
-    })
+    Ok(
+        match attempt.as_ref().map(|attempt| attempt.status.as_str()) {
+            Some("running") => Some(RepositoryStatus::Indexing {
+                phase: "Indexing committed source".into(),
+                job_id: None,
+            }),
+            Some("failed") => Some(RepositoryStatus::Failed {
+                message: public_attempt_error(attempt.as_ref().and_then(|a| a.error.as_deref())),
+            }),
+            _ => None,
+        },
+    )
+}
+
+fn public_attempt_error(error: Option<&str>) -> String {
+    match error {
+        Some("interrupted writer" | "interrupted writer; retry refresh") => {
+            "interrupted writer; retry refresh".into()
+        }
+        _ => "Indexing failed; retry from the repository page.".into(),
+    }
+}
+
+fn refresh_state_error(_error: anyhow::Error) -> ApiError {
+    ApiError::internal("could not determine repository refresh state")
 }
 
 /// Reuse the service's static handler, with personal management/read routes.
@@ -375,13 +408,7 @@ async fn remove(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let repo = state.repository(&id)?;
-    if state
-        .library
-        .store
-        .personal_repository_jobs(&id)?
-        .iter()
-        .any(|job| state.controls.lock().unwrap().contains_key(job))
-    {
+    if state.active_job(&id).is_some() {
         return Err(ApiError::busy(
             "cancel mapping before removing this repository",
         ));
@@ -455,23 +482,9 @@ fn initial_job(id: Uuid, slug: String) -> JobSnapshot {
     }
 }
 fn start(state: Arc<WebState>, repo: Repository, batch: &str) -> Result<String, ApiError> {
-    let mut controls = state.controls.lock().unwrap();
-    let live = controls.len();
-    let matching = state.library.store.personal_repository_jobs(&repo.id)?;
-    if matching.iter().any(|id| controls.contains_key(id)) {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "already_indexing",
-            "repository is already indexing",
-        ));
-    }
-    let limits = &state.library.config.service.limits;
-    if live >= limits.max_concurrent_jobs + limits.max_queued_jobs {
-        return Err(ApiError::busy("mapping queue is full"));
-    }
     let id = Uuid::new_v4();
     let snapshot = Arc::new(Mutex::new(initial_job(id, repo.name.clone())));
-    state.library.store.insert_job(&JobRow {
+    let row = JobRow {
         job_id: id.to_string(),
         slug: format!("personal-web/{batch}"),
         commit: String::new(),
@@ -484,7 +497,7 @@ fn start(state: Arc<WebState>, repo: Repository, batch: &str) -> Result<String, 
         lease_deadline_ms: None,
         queue_order: 0,
         snapshot_json: serde_json::to_string(&*snapshot.lock().unwrap()).unwrap(),
-    })?;
+    };
     let progress_state = Arc::downgrade(&state);
     let progress_snapshot = snapshot.clone();
     let control = Arc::new(PersonalControl::new(move |event| {
@@ -532,8 +545,32 @@ fn start(state: Arc<WebState>, repo: Repository, batch: &str) -> Result<String, 
             eprintln!("save personal progress: {e}");
         }
     }));
-    controls.insert(id.to_string(), control.clone());
-    drop(controls);
+    {
+        let mut controls = state.controls.lock().unwrap();
+        if controls.values().any(|job| job.repository == repo.id) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "already_indexing",
+                "repository is already indexing",
+            ));
+        }
+        let limits = &state.library.config.service.limits;
+        if controls.len() >= limits.max_concurrent_jobs + limits.max_queued_jobs {
+            return Err(ApiError::busy("mapping queue is full"));
+        }
+        controls.insert(
+            id.to_string(),
+            WebJob {
+                repository: repo.id.clone(),
+                control: control.clone(),
+                snapshot: snapshot.clone(),
+            },
+        );
+    }
+    if let Err(error) = state.library.store.insert_job(&row) {
+        state.controls.lock().unwrap().remove(&id.to_string());
+        return Err(error.into());
+    }
     tokio::spawn(async move {
         let permit = state
             .slots
@@ -545,6 +582,11 @@ fn start(state: Arc<WebState>, repo: Repository, batch: &str) -> Result<String, 
             let _permit = permit;
             let result = (|| {
                 anyhow::ensure!(!control.cancelled(), "cancelled");
+                {
+                    let mut snapshot = snapshot.lock().unwrap();
+                    snapshot.status = JobStatus::Indexing;
+                    snapshot.stage = "Indexing committed source".into();
+                }
                 state.library.refresh_controlled(
                     &repo,
                     None,
@@ -638,13 +680,7 @@ async fn add(
         }
     }
     for repo in &registrations {
-        if state
-            .library
-            .store
-            .personal_repository_jobs(&repo.id)?
-            .iter()
-            .any(|id| state.controls.lock().unwrap().contains_key(id))
-        {
+        if state.active_job(&repo.id).is_some() {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "already_indexing",
@@ -682,7 +718,15 @@ async fn refresh(
     ))
 }
 fn read_job(state: &WebState, id: &str) -> Result<JobSnapshot, ApiError> {
-    let controls = state.controls.lock().unwrap();
+    let active = state
+        .controls
+        .lock()
+        .unwrap()
+        .get(id)
+        .map(|job| job.snapshot.clone());
+    if let Some(active) = active {
+        return Ok(active.lock().unwrap().clone());
+    }
     let row = state
         .library
         .store
@@ -691,7 +735,7 @@ fn read_job(state: &WebState, id: &str) -> Result<JobSnapshot, ApiError> {
         .ok_or_else(|| ApiError::not_found("job unavailable"))?;
     let mut job: JobSnapshot =
         serde_json::from_str(&row.snapshot_json).map_err(|e| ApiError::internal(e.to_string()))?;
-    if !matches!(job.status, JobStatus::Done | JobStatus::Failed) && !controls.contains_key(id) {
+    if !matches!(job.status, JobStatus::Done | JobStatus::Failed) {
         job.status = JobStatus::Failed;
         job.error = Some("Web process stopped; retry from the repository page.".into());
         job.error_code = Some("server_stopping".into());
@@ -708,7 +752,13 @@ async fn cancel(
     State(state): State<Arc<WebState>>,
     Path(id): Path<String>,
 ) -> Result<Json<JobSnapshot>, ApiError> {
-    if let Some(control) = state.controls.lock().unwrap().get(&id) {
+    let control = state
+        .controls
+        .lock()
+        .unwrap()
+        .get(&id)
+        .map(|job| job.control.clone());
+    if let Some(control) = control {
         control.stop();
     }
     Ok(Json(read_job(&state, &id)?))
@@ -1289,11 +1339,112 @@ async fn artifact(file: File, commit: Option<&str>) -> Result<Response, ApiError
     }
     Ok(response)
 }
+fn freshness_response(
+    state: &WebState,
+    repo: &Repository,
+    snapshot: &PersonalSnapshot,
+    observation: HeadObservation,
+    attempt: Option<PersonalAttempt>,
+) -> SnapshotFreshness {
+    let (freshness, commits_behind, snapshot_age_seconds) =
+        observation.compare(Some(snapshot), &state.library.history_checkout(repo));
+    let (status, job_id, failure_reason) = if let Some((job, id, _)) = state.active_job(&repo.id) {
+        let status = if job == JobStatus::Queued {
+            FreshnessState::Queued
+        } else {
+            FreshnessState::Indexing
+        };
+        (status, Some(id), None)
+    } else {
+        match attempt.as_ref().map(|attempt| attempt.status.as_str()) {
+            Some("running") => (FreshnessState::Indexing, None, None),
+            Some("failed") => (
+                FreshnessState::Failed,
+                None,
+                Some(public_attempt_error(
+                    attempt
+                        .as_ref()
+                        .and_then(|attempt| attempt.error.as_deref()),
+                )),
+            ),
+            _ => (
+                match freshness {
+                    Freshness::Fresh => FreshnessState::Complete,
+                    Freshness::Stale => FreshnessState::Stale,
+                    Freshness::Unknown | Freshness::Missing | Freshness::None => {
+                        FreshnessState::Unknown
+                    }
+                },
+                None,
+                None,
+            ),
+        }
+    };
+    SnapshotFreshness {
+        indexed_commit: Some(snapshot.commit.clone()),
+        requested_commit: observation.head,
+        state: status,
+        failure_reason,
+        failure_code: None,
+        retryable: status == FreshnessState::Failed,
+        job_id,
+        observed_at: Some(observation.observed_at),
+        commits_behind,
+        snapshot_age_seconds,
+    }
+}
+
+fn map_freshness(
+    state: &WebState,
+    owner: &str,
+    id: &str,
+    commit: Option<&str>,
+) -> Result<Json<SnapshotFreshness>, ApiError> {
+    // An explicit selector identifies a retained snapshot. For an unpinned
+    // repository request use the latest snapshot from the post-probe reread.
+    let selected = if owner != "personal" || commit.is_some() {
+        Some(resolve_snapshot(state, owner, id, commit)?)
+    } else {
+        None
+    };
+    let repo = state.repository(
+        selected
+            .as_ref()
+            .map_or(id, |snapshot| &snapshot.repository),
+    )?;
+    let observation = state.library.observe_head(&repo);
+    let (latest, attempt) = state
+        .library
+        .read_consistent_state(&repo)
+        .map_err(refresh_state_error)?;
+    let snapshot = selected.or(latest).ok_or_else(|| {
+        ApiError::invalid_request(format!(
+            "no complete snapshot for {}; run tolmap refresh {}",
+            repo.name, repo.name
+        ))
+    })?;
+    Ok(Json(freshness_response(
+        state,
+        &repo,
+        &snapshot,
+        observation,
+        attempt,
+    )))
+}
+
 async fn map_detail(
     State(state): State<Arc<WebState>>,
     Path((owner, id, rest)): Path<(String, String, String)>,
     ApiQuery(query): ApiQuery<MapQuery>,
 ) -> Result<Response, ApiError> {
+    if rest == "freshness" {
+        return tokio::task::spawn_blocking(move || {
+            map_freshness(&state, &owner, &id, query.commit.as_deref())
+                .map(IntoResponse::into_response)
+        })
+        .await
+        .map_err(|_| ApiError::internal("saved map freshness query stopped"))?;
+    }
     let snapshot = resolve_snapshot(&state, &owner, &id, query.commit.as_deref())?;
     let repository = format!("{owner}/{id}");
     match rest.as_str() {
@@ -1358,11 +1509,6 @@ async fn map_detail(
         },
         "debt" => Ok(Json(super::debt::debt_at(repository, snapshot.commit, snapshot.map_path)?).into_response()),
         "lenses" => Ok(Json(super::lens::list_at(repository, snapshot.source_path, snapshot.commit)?).into_response()),
-        "freshness" => {
-            let repo = state.repository(&snapshot.repository)?;
-            let status = state.library.status(&repo).map_err(invalid)?;
-            Ok(Json(serde_json::json!({"indexed_commit":snapshot.commit,"requested_commit":status["checkout_commit"],"state": if status["attempt"][0] == "running" {"indexing"} else if status["attempt"][0] == "failed" {"failed"} else if status["checkout_commit"] == snapshot.commit {"complete"} else {"stale"},"failure_reason":status["attempt"][1],"failure_code":null,"retryable":status["attempt"][0] == "failed","job_id":null})).into_response())
-        },
         _ if rest.starts_with("lenses/") => Ok(Json(super::lens::resolve_at(repository, snapshot.source_path, snapshot.commit, snapshot.map_path, rest[7..].into())?).into_response()),
         _ => Err(ApiError::not_found("map detail unavailable")),
     }
@@ -1402,7 +1548,14 @@ pub async fn serve(
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             super::shutdown_signal().await;
-            for control in state.controls.lock().unwrap().values() {
+            let controls: Vec<_> = state
+                .controls
+                .lock()
+                .unwrap()
+                .values()
+                .map(|job| job.control.clone())
+                .collect();
+            for control in controls {
                 control.stop();
             }
         })
@@ -1448,6 +1601,165 @@ mod tests {
         assert_eq!(cache.lock().unwrap().len(), SYMBOLS_CACHE_CAPACITY);
         assert!(Arc::ptr_eq(&first, &load(0)));
         assert!(!Arc::ptr_eq(&second, &load(1)));
+    }
+
+    #[tokio::test]
+    async fn freshness_precedence_uses_the_active_control_and_sanitized_attempt() {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(Some(dir.path())).unwrap();
+        let checkout = dir.path().join("checkout");
+        let repo = Repository {
+            id: "fixture".into(),
+            name: "fixture".into(),
+            kind: "local".into(),
+            location: checkout.to_string_lossy().into_owned(),
+            observed_head: Some("a".repeat(40)),
+            observed_at: None,
+        };
+        library.store.register(&repo).unwrap();
+        let state = WebState::new(library);
+        let app = router(None, state.clone());
+        let read = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .uri(uri)
+                            .header("host", "localhost:8787")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                )
+            }
+        };
+        let uri = "/api/maps/personal/fixture/freshness";
+        let (code, body) = read(uri).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .contains("no complete snapshot"));
+        assert_eq!(
+            read("/api/maps/snapshot/missing/freshness").await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        let store = &state.library.store;
+        let saved = PersonalSnapshot {
+            id: "saved".into(),
+            repository: repo.id.clone(),
+            commit: "a".repeat(40),
+            map_path: dir.path().join("map.json"),
+            source_path: dir.path().join("source"),
+            indexed_at: String::new(),
+        };
+        store.personal_begin(&repo.id, "first").unwrap();
+        store.personal_finish("first", Ok(&saved)).unwrap();
+
+        let assert_freshness = |value: &serde_json::Value, state: &str| {
+            assert_eq!(value["state"], state);
+            assert_eq!(value["retryable"].as_bool(), Some(state == "failed"));
+            assert_eq!(value["failure_reason"].is_string(), state == "failed");
+            assert!(value["requested_commit"].is_null());
+            assert!(value["observed_at"].is_string());
+            assert!(value["commits_behind"].is_null());
+            assert!(value["snapshot_age_seconds"].is_number());
+        };
+
+        assert_freshness(&read(uri).await.1, "unknown"); // Missing checkout.
+        std::fs::create_dir(&checkout).unwrap();
+        // A checkout with an unborn HEAD is present but has no readable commit.
+        assert!(crate::source::git(&checkout)
+            .args(["init", "--quiet"])
+            .status()
+            .unwrap()
+            .success());
+        assert_freshness(&read(uri).await.1, "unknown");
+
+        let lock_path = state
+            .library
+            .config
+            .service
+            .db_path
+            .with_extension("locks")
+            .join("fixture.lock");
+        let writer = File::create(&lock_path).unwrap();
+        rustix::fs::flock(
+            &writer,
+            rustix::fs::FlockOperation::NonBlockingLockExclusive,
+        )
+        .unwrap();
+        store.personal_begin(&repo.id, "second").unwrap();
+        assert_freshness(&read(uri).await.1, "indexing");
+        drop(writer);
+
+        let interrupted = read(uri).await.1;
+        assert_freshness(&interrupted, "failed");
+        assert_eq!(
+            interrupted["failure_reason"],
+            "interrupted writer; retry refresh"
+        );
+        assert_eq!(
+            store.personal_attempt(&repo.id).unwrap().unwrap().status,
+            "running"
+        );
+
+        store
+            .personal_finish("second", Err("private helper output with token"))
+            .unwrap();
+        let failed = read(uri).await.1;
+        assert_freshness(&failed, "failed");
+        assert_eq!(
+            failed["failure_reason"],
+            "Indexing failed; retry from the repository page."
+        );
+
+        let id = Uuid::new_v4();
+        let snapshot = Arc::new(Mutex::new(initial_job(id, repo.name.clone())));
+        state.controls.lock().unwrap().insert(
+            id.to_string(),
+            WebJob {
+                repository: repo.id.clone(),
+                control: Arc::new(PersonalControl::new(|_| {})),
+                snapshot: snapshot.clone(),
+            },
+        );
+        for (job, expected) in [
+            (JobStatus::Queued, "queued"),
+            (JobStatus::Indexing, "indexing"),
+        ] {
+            snapshot.lock().unwrap().status = job;
+            let body = read(uri).await.1;
+            assert_freshness(&body, expected);
+            assert_eq!(body["job_id"], id.to_string());
+            let catalogue = read("/api/maps").await.1;
+            assert_eq!(catalogue[0]["status"]["kind"], "indexing");
+            assert_eq!(catalogue[0]["status"]["job_id"], id.to_string());
+            let history = read("/api/repositories/fixture/history").await.1;
+            assert_eq!(history["status"]["kind"], "indexing");
+            assert_eq!(history["status"]["job_id"], id.to_string());
+        }
+        snapshot.lock().unwrap().status = JobStatus::Done;
+        let terminal = read(uri).await.1;
+        assert_freshness(&terminal, "failed");
+        assert!(terminal["job_id"].is_null());
+        assert!(matches!(
+            repository_status(&state, &repo).unwrap(),
+            Some(RepositoryStatus::Failed { .. })
+        ));
     }
 
     #[tokio::test]

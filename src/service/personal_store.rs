@@ -22,16 +22,42 @@ pub struct PersonalSnapshot {
     pub indexed_at: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct PersonalAttempt {
+    pub id: String,
+    pub status: String,
+    pub error: Option<String>,
+}
+
+fn row_to_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersonalSnapshot> {
+    Ok(PersonalSnapshot {
+        id: row.get(0)?,
+        repository: row.get(1)?,
+        commit: row.get(2)?,
+        map_path: PathBuf::from(row.get::<_, String>(3)?),
+        source_path: PathBuf::from(row.get::<_, String>(4)?),
+        indexed_at: row.get(5)?,
+    })
+}
+
+fn latest_attempt(conn: &Connection, repository: &str) -> Result<Option<PersonalAttempt>> {
+    conn.query_row(
+        "SELECT id,status,error FROM personal_attempts WHERE repository=?1 ORDER BY rowid DESC LIMIT 1",
+        [repository],
+        |row| Ok(PersonalAttempt { id: row.get(0)?, status: row.get(1)?, error: row.get(2)? }),
+    )
+    .optional_context()
+}
+
 impl Store {
     pub fn personal_snapshot(&self, id: &str) -> Result<Option<PersonalSnapshot>> {
         let conn = self.conn.lock().unwrap();
-        conn.query_row("SELECT id,repository,commit_sha,map_path,source_path,indexed_at FROM personal_snapshots WHERE id=?1", [id], |r| Ok(PersonalSnapshot { id:r.get(0)?, repository:r.get(1)?, commit:r.get(2)?, map_path:PathBuf::from(r.get::<_,String>(3)?), source_path:PathBuf::from(r.get::<_,String>(4)?), indexed_at:r.get(5)? })).optional_context()
-    }
-    pub fn personal_repository_jobs(&self, repository: &str) -> Result<Vec<String>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT job_id FROM jobs WHERE slug LIKE 'personal-web/%' AND json_extract(spec_json, '$.repository_id')=?1 AND status NOT IN ('done','failed') ORDER BY rowid DESC")?;
-        let rows = stmt.query_map([repository], |r| r.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        conn.query_row(
+            "SELECT id,repository,commit_sha,map_path,source_path,indexed_at FROM personal_snapshots WHERE id=?1",
+            [id],
+            row_to_snapshot,
+        )
+        .optional_context()
     }
     pub fn personal_web_jobs(&self, batch: &str) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap();
@@ -79,16 +105,7 @@ impl Store {
     pub fn personal_history(&self, id: &str) -> Result<Vec<PersonalSnapshot>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT id,repository,commit_sha,map_path,source_path,indexed_at FROM personal_snapshots WHERE repository=?1 ORDER BY sequence DESC")?;
-        let rows = stmt.query_map([id], |r| {
-            Ok(PersonalSnapshot {
-                id: r.get(0)?,
-                repository: r.get(1)?,
-                commit: r.get(2)?,
-                map_path: PathBuf::from(r.get::<_, String>(3)?),
-                source_path: PathBuf::from(r.get::<_, String>(4)?),
-                indexed_at: r.get(5)?,
-            })
-        })?;
+        let rows = stmt.query_map([id], row_to_snapshot)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -121,9 +138,26 @@ impl Store {
         Ok(())
     }
 
-    pub fn personal_attempt(&self, repository: &str) -> Result<Option<(String, Option<String>)>> {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row("SELECT status,error FROM personal_attempts WHERE repository=?1 ORDER BY rowid DESC LIMIT 1", [repository], |r| Ok((r.get(0)?, r.get(1)?))).optional_context()
+    pub fn personal_attempt(&self, repository: &str) -> Result<Option<PersonalAttempt>> {
+        latest_attempt(&self.conn.lock().unwrap(), repository)
+    }
+
+    pub fn personal_state(
+        &self,
+        repository: &str,
+    ) -> Result<(Option<PersonalSnapshot>, Option<PersonalAttempt>)> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let snapshot = tx
+            .query_row(
+                "SELECT id,repository,commit_sha,map_path,source_path,indexed_at FROM personal_snapshots WHERE repository=?1 ORDER BY sequence DESC LIMIT 1",
+                [repository],
+                row_to_snapshot,
+            )
+            .optional_context()?;
+        let attempt = latest_attempt(&tx, repository)?;
+        tx.commit()?;
+        Ok((snapshot, attempt))
     }
 
     pub fn remove_repository(&self, id: &str) -> Result<()> {
@@ -182,7 +216,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["second", "first"]
         );
-        assert_eq!(store.personal_attempt("r").unwrap().unwrap().0, "failed");
+        assert_eq!(
+            store.personal_attempt("r").unwrap().unwrap().status,
+            "failed"
+        );
         store.remove_repository("r").unwrap();
         assert!(store.repositories().unwrap().is_empty());
     }

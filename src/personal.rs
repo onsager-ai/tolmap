@@ -1,12 +1,17 @@
 //! Shared personal repository library used by CLI and future web management.
 use crate::service::{
     application_config::ApplicationConfig,
-    store::{PersonalSnapshot, Repository, Store},
+    store::{PersonalAttempt, PersonalSnapshot, Repository, Store},
 };
 use anyhow::{bail, ensure, Context, Result};
 use clap::Args;
 use serde_json::json;
-use std::path::{Path, PathBuf};
+use std::{
+    fs::File,
+    io::{self, ErrorKind},
+    os::fd::AsRawFd,
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
 #[derive(Debug, Args)]
@@ -53,17 +58,113 @@ pub struct Library {
     pub store: Store,
 }
 
-pub(crate) fn selected_freshness(
-    status: &serde_json::Value,
-    selected_commit: &str,
-) -> &'static str {
-    if status["freshness"].as_str() == Some("missing") {
-        return "missing";
+type RepositoryState = (Option<PersonalSnapshot>, Option<PersonalAttempt>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Freshness {
+    Missing,
+    None,
+    Unknown,
+    Fresh,
+    Stale,
+}
+
+impl Freshness {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::None => "none",
+            Self::Unknown => "unknown",
+            Self::Fresh => "fresh",
+            Self::Stale => "stale",
+        }
     }
-    if status["checkout_commit"].as_str() == Some(selected_commit) {
-        "fresh"
-    } else {
-        "stale"
+}
+
+pub(crate) struct HeadObservation {
+    pub head: Option<String>,
+    pub observed_at: String,
+    dirty: Option<bool>,
+    missing: bool,
+}
+
+impl HeadObservation {
+    fn sample(repo: &Repository, probe: impl FnOnce() -> Option<String>) -> Self {
+        if repo.kind == "local" {
+            let path = Path::new(&repo.location);
+            let metadata = path.metadata();
+            let exists = metadata.as_ref().is_ok_and(std::fs::Metadata::is_dir);
+            let head = exists
+                .then(|| read_git_output(path, &["rev-parse", "HEAD^{commit}"]))
+                .flatten();
+            let observed_at = crate::service::time::observation_rfc3339();
+            let dirty = exists
+                .then(|| {
+                    read_git_output(
+                        path,
+                        &[
+                            "--no-optional-locks",
+                            "status",
+                            "--porcelain=v1",
+                            "--untracked-files=all",
+                        ],
+                    )
+                    .map(|s| !s.is_empty())
+                })
+                .flatten();
+            return Self {
+                head,
+                observed_at,
+                dirty,
+                missing: metadata.is_err_and(|e| e.kind() == ErrorKind::NotFound),
+            };
+        }
+        let head = probe();
+        Self {
+            head,
+            observed_at: crate::service::time::observation_rfc3339(),
+            dirty: None,
+            missing: false,
+        }
+    }
+
+    fn classify(&self, snapshot: Option<&PersonalSnapshot>) -> (Freshness, Option<u32>) {
+        let timestamps = snapshot.and_then(|snapshot| {
+            let observed = chrono::DateTime::parse_from_rfc3339(&self.observed_at).ok()?;
+            let indexed = chrono::DateTime::parse_from_rfc3339(&snapshot.indexed_at).ok()?;
+            Some((observed, indexed))
+        });
+        let age = timestamps.map(|(observed, indexed)| {
+            let seconds = observed.timestamp().saturating_sub(indexed.timestamp());
+            u32::try_from(seconds.max(0)).unwrap_or(u32::MAX)
+        });
+        let freshness = match (snapshot, self.head.as_deref()) {
+            _ if self.missing => Freshness::Missing,
+            (None, _) => Freshness::None,
+            (Some(_), None) => Freshness::Unknown,
+            (Some(snapshot), Some(head)) if snapshot.commit == head => Freshness::Fresh,
+            _ if timestamps.is_some_and(|(observed, indexed)| indexed > observed) => {
+                Freshness::Unknown
+            }
+            (Some(_), Some(_)) => Freshness::Stale,
+        };
+        (freshness, age)
+    }
+
+    pub(crate) fn compare(
+        &self,
+        snapshot: Option<&PersonalSnapshot>,
+        history: &Path,
+    ) -> (Freshness, Option<u32>, Option<u32>) {
+        let (freshness, age) = self.classify(snapshot);
+        let behind = match (freshness, snapshot, self.head.as_deref()) {
+            (Freshness::Fresh, _, _) => Some(0),
+            (Freshness::Stale, Some(snapshot), Some(head)) => {
+                commits_behind(history, &snapshot.commit, head)
+            }
+            _ => None,
+        };
+        (freshness, behind, age)
     }
 }
 
@@ -85,7 +186,6 @@ pub(crate) fn private(path: &Path) -> Result<()> {
 struct LockGuard(std::fs::File);
 impl Drop for LockGuard {
     fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
         // SAFETY: the guard owns this open file description, and LOCK_UN only
         // releases its flock; the descriptor remains valid until this drop ends.
         unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
@@ -108,8 +208,62 @@ fn lock(path: &Path) -> Result<LockGuard> {
     Ok(LockGuard(file))
 }
 fn try_lock(file: &std::fs::File) -> bool {
-    use std::os::fd::AsRawFd;
     (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }) == 0
+}
+
+struct SharedLockGuard {
+    _lock: LockGuard,
+}
+
+impl SharedLockGuard {
+    fn try_acquire(file: File) -> io::Result<Option<Self>> {
+        // SAFETY: the descriptor belongs to the open file until the call returns.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            return Ok(Some(Self {
+                _lock: LockGuard(file),
+            }));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == ErrorKind::WouldBlock {
+            Ok(None)
+        } else {
+            Err(error)
+        }
+    }
+}
+
+fn read_git(repo: &Path) -> std::process::Command {
+    let mut command = crate::source::git(repo);
+    command
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .args(["-c", "core.fsmonitor=false"]);
+    command
+}
+
+fn read_git_output(repo: &Path, args: &[&str]) -> Option<String> {
+    let output = read_git(repo).args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(std::str::from_utf8(&output.stdout).ok()?.trim().to_owned())
+}
+
+fn commits_behind(repo: &Path, indexed: &str, head: &str) -> Option<u32> {
+    if !crate::source::valid_commit(indexed) || !crate::source::valid_commit(head) {
+        return None;
+    }
+    if read_git_output(repo, &["rev-parse", "--is-shallow-repository"]).as_deref() != Some("false")
+    {
+        return None;
+    }
+    read_git_output(repo, &["merge-base", "--is-ancestor", indexed, head])?;
+    read_git_output(
+        repo,
+        &["rev-list", "--count", &format!("{indexed}..{head}")],
+    )?
+    .parse()
+    .ok()
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
@@ -204,12 +358,6 @@ impl Library {
     }
     fn repo_lock(&self, repo: &Repository) -> Result<LockGuard> {
         lock(&self.repo_lock_path(repo))
-    }
-    fn writer_interrupted(&self, repo: &Repository) -> bool {
-        match std::fs::File::open(self.repo_lock_path(repo)) {
-            Ok(file) => try_lock(&file),
-            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-        }
     }
     fn slot(&self) -> Result<LockGuard> {
         for slot in 0..self.config.service.limits.max_concurrent_jobs {
@@ -513,46 +661,130 @@ impl Library {
         }
         Ok(())
     }
-    pub fn status(&self, repo: &Repository) -> Result<serde_json::Value> {
-        let latest = self.store.personal_history(&repo.id)?.into_iter().next();
-        let mut attempt = self.store.personal_attempt(&repo.id)?;
-        if let Some((state, error)) = attempt.as_mut() {
-            if state == "running" && self.writer_interrupted(repo) {
-                *state = "failed".into();
-                *error = Some("interrupted writer; retry refresh".into());
+    pub(crate) fn read_consistent_state(&self, repo: &Repository) -> Result<RepositoryState> {
+        let path = self.repo_lock_path(repo);
+        self.read_consistent_state_with(repo, || File::open(&path))
+    }
+
+    fn read_consistent_state_with(
+        &self,
+        repo: &Repository,
+        mut open: impl FnMut() -> io::Result<File>,
+    ) -> Result<RepositoryState> {
+        let mut state = self.store.personal_state(&repo.id)?;
+        let Some(initial) = state
+            .1
+            .as_ref()
+            .filter(|attempt| attempt.status == "running")
+        else {
+            return Ok(state);
+        };
+        let initial_id = initial.id.clone();
+        let mut after_missing = false;
+
+        loop {
+            match open() {
+                Ok(file) => {
+                    let Some(_guard) = SharedLockGuard::try_acquire(file)? else {
+                        // A live writer has exclusive ownership.
+                        return Ok(state);
+                    };
+                    let (snapshot, attempt) = self.store.personal_state(&repo.id)?;
+                    return Ok((snapshot, attempt.map(interrupted_if_running)));
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    if after_missing {
+                        let (snapshot, attempt) = state;
+                        return match attempt {
+                            Some(attempt) if attempt.id == initial_id => {
+                                Ok((snapshot, Some(interrupted_if_running(attempt))))
+                            }
+                            _ => bail!("could not determine refresh state: repository lock missing for a new attempt"),
+                        };
+                    }
+                    state = self.store.personal_state(&repo.id)?;
+                    if !state
+                        .1
+                        .as_ref()
+                        .is_some_and(|attempt| attempt.status == "running")
+                    {
+                        return Ok(state);
+                    }
+                    after_missing = true;
+                }
+                Err(error) => return Err(error).context("open repository refresh lock"),
             }
         }
-        let (head, dirty) = if repo.kind == "local" && Path::new(&repo.location).exists() {
-            (
-                git(Path::new(&repo.location), &["rev-parse", "HEAD^{commit}"]).ok(),
-                git(
-                    Path::new(&repo.location),
-                    &[
-                        "--no-optional-locks",
-                        "status",
-                        "--porcelain=v1",
-                        "--untracked-files=all",
-                    ],
-                )
-                .ok()
-                .map(|s| !s.is_empty()),
-            )
-        } else {
-            (repo.observed_head.clone(), None)
-        };
-        let freshness = if repo.kind == "local" && !Path::new(&repo.location).exists() {
-            "missing"
-        } else if latest.is_none() {
-            "none"
-        } else if latest.as_ref().map(|s| &s.commit) == head.as_ref() {
-            "fresh"
-        } else {
-            "stale"
-        };
-        Ok(
-            json!({"repository":repo,"snapshot":latest,"checkout_commit":head,"dirty":dirty,"freshness":freshness,"attempt":attempt}),
-        )
     }
+
+    pub(crate) fn observe_head(&self, repo: &Repository) -> HeadObservation {
+        HeadObservation::sample(repo, || {
+            crate::personal_github::observe_head(&repo.location)
+        })
+    }
+
+    pub(crate) fn history_checkout(&self, repo: &Repository) -> PathBuf {
+        if repo.kind == "local" {
+            PathBuf::from(&repo.location)
+        } else {
+            self.repo_dir(repo).join("checkout")
+        }
+    }
+
+    pub fn status(&self, repo: &Repository) -> Result<serde_json::Value> {
+        self.status_with(repo, || self.observe_head(repo))
+    }
+
+    fn status_with(
+        &self,
+        repo: &Repository,
+        probe: impl FnOnce() -> HeadObservation,
+    ) -> Result<serde_json::Value> {
+        let observation = probe();
+        let (snapshot, attempt) = self.read_consistent_state(repo)?;
+        let (freshness, commits_behind, snapshot_age_seconds) =
+            observation.compare(snapshot.as_ref(), &self.history_checkout(repo));
+        Ok(json!({
+            "repository": repo,
+            "snapshot": snapshot,
+            "checkout_commit": observation.head,
+            "observed_at": observation.observed_at,
+            "dirty": observation.dirty,
+            "freshness": freshness.as_str(),
+            "commits_behind": commits_behind,
+            "snapshot_age_seconds": snapshot_age_seconds,
+            "attempt": attempt.map(|attempt| (attempt.status, attempt.error)),
+        }))
+    }
+
+    pub(crate) fn write_disclosure(
+        &self,
+        repo: &Repository,
+        snapshot: &PersonalSnapshot,
+        mut stderr: impl io::Write,
+    ) -> Result<()> {
+        let observation = self.observe_head(repo);
+        let (freshness, _) = observation.classify(Some(snapshot));
+        writeln!(
+            stderr,
+            "{}: snapshot {} at {}; freshness={} dirty={} observed_at={}",
+            repo.name,
+            snapshot.id,
+            snapshot.commit,
+            freshness.as_str(),
+            json!(observation.dirty),
+            observation.observed_at,
+        )?;
+        Ok(())
+    }
+}
+
+fn interrupted_if_running(mut attempt: PersonalAttempt) -> PersonalAttempt {
+    if attempt.status == "running" {
+        attempt.status = "failed".into();
+        attempt.error = Some("interrupted writer; retry refresh".into());
+    }
+    attempt
 }
 
 pub fn resolve_repository(
@@ -600,15 +832,7 @@ pub fn resolve_map(
     let library = Library::open_for_query(data)?;
     let repo = library.resolve(repo)?;
     let selected = library.snapshot(&repo, commit, snapshot)?;
-    let status = library.status(&repo)?;
-    eprintln!(
-        "{}: snapshot {} at {}; freshness={} dirty={}",
-        repo.name,
-        selected.id,
-        selected.commit,
-        selected_freshness(&status, &selected.commit),
-        status["dirty"]
-    );
+    library.write_disclosure(&repo, &selected, io::stderr())?;
     Ok(selected.map_path)
 }
 
@@ -672,20 +896,7 @@ pub fn run_add(args: AddArgs, data: Option<&Path>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::{config::ServeConfig, store::PersonalSnapshot};
-
-    #[test]
-    fn freshness_uses_the_selected_snapshot_commit() {
-        let status = json!({"checkout_commit": "current", "freshness": "fresh"});
-        assert_eq!(selected_freshness(&status, "current"), "fresh");
-        assert_eq!(selected_freshness(&status, "older"), "stale");
-    }
-
-    #[test]
-    fn freshness_preserves_missing_checkout_label() {
-        let status = json!({"checkout_commit": null, "freshness": "missing"});
-        assert_eq!(selected_freshness(&status, "older"), "missing");
-    }
+    use crate::service::config::ServeConfig;
 
     fn library_with_history() -> (tempfile::TempDir, Library, Repository) {
         let dir = tempfile::tempdir().unwrap();
@@ -768,6 +979,298 @@ mod tests {
         }
     }
     #[test]
+    fn writer_finishing_between_reads_returns_new_snapshot_and_done() {
+        let (_dir, writer, repo) = library_with_history();
+        private(&writer.locks()).unwrap();
+        let mut exclusive = Some(writer.repo_lock(&repo).unwrap());
+        writer.store.personal_begin(&repo.id, "completing").unwrap();
+        let reader = Library {
+            store: Store::open_for_query(&writer.config.service.db_path).unwrap(),
+            config: writer.config.clone(),
+        };
+        let mut new_snapshot = writer.snapshot(&repo, None, None).unwrap();
+        new_snapshot.id = "published".into();
+        new_snapshot.commit = "c".repeat(40);
+        let (snapshot, attempt) = reader
+            .read_consistent_state_with(&repo, || {
+                writer
+                    .store
+                    .personal_finish("completing", Ok(&new_snapshot))
+                    .unwrap();
+                drop(exclusive.take().unwrap());
+                File::open(reader.repo_lock_path(&repo))
+            })
+            .unwrap();
+        assert_eq!(snapshot.unwrap().id, new_snapshot.id);
+        let attempt = attempt.unwrap();
+        assert_eq!(attempt.id, "completing");
+        assert_eq!(attempt.status, "done");
+        assert!(attempt.error.is_none());
+    }
+
+    #[test]
+    fn shared_reader_blocks_writer_and_exclusive_writer_remains_running() {
+        let (_dir, library, repo) = library_with_history();
+        private(&library.locks()).unwrap();
+        let exclusive = library.repo_lock(&repo).unwrap();
+        library.store.personal_begin(&repo.id, "live").unwrap();
+        let (_, attempt) = library.read_consistent_state(&repo).unwrap();
+        assert_eq!(attempt.unwrap().status, "running");
+        drop(exclusive);
+
+        let path = library.repo_lock_path(&repo);
+        let shared = SharedLockGuard::try_acquire(File::open(&path).unwrap())
+            .unwrap()
+            .unwrap();
+        let Err(error) = library.repo_lock(&repo) else {
+            panic!("writer acquired a lock held by a reader");
+        };
+        assert!(error.to_string().contains("is busy"));
+        drop(shared);
+
+        let (_, attempt) = library.read_consistent_state(&repo).unwrap();
+        let attempt = attempt.unwrap();
+        assert_eq!(attempt.status, "failed");
+        assert_eq!(
+            attempt.error.as_deref(),
+            Some("interrupted writer; retry refresh")
+        );
+        assert_eq!(
+            library
+                .store
+                .personal_attempt(&repo.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "running"
+        );
+    }
+
+    #[test]
+    fn missing_lock_reprobes_changed_attempt_and_errors_if_still_missing() {
+        for writer_alive in [true, false] {
+            let (_dir, library, repo) = library_with_history();
+            private(&library.locks()).unwrap();
+            library.store.personal_begin(&repo.id, "old").unwrap();
+            let mut writer = None;
+            let mut opens = 0;
+            let result = library.read_consistent_state_with(&repo, || {
+                opens += 1;
+                let file = File::open(library.repo_lock_path(&repo));
+                if opens == 1 {
+                    assert_eq!(file.as_ref().unwrap_err().kind(), ErrorKind::NotFound);
+                    if writer_alive {
+                        writer = Some(library.repo_lock(&repo).unwrap());
+                    }
+                    library.store.personal_begin(&repo.id, "new").unwrap();
+                }
+                file
+            });
+            assert_eq!(opens, 2);
+            if writer_alive {
+                let attempt = result.unwrap().1.unwrap();
+                assert_eq!(attempt.id, "new");
+                assert_eq!(attempt.status, "running");
+                assert!(writer.is_some());
+            } else {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("could not determine refresh state"));
+            }
+        }
+    }
+
+    #[test]
+    fn lock_open_errors_other_than_not_found_propagate() {
+        let (_dir, library, repo) = library_with_history();
+        library.store.personal_begin(&repo.id, "running").unwrap();
+        let result = library.read_consistent_state_with(&repo, || {
+            Err(io::Error::from(ErrorKind::PermissionDenied))
+        });
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("open repository refresh lock"));
+    }
+
+    #[test]
+    fn unreadable_local_path_is_distinct_from_missing_checkout() {
+        let (dir, library, mut repo) = library_with_history();
+        let file = dir.path().join("ordinary-file");
+        std::fs::write(&file, "").unwrap();
+        repo.location = file.join("checkout").to_string_lossy().into_owned();
+        let unknown = library.status(&repo).unwrap();
+        assert_eq!(unknown["freshness"], "unknown");
+        assert!(unknown["checkout_commit"].is_null());
+        assert!(unknown["dirty"].is_null());
+        repo.location = dir.path().join("missing").to_string_lossy().into_owned();
+        let missing = library.status(&repo).unwrap();
+        assert_eq!(missing["freshness"], "missing");
+        assert!(missing["checkout_commit"].is_null());
+        assert!(missing["dirty"].is_null());
+    }
+
+    #[test]
+    fn remote_observation_reads_state_after_probe_ignoring_persisted_head() {
+        let (_dir, library, mut repo) = library_with_history();
+        repo.kind = "github".into();
+        let mut current = library.snapshot(&repo, None, None).unwrap();
+        library.store.observe(&repo.id, &current.commit).unwrap();
+        repo.observed_head = Some(current.commit.clone());
+        let unavailable = library
+            .status_with(&repo, || HeadObservation::sample(&repo, || None))
+            .unwrap();
+        assert_eq!(unavailable["freshness"], "unknown");
+        assert!(unavailable["checkout_commit"].is_null());
+        assert!(unavailable["commits_behind"].is_null());
+
+        let observed_head = current.commit.clone();
+        current.id = "new-during-probe".into();
+        current.commit = "c".repeat(40);
+        let status = library
+            .status_with(&repo, || {
+                let observation = HeadObservation {
+                    head: Some(observed_head),
+                    observed_at: "2000-01-01T00:00:00.000000000Z".into(),
+                    dirty: None,
+                    missing: false,
+                };
+                library.store.personal_begin(&repo.id, "published").unwrap();
+                library
+                    .store
+                    .personal_finish("published", Ok(&current))
+                    .unwrap();
+                observation
+            })
+            .unwrap();
+        assert_eq!(status["snapshot"]["id"], current.id);
+        assert_eq!(status["attempt"][0], "done");
+        assert_eq!(status["freshness"], "unknown");
+        assert!(status["commits_behind"].is_null());
+        assert_eq!(status["snapshot_age_seconds"], 0);
+        assert_eq!(status["observed_at"], "2000-01-01T00:00:00.000000000Z");
+        let persisted = library.store.repositories().unwrap().pop().unwrap();
+        assert_eq!(persisted.observed_head, repo.observed_head);
+    }
+
+    #[test]
+    fn comparison_counts_only_confirmed_ancestry_in_non_shallow_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        git(path, &["init", "--quiet"]).unwrap();
+        let commit = |name| {
+            git(
+                path,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    name,
+                ],
+            )
+            .unwrap();
+            git(path, &["rev-parse", "HEAD"]).unwrap()
+        };
+        let base = commit("base");
+        let middle = commit("middle");
+        let tip = commit("tip");
+        let mut snapshot = PersonalSnapshot {
+            id: "saved".into(),
+            repository: "fixture".into(),
+            commit: base.clone(),
+            map_path: path.join("map.json"),
+            source_path: path.into(),
+            indexed_at: "2026-01-01T00:00:00.800Z".into(),
+        };
+        let mut observation = HeadObservation {
+            head: Some(tip.clone()),
+            observed_at: "2026-01-01T00:00:30.200000000Z".into(),
+            dirty: None,
+            missing: false,
+        };
+        assert_eq!(
+            observation.compare(Some(&snapshot), path),
+            (Freshness::Stale, Some(2), Some(30))
+        );
+        snapshot.commit = tip.clone();
+        assert_eq!(
+            observation.compare(Some(&snapshot), path),
+            (Freshness::Fresh, Some(0), Some(30))
+        );
+        observation.head = Some(middle.clone());
+        assert_eq!(observation.compare(Some(&snapshot), path).1, None);
+        observation.head = Some("1".repeat(40));
+        assert_eq!(observation.compare(Some(&snapshot), path).1, None);
+
+        // Both commits exist in the shallow clone, so object presence alone is insufficient.
+        let clone = tempfile::tempdir().unwrap();
+        git(
+            clone.path(),
+            &[
+                "clone",
+                "--depth",
+                "2",
+                "--no-local",
+                path.to_str().unwrap(),
+                ".",
+            ],
+        )
+        .unwrap();
+        assert_eq!(commits_behind(clone.path(), &middle, &tip), None);
+        git(path, &["checkout", "--detach", &base]).unwrap();
+        let divergent = commit("divergent");
+        assert_eq!(commits_behind(path, &divergent, &tip), None);
+
+        snapshot.indexed_at = "2026-01-01T00:00:30.300Z".into();
+        observation.head = Some(middle);
+        assert_eq!(
+            observation.compare(Some(&snapshot), path),
+            (Freshness::Unknown, None, Some(0))
+        );
+        snapshot.indexed_at = "invalid".into();
+        assert_eq!(observation.compare(Some(&snapshot), path).2, None);
+        assert_eq!(
+            observation.compare(None, path),
+            (Freshness::None, None, None)
+        );
+    }
+
+    #[test]
+    fn read_only_query_derives_interruption_without_creating_lock_or_writing_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let writable = Library::open(Some(&data)).unwrap();
+        let repo = repo("readonly", dir.path().to_str().unwrap());
+        writable.store.register(&repo).unwrap();
+        writable.store.personal_begin(&repo.id, "crashed").unwrap();
+        let reader = Library::open_for_query(Some(&data)).unwrap();
+        let path = reader.repo_lock_path(&repo);
+        assert!(!path.exists());
+        let result = reader.status(&repo).unwrap();
+        assert_eq!(result["attempt"][0], "failed");
+        assert!(result["attempt"][1]
+            .as_str()
+            .unwrap()
+            .contains("interrupted writer"));
+        assert!(!path.exists());
+        assert_eq!(
+            writable
+                .store
+                .personal_attempt(&repo.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "running"
+        );
+        assert!(reader.store.observe(&repo.id, "unexpected").is_err());
+    }
+
+    #[test]
     fn failed_first_index_keeps_local_registration() {
         let root = tempfile::tempdir().unwrap();
         let checkout = root.path().join("checkout");
@@ -814,7 +1317,7 @@ mod tests {
                 .personal_attempt(&registered.id)
                 .unwrap()
                 .unwrap()
-                .0,
+                .status,
             "failed"
         );
     }
