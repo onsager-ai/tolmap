@@ -679,11 +679,13 @@ const caches = renderer as unknown as {
   anchor: MapRenderer["anchor"];
   footprintIndexes: Map<number, FootprintIndex>;
   footprintBatches: Map<number, unknown>;
+  fileFootprintBounds: Map<number, Bounds>;
   neighbourhoodGutters: Map<number, string>;
   indexPiece(doc: MapDocument, piece: MapDistrictDetail): unknown;
   holdRenders(): void;
   releaseRenders(): boolean;
-  getFootprintBatches(doc: MapDocument, district: number): unknown;
+  getFootprintBatches: MapRenderer["getFootprintBatches"];
+  drawFootprintBatches: MapRenderer["drawFootprintBatches"];
   symDecodedByDistrict: Map<number, DecodedDistrictSymbols>;
   symLocalByGlobal: Map<number, { decoded: DecodedDistrictSymbols }>;
   symFullAsked: Set<number>;
@@ -1114,7 +1116,9 @@ const labelGroup = { appendChild: ({ attributes }: { attributes: Map<string, str
   placedFileLabels.push(Number(attributes.get("data-file-label")));
 } } as unknown as SVGGElement;
 const documentDescriptor = Object.getOwnPropertyDescriptor(globalThis, "document");
+const styleDescriptor = Object.getOwnPropertyDescriptor(globalThis, "getComputedStyle");
 Object.defineProperty(globalThis, "document", { configurable: true, value: {
+  documentElement: {},
   createElementNS: () => {
     const attributes = new Map<string, string>();
     return { attributes, setAttribute: attributes.set.bind(attributes) };
@@ -1145,8 +1149,48 @@ try {
     placeLabels(new Set([5]));
     assert.deepEqual(placedFileLabels, [5], `a file without a parcel can be labelled in full-document mode ${geo}`);
   }
+
+  Object.defineProperty(globalThis, "getComputedStyle", { configurable: true, value: () => ({ getPropertyValue: () => "#ffffff" }) });
+  const batchState = state([{
+    ...pieceA,
+    symbols: null,
+    files: Object.fromEntries([-4, 1, 2, 3, 20, 4, 5].map((x, i) => [i, file(0, x, `file${i}.ts`)])),
+    neighbourhoods: {
+      "0-0": { d: 0, size: 6, label: "A", blob: [rectangle([2, 1, 6, 3])] },
+      "0-1": { d: 0, size: 1, label: "B", blob: [rectangle([1, 1, 2, 3])] },
+    },
+  }]);
+  batchState.doc.file_neighbourhoods = ["0-0", "0-1", "0-0", "0-0", "0-0", "0-0", "0-0"];
+  renderer.loadDocument(batchState.doc, batchState.pieces);
+  caches.state = batchState;
+
+  const drawBatches = (view: Bounds, alwaysDrawn: number[] = [], symbolGate: number[] = []) => {
+    const paths: (string | undefined)[][] = [];
+    const group = { appendChild: ({ attributes }: { attributes: Map<string, string> }) => {
+      paths.push([attributes.get("data-footprint-batch"), attributes.get("d")]);
+    } } as unknown as SVGGElement;
+    caches.drawFootprintBatches(group, new Set([0]), view, new Set(alwaysDrawn), new Set(symbolGate), false, 2, 1, new Set());
+    return paths;
+  };
+  const rings = (...ids: number[]) => ids.map(i => worldRingPath(batchState.doc.P![i])).join("");
+  assert.deepEqual(drawBatches([30, 1, 31, 3]), [], "a disjoint district emits no paths");
+  assert.equal(caches.footprintBatches.has(0), false, "a disjoint district skips batch construction");
+  const cachedBatches = caches.getFootprintBatches(batchState.doc, 0);
+  assert.deepEqual(drawBatches([-4, 1, 21, 3]), cachedBatches.map(({ shade, path }) => [`0:${shade}`, path]),
+    "a contained district emits the cached paths verbatim");
+  const edgeView: Bounds = [1, 1, 5, 3];
+  assert.deepEqual(drawBatches(edgeView), [["0:0", rings(2, 3, 5, 6)], ["0:1", rings(1)]],
+    "partial batches keep intersecting rings and the first file's shade order even when that file is offscreen");
+  assert.deepEqual(drawBatches([4.5, 1, 6, 3]), [["0:0", rings(5, 6)]], "a fully offscreen batch emits no path");
+  assert.deepEqual(drawBatches(edgeView, [0], [3]), [["0:1", rings(1)], ["0:0", rings(2, 5, 6)]],
+    "individual exclusions still set shade order while all remaining visible runs join cleanly");
+  caches.fileFootprintBounds.delete(4);
+  assert.deepEqual(drawBatches(edgeView), [["0:0", rings(2, 3, 4, 5, 6)], ["0:1", rings(1)]],
+    "a ring with missing bounds is kept");
 } finally {
   caches.anchor = anchor;
+  if (styleDescriptor) Object.defineProperty(globalThis, "getComputedStyle", styleDescriptor);
+  else Reflect.deleteProperty(globalThis, "getComputedStyle");
   if (documentDescriptor) Object.defineProperty(globalThis, "document", documentDescriptor);
   else Reflect.deleteProperty(globalThis, "document");
 }
